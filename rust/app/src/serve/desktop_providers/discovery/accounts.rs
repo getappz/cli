@@ -334,7 +334,8 @@ pub(super) fn api_account(spec: &Probe, settings: &Value, item: &mut Value) {
                 return None;
             }
             let session: Value = serde_json::from_str(settings["signIns"][host].as_str()?).ok()?;
-            nonempty(&session["accessToken"]).map(|token| ("Appz Studio for GitHub", token.to_owned()))
+            nonempty(&session["accessToken"])
+                .map(|token| ("Appz Studio for GitHub", token.to_owned()))
         })
         .or_else(|| {
             vars.iter().find_map(|&v| {

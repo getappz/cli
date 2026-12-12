@@ -106,7 +106,10 @@ fn decode(args: &[OsString]) -> Result<(Option<String>, Mutation)> {
             if validation::trim(raw).is_empty() {
                 return Err(validation::Blank::AddPath.into());
             }
-            if track.iter().any(|folder| validation::trim(folder).is_empty()) {
+            if track
+                .iter()
+                .any(|folder| validation::trim(folder).is_empty())
+            {
                 return Err(validation::Blank::AddTrack.into());
             }
             let root = target_path(raw)?;
@@ -172,8 +175,11 @@ pub(crate) fn windows_key(path: &str) -> Option<String> {
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && bytes.get(2).is_none_or(|c| matches!(c, b'/' | b'\\'));
-    (drive || path.starts_with(r"\\"))
-        .then(|| path.trim_end_matches(['/', '\\']).replace('/', "\\").to_lowercase())
+    (drive || path.starts_with(r"\\")).then(|| {
+        path.trim_end_matches(['/', '\\'])
+            .replace('/', "\\")
+            .to_lowercase()
+    })
 }
 fn other_spelling(db: &Connection, root: &Path) -> Result<Option<String>> {
     let Some(key) = root.to_str().and_then(windows_key) else {
@@ -344,7 +350,8 @@ pub(crate) fn list_page(db: &Connection, cursor: usize, limit: usize) -> Result<
 const PROJECT_SNAPSHOT: &str = "SELECT json_object('id',project_id,'title',title,'workspaceRoot',workspace_root,'defaultModelSelection',json(default_model_selection_json),'faviconPath',favicon_path,'projectIcon',json(project_icon_json),'defaultThreadEnvMode',default_thread_env_mode,'autoPull',json(CASE auto_pull WHEN 1 THEN 'true' ELSE 'false' END),'scripts',json(scripts_json),'trackedFolders',json(tracked_folders_json),'pinnedAt',pinned_at,'archivedAt',archived_at,'createdAt',created_at,'updatedAt',updated_at,'deletedAt',deleted_at,'repositoryIdentity',NULL) FROM projection_projects";
 
 pub(crate) fn shell_projects(db: &Connection) -> Result<Vec<Value>> {
-    let sql = format!("{PROJECT_SNAPSHOT} WHERE deleted_at IS NULL ORDER BY created_at, project_id");
+    let sql =
+        format!("{PROJECT_SNAPSHOT} WHERE deleted_at IS NULL ORDER BY created_at, project_id");
     let mut query = db.prepare(&sql)?;
     let rows = query.query_map([], |row| row.get::<_, String>(0))?;
     rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
@@ -374,7 +381,10 @@ pub(crate) fn scan_folders(raw: &str) -> std::result::Result<Value, String> {
     folders::scan(&folder).ok_or_else(|| format!("Could not read {}.", folder.display()))
 }
 
-pub(crate) fn workspace_folder_projection(db: &Connection, id: &str) -> rusqlite::Result<(String, String)> {
+pub(crate) fn workspace_folder_projection(
+    db: &Connection,
+    id: &str,
+) -> rusqlite::Result<(String, String)> {
     db.prepare_cached(
         "SELECT workspace_root,tracked_folders_json FROM projection_projects WHERE project_id=? AND deleted_at IS NULL"
     )?.query_row(
@@ -834,7 +844,13 @@ pub(crate) fn post(origin: &str, token: &str, path: &str, req: &Value) -> Result
     url.set_path(path);
     let client = ureq::AgentBuilder::new()
         .redirects(0)
-        .timeout(std::time::Duration::from_secs(if path == crate::project_coordination::PATH { 60 } else { 15 }))
+        .timeout(std::time::Duration::from_secs(
+            if path == crate::project_coordination::PATH {
+                60
+            } else {
+                15
+            },
+        ))
         .build();
     match client
         .post(url.as_str())
@@ -859,7 +875,8 @@ mod tests {
     #[test]
     fn windows_folders_match_in_any_letter_case_and_other_paths_do_not() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(r"CREATE TABLE projection_projects(project_id TEXT PRIMARY KEY,title TEXT,
+        db.execute_batch(
+            r"CREATE TABLE projection_projects(project_id TEXT PRIMARY KEY,title TEXT,
             workspace_root TEXT,archived_at TEXT,deleted_at TEXT,tracked_folders_json TEXT);
             INSERT INTO projection_projects VALUES
             ('gone','G','C:\Work\Repo',NULL,'now','[]'),
@@ -867,13 +884,24 @@ mod tests {
             ('upper','U','C:\WORK\OTHER',NULL,NULL,'[]'),
             ('lower','L','c:\work\other',NULL,NULL,'[]'),
             ('share','S','\\Host\Share\Repo',NULL,NULL,'[]'),
-            ('unix','X','/work/Repo',NULL,NULL,'[]');").unwrap();
-        let found = |id: Option<&str>, root: &str| row(&db, id, Path::new(root)).unwrap().map(|r| r.id);
+            ('unix','X','/work/Repo',NULL,NULL,'[]');",
+        )
+        .unwrap();
+        let found =
+            |id: Option<&str>, root: &str| row(&db, id, Path::new(root)).unwrap().map(|r| r.id);
         assert_eq!(found(None, r"c:\work\repo").as_deref(), Some("win"));
         assert_eq!(found(None, "c:/WORK/repo/").as_deref(), Some("win"));
         assert_eq!(found(None, r"\\host\share\repo").as_deref(), Some("share"));
-        assert_eq!(found(None, r"c:\work\other").as_deref(), Some("lower"), "an exact folder wins");
-        assert_eq!(found(Some("upper"), r"c:\work\other").as_deref(), Some("upper"), "an id wins");
+        assert_eq!(
+            found(None, r"c:\work\other").as_deref(),
+            Some("lower"),
+            "an exact folder wins"
+        );
+        assert_eq!(
+            found(Some("upper"), r"c:\work\other").as_deref(),
+            Some("upper"),
+            "an id wins"
+        );
         assert_eq!(found(Some("nope"), r"C:\work\REPO").as_deref(), Some("win"));
         assert_eq!(found(None, "/work/repo"), None);
         assert_eq!(found(None, r"c:\work\rep"), None);

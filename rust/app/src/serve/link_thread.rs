@@ -30,7 +30,12 @@ pub(super) fn serves(path: &str) -> bool {
 }
 
 fn refusal(status: StatusCode, error: &str) -> Response {
-    (status, [(header::CACHE_CONTROL, "no-store")], Json(json!({ "error": error }))).into_response()
+    (
+        status,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({ "error": error })),
+    )
+        .into_response()
 }
 
 fn with_expiry(mut response: Response, expires: Option<String>) -> Response {
@@ -41,12 +46,21 @@ fn with_expiry(mut response: Response, expires: Option<String>) -> Response {
 }
 
 fn bearer(request: &Request) -> Option<String> {
-    let (scheme, token) = request.headers().get(header::AUTHORIZATION)?.to_str().ok()?.split_once(' ')?;
-    (scheme.eq_ignore_ascii_case("Bearer") && !token.trim().is_empty()).then(|| token.trim().to_owned())
+    let (scheme, token) = request
+        .headers()
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .split_once(' ')?;
+    (scheme.eq_ignore_ascii_case("Bearer") && !token.trim().is_empty())
+        .then(|| token.trim().to_owned())
 }
 
 /// Whether the thread is there to read: `Ok(false)` once it is missing or deleted.
-fn exists(dir: &std::path::Path, id: &str) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+fn exists(
+    dir: &std::path::Path,
+    id: &str,
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
     let db = shell::open(dir)?;
     crate::legacy_history::ensure_transcript(dir, &db, id)?;
     Ok(db
@@ -69,7 +83,8 @@ pub(super) async fn handle(authority: Arc<Authority>, request: Request) -> Respo
     };
     let a = authority.clone();
     let t = token.clone();
-    let Ok(Some(principal)) = tokio::task::spawn_blocking(move || a.link_principal(&t).ok()).await else {
+    let Ok(Some(principal)) = tokio::task::spawn_blocking(move || a.link_principal(&t).ok()).await
+    else {
         return refusal(StatusCode::UNAUTHORIZED, "unauthorized");
     };
     if !principal.peer_link {
@@ -79,7 +94,9 @@ pub(super) async fn handle(authority: Arc<Authority>, request: Request) -> Respo
         return refusal(StatusCode::FORBIDDEN, "linked_environments_off");
     }
     let query = request.uri().query().unwrap_or_default().to_owned();
-    let params: BTreeMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).into_owned().collect();
+    let params: BTreeMap<_, _> = url::form_urlencoded::parse(query.as_bytes())
+        .into_owned()
+        .collect();
     let invalid = || refusal(StatusCode::BAD_REQUEST, "invalid_request");
     let Some(thread) = params.get("thread").filter(|id| !id.is_empty()).cloned() else {
         return invalid();
@@ -105,7 +122,8 @@ pub(super) async fn handle(authority: Arc<Authority>, request: Request) -> Respo
         }
         let a = authority.clone();
         tokio::task::spawn_blocking(move || {
-            thread_detail::http_snapshot(a.dir(), &thread, thread_detail::View::History, &query).ok()
+            thread_detail::http_snapshot(a.dir(), &thread, thread_detail::View::History, &query)
+                .ok()
         })
         .await
         .ok()
@@ -141,7 +159,11 @@ impl Reader {
     fn new(authority: Arc<Authority>, thread: String) -> Self {
         Self {
             authority,
-            selection: thread_detail::Selection { id: thread, bounded: true, deferred: false },
+            selection: thread_detail::Selection {
+                id: thread,
+                bounded: true,
+                deferred: false,
+            },
             feed: Some(thread_detail::Feed::default()),
             previous: None,
         }
@@ -149,21 +171,30 @@ impl Reader {
 
     /// What changed since the last read, or `None` once the thread cannot be read.
     async fn items(&mut self) -> Option<Vec<Value>> {
-        let after = self.previous.as_ref().and_then(|snapshot| snapshot["snapshotSequence"].as_u64());
+        let after = self
+            .previous
+            .as_ref()
+            .and_then(|snapshot| snapshot["snapshotSequence"].as_u64());
         let mut feed = self.feed.take()?;
         let a = self.authority.clone();
         let selection = self.selection.clone();
         let (feed, update) = tokio::task::spawn_blocking(move || {
             let active = BTreeSet::from([selection.clone()]);
             let requested = BTreeMap::from([(0u8, (selection, after))]);
-            let update = feed.read(a.dir(), &active, &requested).ok().and_then(|mut read| read.remove(&0));
+            let update = feed
+                .read(a.dir(), &active, &requested)
+                .ok()
+                .and_then(|mut read| read.remove(&0));
             (feed, update)
         })
         .await
         .ok()?;
         self.feed = Some(feed);
         let update = update?.ok()??;
-        let unchanged = self.previous.as_ref().is_some_and(|previous| Arc::ptr_eq(previous, &update.snapshot));
+        let unchanged = self
+            .previous
+            .as_ref()
+            .is_some_and(|previous| Arc::ptr_eq(previous, &update.snapshot));
         let mut items = update.replay.unwrap_or_default();
         if items.is_empty() && !unchanged {
             items.push(update.snapshot.as_ref().clone());
@@ -230,12 +261,22 @@ fn stream(mut reader: Reader, first: Vec<Value>, token: String) -> Response {
             };
         }
     });
-    let body = futures_util::stream::unfold(rx, |mut rx| async { rx.recv().await.map(|bytes| (Ok::<_, Infallible>(bytes), rx)) });
+    let body = futures_util::stream::unfold(rx, |mut rx| async {
+        rx.recv()
+            .await
+            .map(|bytes| (Ok::<_, Infallible>(bytes), rx))
+    });
     let mut response = Response::new(Body::from_stream(body));
     let headers = response.headers_mut();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream"),
+    );
     // no-transform keeps the compression middleware from buffering the stream.
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store, no-transform"));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-transform"),
+    );
     headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
     response
 }
@@ -279,9 +320,14 @@ mod tests {
 
     async fn json_of(response: Response) -> (StatusCode, Option<String>, Value) {
         let status = response.status();
-        let expires = response.headers().get("t3-link-expires-at").map(|v| v.to_str().unwrap().to_owned());
+        let expires = response
+            .headers()
+            .get("t3-link-expires-at")
+            .map(|v| v.to_str().unwrap().to_owned());
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
         (status, expires, serde_json::from_slice(&bytes).unwrap())
     }
 
@@ -293,19 +339,46 @@ mod tests {
         let error = |status: StatusCode, code: &str| (status, None, json!({"error": code}));
 
         let uri = "/api/links/thread/item?thread=t&item=item";
-        assert_eq!(json_of(get(&a, Some(&token), true, uri).await).await, error(StatusCode::FORBIDDEN, "origin_not_allowed"));
-        assert_eq!(json_of(get(&a, None, false, uri).await).await, error(StatusCode::UNAUTHORIZED, "unauthorized"));
-        assert_eq!(json_of(get(&a, Some("nope"), false, uri).await).await, error(StatusCode::UNAUTHORIZED, "unauthorized"));
+        assert_eq!(
+            json_of(get(&a, Some(&token), true, uri).await).await,
+            error(StatusCode::FORBIDDEN, "origin_not_allowed")
+        );
+        assert_eq!(
+            json_of(get(&a, None, false, uri).await).await,
+            error(StatusCode::UNAUTHORIZED, "unauthorized")
+        );
+        assert_eq!(
+            json_of(get(&a, Some("nope"), false, uri).await).await,
+            error(StatusCode::UNAUTHORIZED, "unauthorized")
+        );
         assert_eq!(
             json_of(get(&a, Some(&token), false, "/api/links/thread/item?item=item").await).await,
             error(StatusCode::BAD_REQUEST, "invalid_request")
         );
         assert_eq!(
-            json_of(get(&a, Some(&token), false, "/api/links/thread/item?thread=missing&item=item").await).await,
+            json_of(
+                get(
+                    &a,
+                    Some(&token),
+                    false,
+                    "/api/links/thread/item?thread=missing&item=item"
+                )
+                .await
+            )
+            .await,
             error(StatusCode::NOT_FOUND, "thread_not_found")
         );
         assert_eq!(
-            json_of(get(&a, Some(&token), false, "/api/links/thread/item?thread=gone&item=item").await).await,
+            json_of(
+                get(
+                    &a,
+                    Some(&token),
+                    false,
+                    "/api/links/thread/item?thread=gone&item=item"
+                )
+                .await
+            )
+            .await,
             error(StatusCode::NOT_FOUND, "thread_not_found")
         );
         assert_eq!(
@@ -313,11 +386,29 @@ mod tests {
             error(StatusCode::BAD_REQUEST, "invalid_request")
         );
         assert_eq!(
-            json_of(get(&a, Some(&token), false, "/api/links/thread/history?thread=t").await).await,
+            json_of(
+                get(
+                    &a,
+                    Some(&token),
+                    false,
+                    "/api/links/thread/history?thread=t"
+                )
+                .await
+            )
+            .await,
             error(StatusCode::BAD_REQUEST, "invalid_request")
         );
         assert_eq!(
-            json_of(get(&a, Some(&token), false, "/api/links/thread/history?thread=t&cursor=junk").await).await,
+            json_of(
+                get(
+                    &a,
+                    Some(&token),
+                    false,
+                    "/api/links/thread/history?thread=t&cursor=junk"
+                )
+                .await
+            )
+            .await,
             error(StatusCode::INTERNAL_SERVER_ERROR, "thread_read_failed")
         );
 
@@ -327,7 +418,8 @@ mod tests {
         assert_eq!(body["item"]["id"], "item");
 
         use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-        let cursor = URL_SAFE_NO_PAD.encode(json!({"v":1,"seq":0,"st":"t","si":"item","p":0,"o":1}).to_string());
+        let cursor = URL_SAFE_NO_PAD
+            .encode(json!({"v":1,"seq":0,"st":"t","si":"item","p":0,"o":1}).to_string());
         let uri = format!("/api/links/thread/history?thread=t&cursor={cursor}");
         let (status, expires, _) = json_of(get(&a, Some(&token), false, &uri).await).await;
         assert_eq!(status, StatusCode::OK);
@@ -342,20 +434,34 @@ mod tests {
         // A browser session is a valid bearer on other routes but not a link.
         let mut conn = rusqlite::Connection::open(dir.path().join("statev2.sqlite")).unwrap();
         let tx = conn.transaction().unwrap();
-        let grant = a.oauth_token(&tx, "agent", "read-only", &["orchestration:read"], false).unwrap();
+        let grant = a
+            .oauth_token(&tx, "agent", "read-only", &["orchestration:read"], false)
+            .unwrap();
         tx.commit().unwrap();
         let plain = grant["access_token"].as_str().unwrap();
         assert_eq!(
             json_of(get(&a, Some(plain), false, uri).await).await,
-            (StatusCode::FORBIDDEN, None, json!({"error": "not_a_link_session"}))
+            (
+                StatusCode::FORBIDDEN,
+                None,
+                json!({"error": "not_a_link_session"})
+            )
         );
 
         let (dir, authority, token, _) = crate::serve::auth::tests::linked();
-        std::fs::write(dir.path().join("settings.json"), r#"{"linkedEnvironmentsEnabled":false}"#).unwrap();
+        std::fs::write(
+            dir.path().join("settings.json"),
+            r#"{"linkedEnvironmentsEnabled":false}"#,
+        )
+        .unwrap();
         let a = Arc::new(authority);
         assert_eq!(
             json_of(get(&a, Some(&token), false, uri).await).await,
-            (StatusCode::FORBIDDEN, None, json!({"error": "linked_environments_off"}))
+            (
+                StatusCode::FORBIDDEN,
+                None,
+                json!({"error": "linked_environments_off"})
+            )
         );
     }
 
@@ -366,12 +472,16 @@ mod tests {
         let a = Arc::new(authority);
         let response = get(&a, Some(&token), false, "/api/links/thread/stream?thread=t").await;
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.headers()[header::CONTENT_TYPE], "text/event-stream");
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/event-stream"
+        );
         assert!(response.headers().contains_key("t3-link-expires-at"));
         let mut chunks = response.into_body().into_data_stream();
         let first = chunks.next().await.unwrap().unwrap();
         let text = std::str::from_utf8(&first).unwrap();
-        let item: Value = serde_json::from_str(text.strip_prefix("data: ").unwrap().trim_end()).unwrap();
+        let item: Value =
+            serde_json::from_str(text.strip_prefix("data: ").unwrap().trim_end()).unwrap();
         assert_eq!(item["kind"], "snapshot");
         assert_eq!(item["projection"]["thread"]["id"], "t");
     }

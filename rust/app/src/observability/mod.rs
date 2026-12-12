@@ -418,12 +418,19 @@ pub(crate) fn reply_exit(reply: &Value) -> Exit {
                     let error = &cause["error"];
                     match (error["_tag"].as_str(), error["message"].as_str()) {
                         (Some(tag), Some(message)) => format!("{tag}: {message}"),
-                        (Some(tag @ "ServerSettingsError"), None) => match error["operation"].as_str() {
-                            Some(operation @ ("normalize" | "read-file" | "write-file" | "write-managed-setting")) => {
-                                format!("{tag}: {operation}")
+                        (Some(tag @ "ServerSettingsError"), None) => {
+                            match error["operation"].as_str() {
+                                Some(
+                                    operation @ ("normalize"
+                                    | "read-file"
+                                    | "write-file"
+                                    | "write-managed-setting"),
+                                ) => {
+                                    format!("{tag}: {operation}")
+                                }
+                                _ => tag.to_owned(),
                             }
-                            _ => tag.to_owned(),
-                        },
+                        }
                         (Some(tag), None) => tag.to_owned(),
                         _ => error.to_string(),
                     }

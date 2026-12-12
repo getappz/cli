@@ -211,7 +211,11 @@ pub(super) fn consume(
     transfer["targetProviderInstanceId"] = instance.into();
     transfer["targetRunId"] = run.into();
     transfer["status"] = "consumed".into();
-    let strategy = if transfer["type"] == "fork" { "portable_context" } else { "fork_delta_context" };
+    let strategy = if transfer["type"] == "fork" {
+        "portable_context"
+    } else {
+        "fork_delta_context"
+    };
     transfer["resolution"] = json!({"strategy":strategy,"contextHandoffId":handoff_id});
     transfer["error"] = Value::Null;
     transfer["consumedAt"] = at.into();

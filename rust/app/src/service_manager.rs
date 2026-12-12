@@ -1,7 +1,7 @@
 use super::{Options, Result, Status, VERSION, env_entries, hint, read};
 use crate::service_state::{PendingUpdate, Selection, guard_database, read_selection};
-use crate::{service_trial::Control, service_update};
 use crate::service_version::{compare, is_exact};
+use crate::{service_trial::Control, service_update};
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
@@ -10,15 +10,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::time::Duration;
 
-#[path = "service_space.rs"]
-pub(super) mod space;
 #[path = "service_selection_lock.rs"]
 mod selection_lock;
+#[path = "service_space.rs"]
+pub(super) mod space;
 pub(crate) use selection_lock::file_identity;
-#[path = "service_restore.rs"]
-mod restore;
 #[path = "service_node.rs"]
 mod node;
+#[path = "service_restore.rs"]
+mod restore;
 pub(crate) use restore::{authorize_node_ownership, begin_trial, validate_trial_snapshot};
 
 const WINDOWS_SERVICE_UNIT: &str = "t3code-task.xml";
@@ -36,7 +36,8 @@ fn prepare_write(path: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
 }
 
 pub(super) fn write(path: &Path, bytes: &[u8]) -> Result<()> {
-    prepare_write(path, bytes)?.persist(path)
+    prepare_write(path, bytes)?
+        .persist(path)
         .map_err(|e| format!("{}: {}", path.display(), e.error))?;
     Ok(())
 }
@@ -271,14 +272,18 @@ mod launchd_tests {
     #[test]
     fn restart_reloads_the_saved_plist_even_if_the_agent_was_unloaded() {
         let mut calls = Vec::new();
-        let result =
-            launchd_command("restart", "gui/501", Path::new("saved agent.plist"), |args| {
+        let result = launchd_command(
+            "restart",
+            "gui/501",
+            Path::new("saved agent.plist"),
+            |args| {
                 calls.push(args.join(" "));
                 match args[0] {
                     "bootout" | "enable" => Err("agent not loaded".into()),
                     _ => Ok(()),
                 }
-            });
+            },
+        );
         assert_eq!(result, Ok(()));
         assert_eq!(
             calls,
@@ -293,8 +298,11 @@ mod launchd_tests {
     #[test]
     fn restart_attempts_to_restore_service_after_bootstrap_failure() {
         let mut starts = 0;
-        let result =
-            launchd_command("restart", "gui/501", Path::new("saved agent.plist"), |args| {
+        let result = launchd_command(
+            "restart",
+            "gui/501",
+            Path::new("saved agent.plist"),
+            |args| {
                 if args[0] == "bootstrap" {
                     starts += 1;
                     if starts == 1 {
@@ -302,7 +310,8 @@ mod launchd_tests {
                     }
                 }
                 Ok(())
-            });
+            },
+        );
         assert_eq!(starts, 2);
         assert_eq!(result, Err("first bootstrap failed".into()));
     }
@@ -373,14 +382,16 @@ fn restart_windows(base: &Path, unit: &Path) -> Result<()> {
                 return Err(format!("{}: {error}", path.display()));
             }
             Err(_) if start.elapsed() >= Duration::from_secs(120) => {
-                return Err("Timed out waiting for the Appz Studio service launcher to stop.".into());
+                return Err(
+                    "Timed out waiting for the Appz Studio service launcher to stop.".into(),
+                );
             }
             Err(_) => std::thread::sleep(Duration::from_millis(100)),
         }
     }
     let run = || call(&scheduler, &["/Run", "/TN", &task]);
-    let result = call(&scheduler, &["/Create", "/XML", xml, "/TN", &task, "/F"])
-        .and_then(|()| run());
+    let result =
+        call(&scheduler, &["/Create", "/XML", xml, "/TN", &task, "/F"]).and_then(|()| run());
     if result.is_err() {
         let _ = call(&scheduler, &["/Change", "/TN", &task, "/ENABLE"]).and_then(|()| run());
     }
@@ -464,7 +475,9 @@ fn install(s: &Status, unit: &Path, opts: &Options) -> Result<bool> {
         if was_running
             && refreshed.definition.as_deref() == Some(&rendered)
             && refreshed.version.as_deref() == Some(VERSION)
-            && !restart_pending.try_exists().map_err(|error| error.to_string())?
+            && !restart_pending
+                .try_exists()
+                .map_err(|error| error.to_string())?
         {
             return Ok(false);
         }
@@ -482,8 +495,9 @@ fn install(s: &Status, unit: &Path, opts: &Options) -> Result<bool> {
             write(&service_env, settings.as_bytes())?;
         }
         write(&restart_pending, format!("{VERSION}\n").as_bytes())?;
-        let selected = serde_json::to_string_pretty(&json!({"protocol": 4, "activeVersion": VERSION}))
-            .map_err(|error| error.to_string())?;
+        let selected =
+            serde_json::to_string_pretty(&json!({"protocol": 4, "activeVersion": VERSION}))
+                .map_err(|error| error.to_string())?;
         write_install_file(&state_path, format!("{selected}\n").as_bytes())?;
         write_install_file(unit, &encode(&rendered))?;
         refreshed.installed()
@@ -583,7 +597,10 @@ pub(super) fn change_version(
                 let _selection = selection_lock::acquire(&path).map_err(|e| e.to_string())?;
                 let old = fs::read(&path).map_err(|e| e.to_string())?;
                 let state: Value = serde_json::from_slice(&old).map_err(|e| e.to_string())?;
-                if state.pointer("/update/status").is_some_and(|status| status == "pending") {
+                if state
+                    .pointer("/update/status")
+                    .is_some_and(|status| status == "pending")
+                {
                     return Err("A service update is pending.".into());
                 }
                 let prepared = prepare_write(&path, &selected)?;
@@ -596,7 +613,10 @@ pub(super) fn change_version(
             {
                 let restored = {
                     let _selection = selection_lock::acquire(&path).map_err(|e| e.to_string())?;
-                    if published.unchanged(&path, &selected).map_err(|error| error.to_string())? {
+                    if published
+                        .unchanged(&path, &selected)
+                        .map_err(|error| error.to_string())?
+                    {
                         write(&path, &old)?;
                         true
                     } else {
@@ -712,7 +732,11 @@ pub(super) fn is_native_service(s: &Status) -> Result<bool> {
         let Some(v) = e.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        let exe = e.path().join(if cfg!(windows) { "appz-code.exe" } else { "appz-code" });
+        let exe = e.path().join(if cfg!(windows) {
+            "appz-code.exe"
+        } else {
+            "appz-code"
+        });
         if definition(s, &exe)? == unit_text
             && crate::install_cli::pinned_service_binary(&s.base, &v).is_ok()
         {
@@ -820,8 +844,8 @@ fn clear_restart_pending(base: &Path, marker: &Path, started: &Selection) -> Res
         return Ok(());
     };
     // JavaScript trim includes a BOM and excludes U+0085.
-    let awaited = awaited
-        .trim_matches(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{0085}'));
+    let awaited =
+        awaited.trim_matches(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{0085}'));
     if selected.is_some_and(|selected| {
         selected.version == started.version && selected.update_identity == started.update_identity
     }) && is_exact(awaited)
@@ -856,7 +880,9 @@ async fn acquire_launcher_lock(base: &Path) -> Result<rusqlite::Connection> {
                 return Err(format!("{}: {error}", path.display()));
             }
             Err(_) if attempt == 240 => {
-                return Err("Another Appz Studio service launcher still runs for this T3 home.".into());
+                return Err(
+                    "Another Appz Studio service launcher still runs for this T3 home.".into(),
+                );
             }
             Err(_) => tokio::time::sleep(Duration::from_millis(500)).await,
         }
@@ -915,10 +941,12 @@ async fn supervise(
         if child_failure.is_none() {
             let attempt = fs::create_dir_all(base.join("runtime"))
                 .map_err(|error| error.to_string())
-                .and_then(|()| match ownership::acquire(&serving_path, Duration::from_millis(250)) {
-                    Ok(lock) => Ok(Some(lock)),
-                    Err(error) if ownership::busy(&error) => Ok(None),
-                    Err(error) => Err(error.to_string()),
+                .and_then(|()| {
+                    match ownership::acquire(&serving_path, Duration::from_millis(250)) {
+                        Ok(lock) => Ok(Some(lock)),
+                        Err(error) if ownership::busy(&error) => Ok(None),
+                        Err(error) => Err(error.to_string()),
+                    }
                 });
             match attempt {
                 Ok(lock) => serving = lock,
@@ -943,9 +971,7 @@ async fn supervise(
             Some(pending) => restore::failure_reason(base, pending)?.is_none(),
             None => false,
         };
-        if !needs_snapshot
-            && let Some(available) = space::blocker(base, database)
-        {
+        if !needs_snapshot && let Some(available) = space::blocker(base, database) {
             drop(serving.take());
             log_state(&format!(
                 "Appz Studio needs at least {} bytes free before starting the server; {available} bytes available. Waiting for free space before retrying.",
@@ -981,9 +1007,13 @@ async fn supervise(
             if matches!(recovery, restore::Recovery::HomeOwned) {
                 drop(serving.take());
                 if failed {
-                    log_state("Another Appz Studio server owns this T3 home. Waiting to restore the database.");
+                    log_state(
+                        "Another Appz Studio server owns this T3 home. Waiting to restore the database.",
+                    );
                 } else {
-                    log_state("Another Appz Studio server owns this T3 home. Waiting to snapshot the database.");
+                    log_state(
+                        "Another Appz Studio server owns this T3 home. Waiting to snapshot the database.",
+                    );
                 }
                 tokio::select! {
                     biased;
@@ -1004,10 +1034,13 @@ async fn supervise(
                 let node_binary = if native {
                     None
                 } else {
-                    node::trial_candidate(base, &pending.target_version).map_err(|error| error.to_string())?
+                    node::trial_candidate(base, &pending.target_version)
+                        .map_err(|error| error.to_string())?
                 };
                 if native || node_binary.is_some() {
-                    match activate_trial(base, pending, log, unit, stop.as_mut(), node_binary).await? {
+                    match activate_trial(base, pending, log, unit, stop.as_mut(), node_binary)
+                        .await?
+                    {
                         TrialResult::Active(child, channel) => {
                             selection = read_selection(base)?;
                             activated = Some((child, channel));
@@ -1020,7 +1053,9 @@ async fn supervise(
                         }
                         TrialResult::HomeOwned => {
                             drop(serving.take());
-                            log_state("Another Appz Studio server owns this T3 home. Waiting to retry the staged update.");
+                            log_state(
+                                "Another Appz Studio server owns this T3 home. Waiting to retry the staged update.",
+                            );
                             tokio::select! {
                                 biased;
                                 _ = &mut stop => return Ok(ExitCode::SUCCESS),
@@ -1039,7 +1074,10 @@ async fn supervise(
             // A trial may have migrated the database before recording its outcome.
             guard_database(base)?;
             if let Some(selected) = selection.as_ref()
-                && selected.update_identity.as_ref().is_some_and(|(_, status)| status == "committed")
+                && selected
+                    .update_identity
+                    .as_ref()
+                    .is_some_and(|(_, status)| status == "committed")
                 && !restore::confirm_committed_selection(base, selected)?
             {
                 drop(serving.take());
@@ -1054,8 +1092,13 @@ async fn supervise(
         let status = loop {
             let message = async {
                 match (&mut active_channel, handoff) {
-                    (Some(ActiveChannel::Node(channel)), None) => channel.receive().await.map(|value| (None, value)),
-                    (Some(ActiveChannel::Native(channel)), None) => channel.receive().await.map(|(control, value)| (Some(control), value)),
+                    (Some(ActiveChannel::Node(channel)), None) => {
+                        channel.receive().await.map(|value| (None, value))
+                    }
+                    (Some(ActiveChannel::Native(channel)), None) => channel
+                        .receive()
+                        .await
+                        .map(|(control, value)| (Some(control), value)),
                     _ => std::future::pending().await,
                 }
             };
@@ -1130,7 +1173,9 @@ async fn supervise(
             continue;
         }
         drop(serving.take());
-        log_state("Another Appz Studio server owns this T3 home. This service starts again once it stops.");
+        log_state(
+            "Another Appz Studio server owns this T3 home. This service starts again once it stops.",
+        );
         tokio::select! {
             biased;
             _ = &mut stop => return Ok(ExitCode::SUCCESS),
@@ -1149,7 +1194,11 @@ async fn stop_active_child(
     if let Some(mut control) = native_stop {
         let _ = tokio::time::timeout(Duration::from_secs(2), control.send("stop", json!({}))).await;
     } else if let Some(ActiveChannel::Node(channel)) = channel {
-        let _ = tokio::time::timeout(Duration::from_secs(2), channel.send(json!({"type": "stop"}))).await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            channel.send(json!({"type": "stop"})),
+        )
+        .await;
     } else {
         #[cfg(unix)]
         child.terminate();
@@ -1159,7 +1208,11 @@ async fn stop_active_child(
     let _ = tokio::time::timeout(Duration::from_secs(5), child_exit(child)).await;
 }
 
-fn stage_update_request(base: &Path, active: Option<&Selection>, message: &Value) -> Result<String> {
+fn stage_update_request(
+    base: &Path,
+    active: Option<&Selection>,
+    message: &Value,
+) -> Result<String> {
     let active = active.ok_or("The requesting server is not the selected active version.")?;
     let version = message["targetVersion"]
         .as_str()
@@ -1178,7 +1231,10 @@ fn stage_update_request(base: &Path, active: Option<&Selection>, message: &Value
         .map_err(|error| error.to_string())?
         .ok_or("Another process is changing the service selection.")?;
     let selected = read_selection(base)?;
-    if selected.as_ref().is_some_and(|state| state.pending.is_some()) {
+    if selected
+        .as_ref()
+        .is_some_and(|state| state.pending.is_some())
+    {
         return Err("Another server update is already pending.".into());
     }
     if selected.as_ref() != Some(active) {
@@ -1189,7 +1245,9 @@ fn stage_update_request(base: &Path, active: Option<&Selection>, message: &Value
             .map_err(|error| error.to_string())?
             .is_none()
     {
-        return Err("The requested target runtime is missing, incomplete, or cannot run a trial.".into());
+        return Err(
+            "The requested target runtime is missing, incomplete, or cannot run a trial.".into(),
+        );
     }
     let pending = PendingUpdate {
         id: uuid::Uuid::new_v4().to_string(),
@@ -1226,7 +1284,8 @@ async fn active_child(
     {
         let mut command = configured_service_command(base, binary, log, unit)?;
         let channel = node::Channel::attach(&mut command, base, version, None).await?;
-        let child = crate::provider_run::Tree::new(&mut command).map_err(|error| error.to_string())?;
+        let child =
+            crate::provider_run::Tree::new(&mut command).map_err(|error| error.to_string())?;
         return Ok((child, Some(ActiveChannel::Node(channel))));
     }
     let mut command = service_command(base, version, log, unit)?;
@@ -1253,15 +1312,21 @@ async fn activate_trial(
     mut stop: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
     node_binary: Option<PathBuf>,
 ) -> Result<TrialResult> {
-    use crate::{provider_run::Tree, service_trial::{Context, ENV}};
-    let node_attempt = node_binary.as_ref().map(|_| uuid::Uuid::new_v4().to_string());
+    use crate::{
+        provider_run::Tree,
+        service_trial::{Context, ENV},
+    };
+    let node_attempt = node_binary
+        .as_ref()
+        .map(|_| uuid::Uuid::new_v4().to_string());
     let rollback = |status, reason: &str| {
         if let Some(attempt) = &node_attempt
             && !restore::node_trial_admitted(base, pending, attempt)?
         {
             restore::preserve_unadmitted_node_trial(base, pending, false)?;
         }
-        let recovery = restore::rollback_trial(base, &base.join("userdata"), pending, status, reason)?;
+        let recovery =
+            restore::rollback_trial(base, &base.join("userdata"), pending, status, reason)?;
         Ok(match recovery {
             restore::Recovery::Ready => TrialResult::Retry,
             restore::Recovery::HomeOwned => TrialResult::HomeOwned,
@@ -1272,15 +1337,30 @@ async fn activate_trial(
             restore::invalidate_contended_trial(base, pending)?;
             return Ok(TrialResult::HomeOwned);
         }
-        let code = status.code().map_or_else(|| "unknown".into(), |code| code.to_string());
+        let code = status
+            .code()
+            .map_or_else(|| "unknown".into(), |code| code.to_string());
         rollback("rolled-back", &format!("candidate-exited:{code}"))
     };
     let mut native_updates = None;
     let (mut command, channel) = if let Some(binary) = node_binary {
         let mut command = configured_service_command(base, binary, log, unit)?;
-        command.env("T3CODE_RUST_OWNERSHIP", std::env::current_exe().map_err(|error| error.to_string())?)
-            .env(node::OWNER_ATTEMPT, node_attempt.as_deref().expect("Node trial attempt"));
-        let channel = node::Channel::attach(&mut command, base, &pending.target_version, Some(&pending.id)).await?;
+        command
+            .env(
+                "T3CODE_RUST_OWNERSHIP",
+                std::env::current_exe().map_err(|error| error.to_string())?,
+            )
+            .env(
+                node::OWNER_ATTEMPT,
+                node_attempt.as_deref().expect("Node trial attempt"),
+            );
+        let channel = node::Channel::attach(
+            &mut command,
+            base,
+            &pending.target_version,
+            Some(&pending.id),
+        )
+        .await?;
         if !restore::preflight_node_trial(base, pending)? {
             restore::invalidate_contended_trial(base, pending)?;
             return Ok(TrialResult::HomeOwned);
@@ -1288,9 +1368,13 @@ async fn activate_trial(
         (command, TrialChannel::Node(channel))
     } else {
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-            .await.map_err(|error| error.to_string())?;
+            .await
+            .map_err(|error| error.to_string())?;
         let context = Context {
-            port: listener.local_addr().map_err(|error| error.to_string())?.port(),
+            port: listener
+                .local_addr()
+                .map_err(|error| error.to_string())?
+                .port(),
             token: uuid::Uuid::new_v4().to_string(),
             update_id: pending.id.clone(),
         };
@@ -1310,7 +1394,11 @@ async fn activate_trial(
     drop(command);
     let prepared = async {
         match channel {
-            TrialChannel::Native(listener, context) => wait_for_trial_ready(listener, context, &pending.target_version).await.map(PreparedChannel::Native),
+            TrialChannel::Native(listener, context) => {
+                wait_for_trial_ready(listener, context, &pending.target_version)
+                    .await
+                    .map(PreparedChannel::Native)
+            }
             TrialChannel::Node(mut channel) => {
                 let message = channel.receive().await?;
                 if message["type"] != "prepared" || message["updateId"] != pending.id {
@@ -1395,7 +1483,11 @@ async fn activate_trial(
     let reply = async {
         match &mut control {
             PreparedChannel::Native(control) => control.send("committed", json!({})).await,
-            PreparedChannel::Node(channel) => channel.send(json!({"type":"committed", "updateId": pending.id})).await,
+            PreparedChannel::Node(channel) => {
+                channel
+                    .send(json!({"type":"committed", "updateId": pending.id}))
+                    .await
+            }
         }
     };
     let sent = tokio::select! {
@@ -1429,7 +1521,9 @@ async fn wait_for_trial_ready(
     control.send("start", json!({})).await?;
     let prepared = control.expect("prepared").await?;
     if prepared["version"] != version
-        || !prepared["port"].as_u64().is_some_and(|port| (1..=u64::from(u16::MAX)).contains(&port))
+        || !prepared["port"]
+            .as_u64()
+            .is_some_and(|port| (1..=u64::from(u16::MAX)).contains(&port))
     {
         return Err("The staged trial reported an unexpected version or port".into());
     }

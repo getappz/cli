@@ -220,7 +220,14 @@ fn clone_source(cache: &Path, staging: &Path, commit: &str) -> Result<(), String
         (&["init", "--quiet"], quick),
         (&["remote", "add", "origin", REPOSITORY], quick),
         (
-            &["fetch", "--depth", "1", "--filter=blob:none", "origin", commit],
+            &[
+                "fetch",
+                "--depth",
+                "1",
+                "--filter=blob:none",
+                "origin",
+                commit,
+            ],
             slow,
         ),
         (&["checkout", "--quiet", "FETCH_HEAD"], slow),
@@ -317,8 +324,14 @@ mod tests {
     #[test]
     fn picks_the_peeled_release_tag_and_falls_back_to_main() {
         let listing = "aaa\trefs/heads/main\nbbb\trefs/tags/v1.2.3\nccc\trefs/tags/v1.2.3^{}";
-        assert_eq!(pick_ref(listing, "1.2.3"), Some(("v1.2.3".into(), "ccc".into())));
-        assert_eq!(pick_ref(listing, "9.9.9"), Some(("main".into(), "aaa".into())));
+        assert_eq!(
+            pick_ref(listing, "1.2.3"),
+            Some(("v1.2.3".into(), "ccc".into()))
+        );
+        assert_eq!(
+            pick_ref(listing, "9.9.9"),
+            Some(("main".into(), "aaa".into()))
+        );
         assert_eq!(pick_ref("", "1.2.3"), None);
     }
 

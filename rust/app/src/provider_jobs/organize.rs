@@ -318,7 +318,9 @@ pub(super) fn check_target_limits(
     plan_caller: bool,
     thread_id: &str,
 ) -> std::result::Result<(), Refusal> {
-    let failed = |error: Box<dyn std::error::Error + Send + Sync>| ("orchestration_error", error.to_string());
+    let failed = |error: Box<dyn std::error::Error + Send + Sync>| {
+        ("orchestration_error", error.to_string())
+    };
     let modes: Option<(String, String)> = db
         .query_row(
             "SELECT runtime_mode,interaction_mode FROM orchestration_v2_projection_threads
@@ -328,7 +330,9 @@ pub(super) fn check_target_limits(
         )
         .optional()
         .map_err(|error| failed(error.into()))?;
-    let Some((mode, interaction)) = modes else { return Ok(()) };
+    let Some((mode, interaction)) = modes else {
+        return Ok(());
+    };
     let ceiling = &principal.runtime_mode_ceiling;
     let code = if rank(&mode).map_err(failed)? > rank(ceiling).map_err(failed)? {
         "runtime_mode_escalation_denied"
@@ -338,7 +342,12 @@ pub(super) fn check_target_limits(
         return Ok(());
     };
     let limit = if plan_caller { "plan" } else { "default" };
-    Err((code, format!("Thread \"{thread_id}\" runs in {mode}/{interaction}, above this caller's {ceiling}/{limit} limit. For linked calls, this limit is also capped by the link's approved access. This call does not create an approval request. Have the user act directly in the target thread through an authorized client.")))
+    Err((
+        code,
+        format!(
+            "Thread \"{thread_id}\" runs in {mode}/{interaction}, above this caller's {ceiling}/{limit} limit. For linked calls, this limit is also capped by the link's approved access. This call does not create an approval request. Have the user act directly in the target thread through an authorized client."
+        ),
+    ))
 }
 
 pub(super) fn read_thread(tx: &Transaction, thread_id: &str) -> Result<Value> {
@@ -507,7 +516,9 @@ pub(crate) fn adopt_folder(
         let at = timestamp(Utc::now());
         for (thread_id, title) in threads {
             if unfinished_work(&tx, thread_id)? {
-                return Err(format!("\"{title}\" is still working. Finish or stop it first.").into());
+                return Err(
+                    format!("\"{title}\" is still working. Finish or stop it first.").into(),
+                );
             }
             tx.execute(
                 "UPDATE scheduled_tasks SET project_id=?1 WHERE project_id<>?1 AND thread_id=?2",

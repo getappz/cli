@@ -47,14 +47,85 @@ fn binding(entry: &Value, profiles: impl Fn(&str) -> Option<String>) -> String {
     fields.insert("commandPath".into(), text("commandPath", ""));
     fields.insert("distribution".into(), text("distribution", "auto"));
     fields.insert("authMethodId".into(), text("authMethodId", ""));
-    let mut environment = entry["environment"].as_array().cloned().unwrap_or_default();
-    environment.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    let raw = entry["environment"].as_array().cloned().unwrap_or_default();
+    let mut environment: Vec<Value> = raw.iter().map(decoded_variable).collect();
+    environment.sort_by(|a, b| {
+        locale_order(
+            a["name"].as_str().unwrap_or(""),
+            b["name"].as_str().unwrap_or(""),
+        )
+    });
     fields.insert("environment".into(), environment.into());
+    // Node reads profiles from the launch environment, where instance variables win.
+    let configured = |profile: &str| {
+        raw.iter()
+            .filter(|variable| {
+                let name = variable["name"].as_str().unwrap_or("").trim();
+                if cfg!(windows) {
+                    name.eq_ignore_ascii_case(profile)
+                } else {
+                    name == profile
+                }
+            })
+            .filter(|variable| variable.get("secret").is_none())
+            .last()
+            .map(|variable| variable["value"].as_str().unwrap_or("").to_owned())
+    };
     fields.insert(
         "profiles".into(),
-        PROFILES.iter().map(|name| json!(profiles(name))).collect(),
+        PROFILES
+            .iter()
+            .map(|name| json!(configured(name).or_else(|| profiles(name))))
+            .collect(),
     );
     hash(&Value::Object(fields))
+}
+
+/// The decoded `ProviderInstanceEnvironmentVariable` Node hashes: schema key order, defaults
+/// filled, and a stored secret reference moved into `value`.
+fn decoded_variable(stored: &Value) -> Value {
+    let mut variable = serde_json::Map::new();
+    variable.insert(
+        "name".into(),
+        json!(stored["name"].as_str().unwrap_or("").trim()),
+    );
+    let secret = stored.get("secret").filter(|secret| secret.is_object());
+    variable.insert(
+        "value".into(),
+        secret
+            .cloned()
+            .unwrap_or_else(|| json!(stored["value"].as_str().unwrap_or(""))),
+    );
+    variable.insert(
+        "sensitive".into(),
+        json!(secret.is_some() || stored["sensitive"] == true),
+    );
+    if let Some(redacted) = stored
+        .get("valueRedacted")
+        .filter(|value| value.is_boolean())
+    {
+        variable.insert("valueRedacted".into(), redacted.clone());
+    }
+    Value::Object(variable)
+}
+
+/// `String.prototype.localeCompare` (ICU root collation) over environment variable names,
+/// which are limited to `[A-Za-z0-9_]`: `_` before digits before letters, case second with
+/// lower case first.
+fn locale_order(a: &str, b: &str) -> std::cmp::Ordering {
+    let primary = |text: &str| -> Vec<u32> {
+        text.chars()
+            .map(|c| match c {
+                '_' => 0,
+                '0'..='9' => 1 + c as u32 - '0' as u32,
+                _ => 100 + c.to_ascii_lowercase() as u32,
+            })
+            .collect()
+    };
+    let tertiary = |text: &str| -> Vec<bool> { text.chars().map(|c| c.is_uppercase()).collect() };
+    primary(a)
+        .cmp(&primary(b))
+        .then_with(|| tertiary(a).cmp(&tertiary(b)))
 }
 
 fn current_binding(dir: &Path, instance: &str) -> String {
@@ -189,6 +260,33 @@ mod tests {
             assert!(!read(&file, &changed));
             assert!(!read(&file, &signed_in), "a changed binding is forgotten");
         }
+    }
+
+    /// Expected hashes come from Node's `JSON.stringify` + SHA-256 over the decoded settings,
+    /// so a sign-in Node recorded is still honoured.
+    #[test]
+    fn hashes_match_what_node_recorded() {
+        let stored = entry(
+            json!({"source":"local","commandArgs":["--acp"],"agentId":" devin ","customModels":["m"]}),
+            json!([
+                {"sensitive":true,"value":"tok","name":"b_KEY"},
+                {"name":"A_B","value":"","secret":{"provider":"onepassword","reference":"op://x/y/z"}},
+                {"name":"AB","value":"1"},
+                {"name":"HOME","value":"/home/inst"},
+            ]),
+        );
+        let host = |name: &str| match name {
+            "HOME" => Some("/home/host".to_owned()),
+            "APPDATA" => Some("C:/AppData".to_owned()),
+            _ => None,
+        };
+        assert_eq!(
+            binding(&stored, host),
+            "6fed9a5ef91a094d4d750b4a605a7495fa5ac4ddcf8d254ac6e9ed895766f922"
+        );
+        assert!(path(Path::new("/t3/userdata"), "acp_devin").ends_with(
+            "acp-auth-8c7323ff3b40ca87b7293cc6e7e4f11cb9cb840d00f5109fe86cde2ce1176c78.json"
+        ));
     }
 
     #[test]

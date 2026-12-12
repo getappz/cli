@@ -62,12 +62,19 @@ impl Context {
             }
             Some(RevisionContext {
                 feedback: feedback.to_owned(),
-                previous_thread_link: evidence["threadLink"].as_str()
-                    .filter(|url| url.len() <= REVIEW_LINK_BYTES).map(str::to_owned),
-                pull_requests: evidence["pullRequests"].as_array().into_iter().flatten()
+                previous_thread_link: evidence["threadLink"]
+                    .as_str()
+                    .filter(|url| url.len() <= REVIEW_LINK_BYTES)
+                    .map(str::to_owned),
+                pull_requests: evidence["pullRequests"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
                     .filter_map(|pull| pull["url"].as_str())
                     .filter(|url| url.len() <= REVIEW_LINK_BYTES)
-                    .take(REVIEW_PR_LINKS).map(str::to_owned).collect(),
+                    .take(REVIEW_PR_LINKS)
+                    .map(str::to_owned)
+                    .collect(),
             })
         } else {
             None
@@ -106,9 +113,15 @@ impl Context {
         if let Some(revision) = &self.revision {
             nonblank(&revision.feedback)?;
             if revision.feedback.len() > review::FEEDBACK_BYTES
-                || revision.previous_thread_link.as_ref().is_some_and(|url| url.len() > REVIEW_LINK_BYTES)
+                || revision
+                    .previous_thread_link
+                    .as_ref()
+                    .is_some_and(|url| url.len() > REVIEW_LINK_BYTES)
                 || revision.pull_requests.len() > REVIEW_PR_LINKS
-                || revision.pull_requests.iter().any(|url| url.len() > REVIEW_LINK_BYTES)
+                || revision
+                    .pull_requests
+                    .iter()
+                    .any(|url| url.len() > REVIEW_LINK_BYTES)
             {
                 return Err(StatusCode::PAYLOAD_TOO_LARGE);
             }
@@ -181,9 +194,9 @@ pub(super) struct WorkerResult {
 
 impl Worker {
     pub(super) fn completed(&self) -> Option<&WorkerResult> {
-        self.result.as_ref().filter(|result|
-            result.status == "completed" && result.job_state == "completed"
-        )
+        self.result
+            .as_ref()
+            .filter(|result| result.status == "completed" && result.job_state == "completed")
     }
 
     pub(super) fn active(&self) -> bool {
@@ -473,18 +486,19 @@ fn reserve(
         return Err(StatusCode::PRECONDITION_FAILED);
     }
     let revision_requested = matches!(task.status, TaskStatus::Pending) && feedback.is_some();
-    if !revision_requested && (task
-        .linked_worker
-        .as_ref()
-        .and_then(|w| w.result.as_ref())
-        .is_some_and(|result| result.status == "completed")
-        || task
-            .thread_id
+    if !revision_requested
+        && (task
+            .linked_worker
             .as_ref()
-            .map(|thread| dispatch::latest(&main, thread))
-            .transpose()?
-            .flatten()
-            .is_some_and(|(_, status, _)| status == "completed"))
+            .and_then(|w| w.result.as_ref())
+            .is_some_and(|result| result.status == "completed")
+            || task
+                .thread_id
+                .as_ref()
+                .map(|thread| dispatch::latest(&main, thread))
+                .transpose()?
+                .flatten()
+                .is_some_and(|(_, status, _)| status == "completed"))
     {
         return Err(StatusCode::CONFLICT);
     }
@@ -689,7 +703,12 @@ fn transcript(main: &Connection, worker: &WorkerResult, offset: u32) -> Result<V
     ))?;
     let rows = internal(query.query_map(
         params![worker.thread_id, worker.run_id, PAGE_SIZE + 1, offset],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?.unwrap_or_default())),
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            ))
+        },
     ))?;
     let mut messages = Vec::new();
     let mut older = None;
@@ -701,7 +720,11 @@ fn transcript(main: &Connection, worker: &WorkerResult, offset: u32) -> Result<V
         let (role, text) = internal(row)?;
         // shortcut: exceptionally long messages are clipped to fit the 64 KiB peer reply, until chunked messages are supported.
         let truncated = internal(serde_json::to_string(&text))?.len() > 16 * 1024;
-        let content = if truncated { dispatch::bounded(&text, 2048) } else { &text };
+        let content = if truncated {
+            dispatch::bounded(&text, 2048)
+        } else {
+            &text
+        };
         messages.push(json!({"role":role,"text":content,"truncated":truncated}));
     }
     messages.reverse();

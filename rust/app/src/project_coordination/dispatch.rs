@@ -119,7 +119,8 @@ pub(super) fn overview(
     let completed = state.completed_tasks();
     for (index, task) in state.tasks.iter().enumerate() {
         if !task.dependency_ids.is_empty() {
-            value["tasks"][index]["blockedBy"] = json!(task.blocked_by(&completed).collect::<Vec<_>>());
+            value["tasks"][index]["blockedBy"] =
+                json!(task.blocked_by(&completed).collect::<Vec<_>>());
         }
         if let Some(worker) = &task.linked_worker {
             let info = &mut value["tasks"][index];
@@ -322,7 +323,11 @@ fn new_intent(
                 return Err(StatusCode::CONFLICT);
             }
             let message = match entry.review_feedback() {
-                Some(feedback) => prompt(state, &format!("{text}\n\nRequested changes:\n{feedback}"), false),
+                Some(feedback) => prompt(
+                    state,
+                    &format!("{text}\n\nRequested changes:\n{feedback}"),
+                    false,
+                ),
                 None => prompt(state, text, false),
             };
             Ok(Intent {

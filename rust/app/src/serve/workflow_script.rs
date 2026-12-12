@@ -7,9 +7,17 @@ use std::{io::Read, path::Path};
 const BYTE_CAP: u64 = 256 * 1024;
 
 pub(super) fn read(payload: &Value) -> Option<Result<Value, Value>> {
-    payload["threadId"].as_str().filter(|id| !id.trim().is_empty())?;
-    let script = payload["scriptPath"].as_str().map(str::trim).filter(|path| !path.is_empty())?;
-    let root = std::env::home_dir().unwrap_or_default().join(".claude").join("projects");
+    payload["threadId"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())?;
+    let script = payload["scriptPath"]
+        .as_str()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())?;
+    let root = std::env::home_dir()
+        .unwrap_or_default()
+        .join(".claude")
+        .join("projects");
     Some(read_contained(script, &root).map_err(|(reason, path)| {
         json!({"_tag":"OrchestrationGetWorkflowScriptError","reason":reason,"scriptPath":path})
     }))
@@ -20,7 +28,10 @@ fn read_contained(script: &str, root: &Path) -> Result<Value, (&'static str, Str
     if !Path::new(script).is_absolute() || !js(Path::new(script)) {
         return Err(("invalid-path", script.into()));
     }
-    let real = |path: &Path| path.canonicalize().map(crate::provider_jobs::catalog::strip_verbatim);
+    let real = |path: &Path| {
+        path.canonicalize()
+            .map(crate::provider_jobs::catalog::strip_verbatim)
+    };
     let root = real(root).map_err(|_| ("root-unavailable", script.to_owned()))?;
     let resolved = real(Path::new(script)).map_err(|_| ("not-found", script.to_owned()))?;
     let shown = resolved.display().to_string();
@@ -46,7 +57,10 @@ fn read_contained(script: &str, root: &Path) -> Result<Value, (&'static str, Str
         return Err(("changed-during-read", shown));
     }
     let mut bytes = Vec::new();
-    (&mut file).take(BYTE_CAP).read_to_end(&mut bytes).map_err(failed)?;
+    (&mut file)
+        .take(BYTE_CAP)
+        .read_to_end(&mut bytes)
+        .map_err(failed)?;
     let truncated = meta.len() > bytes.len() as u64;
     Ok(json!({"scriptPath": shown, "contents": decode(&bytes, truncated), "truncated": truncated}))
 }
@@ -114,7 +128,9 @@ mod tests {
     use super::*;
 
     fn reason(script: &Path, root: &Path) -> &'static str {
-        read_contained(script.to_str().unwrap(), root).unwrap_err().0
+        read_contained(script.to_str().unwrap(), root)
+            .unwrap_err()
+            .0
     }
 
     #[test]
@@ -127,13 +143,23 @@ mod tests {
         let read = read_contained(script.to_str().unwrap(), &root).unwrap();
         assert_eq!(read["contents"], "export default 1;\n");
         assert_eq!(read["truncated"], false);
-        let canonical = crate::provider_jobs::catalog::strip_verbatim(script.canonicalize().unwrap());
+        let canonical =
+            crate::provider_jobs::catalog::strip_verbatim(script.canonicalize().unwrap());
         assert_eq!(read["scriptPath"], canonical.display().to_string());
 
-        assert_eq!(read_contained("flow.js", &root).unwrap_err().0, "invalid-path");
-        assert_eq!(reason(&root.join("p").join("flow.ts"), &root), "invalid-path");
+        assert_eq!(
+            read_contained("flow.js", &root).unwrap_err().0,
+            "invalid-path"
+        );
+        assert_eq!(
+            reason(&root.join("p").join("flow.ts"), &root),
+            "invalid-path"
+        );
         assert_eq!(reason(&root.join("p").join("gone.js"), &root), "not-found");
-        assert_eq!(reason(&script, &home.path().join("missing")), "root-unavailable");
+        assert_eq!(
+            reason(&script, &home.path().join("missing")),
+            "root-unavailable"
+        );
         let outside = home.path().join("outside.js");
         std::fs::write(&outside, "").unwrap();
         assert_eq!(reason(&outside, &root), "outside-root");
@@ -152,7 +178,10 @@ mod tests {
         std::fs::write(&script, &source).unwrap();
         let read = read_contained(script.to_str().unwrap(), &root).unwrap();
         assert_eq!(read["truncated"], true);
-        assert_eq!(read["contents"].as_str().unwrap().len(), BYTE_CAP as usize - 1);
+        assert_eq!(
+            read["contents"].as_str().unwrap().len(),
+            BYTE_CAP as usize - 1
+        );
         assert_eq!(decode(b"a\xffb", false), "a\u{FFFD}b");
     }
 }

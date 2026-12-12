@@ -8,7 +8,11 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 /// Node's `hiddenWhileLinksOff`: these tools are listed and callable only while the beta is on.
-pub(super) const TOOLS: [&str; 3] = ["t3_environment_link", "t3_environment_links", "t3_environment_unlink"];
+pub(super) const TOOLS: [&str; 3] = [
+    "t3_environment_link",
+    "t3_environment_links",
+    "t3_environment_unlink",
+];
 
 const OFF: &str = "Linked environments is off on this machine, so no tool can act on another machine. Leave out environmentId to work here; the user can turn it on in Settings → Labs.";
 const NOT_LISTED: &str =

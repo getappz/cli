@@ -43,7 +43,10 @@ fn refuse(message: impl Into<String>) -> Failure {
 }
 
 fn store_failure<E>(_: E) -> Failure {
-    ("orchestration_error", "The HTML render could not be saved.".into())
+    (
+        "orchestration_error",
+        "The HTML render could not be saved.".into(),
+    )
 }
 
 macro_rules! pattern {
@@ -161,7 +164,10 @@ fn read_page_file(dir: &Path, requested: &str) -> Result<String, Failure> {
         .read_to_end(&mut bytes)
         .map_err(|_| unreadable())?;
     let html = String::from_utf8_lossy(&bytes).into_owned();
-    pattern!(DOCUMENT_START, r"(?i)^[\s\u{feff}]*<(?:!doctype\s+html|html)[\s>]");
+    pattern!(
+        DOCUMENT_START,
+        r"(?i)^[\s\u{feff}]*<(?:!doctype\s+html|html)[\s>]"
+    );
     // Like the image check, judge the bytes: a renamed .env or key does not start like a page.
     DOCUMENT_START
         .is_match(&html)
@@ -350,10 +356,7 @@ fn blank_non_markup(html: &str) -> String {
 }
 
 fn has_viewport_meta(markup: &str) -> bool {
-    pattern!(
-        META,
-        r#"(?i)<meta([\s/](?:[^"'<>]|"[^"]*"|'[^']*')*)>"#
-    );
+    pattern!(META, r#"(?i)<meta([\s/](?:[^"'<>]|"[^"]*"|'[^']*')*)>"#);
     pattern!(
         ATTRIBUTE,
         r#"([^\s"'/<=>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?"#
@@ -443,8 +446,15 @@ fn find_local_images(html: &str) -> Vec<Reference> {
     macro_rules! raw_element {
         ($name:literal) => {
             concat!(
-                "<", $name, r"(?:[\s/]", tag_end!(), r"|>)[\s\S]*?(?:</", $name, r"(?:[\s/]",
-                tag_end!(), "|>)|$)"
+                "<",
+                $name,
+                r"(?:[\s/]",
+                tag_end!(),
+                r"|>)[\s\S]*?(?:</",
+                $name,
+                r"(?:[\s/]",
+                tag_end!(),
+                "|>)|$)"
             )
         };
     }
@@ -492,7 +502,8 @@ fn find_local_images(html: &str) -> Vec<Reference> {
     let mut from = 0;
     while let Some(captures) = LOCAL_IMAGE.captures_at(&scan, from) {
         let whole = captures.get(0).unwrap();
-        let group = (0..4).find_map(|at| Some((captures.get(at * 2 + 1)?, captures.get(at * 2 + 2))));
+        let group =
+            (0..4).find_map(|at| Some((captures.get(at * 2 + 1)?, captures.get(at * 2 + 2))));
         let Some((path, fragment)) = group else { break };
         let (start, end) = (path.start(), fragment.map_or(path.end(), |f| f.start()));
         let raw = &html[start..end];
@@ -501,7 +512,10 @@ fn find_local_images(html: &str) -> Vec<Reference> {
             continue;
         }
         from = whole.end();
-        while context.as_ref().is_some_and(|c| c.get(0).unwrap().end() <= start) {
+        while context
+            .as_ref()
+            .is_some_and(|c| c.get(0).unwrap().end() <= start)
+        {
             context = contexts.next();
         }
         // A path in the text between tags is visible text, never an image reference.
@@ -514,7 +528,10 @@ fn find_local_images(html: &str) -> Vec<Reference> {
         let attribute = current.get(1).is_none()
             && opening.len() > 1
             && opening[1].is_ascii_alphabetic()
-            && !source.as_str().to_ascii_lowercase().starts_with("<plaintext")
+            && !source
+                .as_str()
+                .to_ascii_lowercase()
+                .starts_with("<plaintext")
             && end <= source.end();
         let path = if attribute {
             decode_attribute(raw)
@@ -569,11 +586,16 @@ fn path_candidates(reference: &str) -> Vec<PathBuf> {
     } else {
         reference.to_owned()
     };
-    let well_formed = literal.split('%').skip(1).all(|part| {
-        part.len() >= 2 && part.bytes().take(2).all(|byte| byte.is_ascii_hexdigit())
-    });
+    let well_formed = literal
+        .split('%')
+        .skip(1)
+        .all(|part| part.len() >= 2 && part.bytes().take(2).all(|byte| byte.is_ascii_hexdigit()));
     let decoded = well_formed
-        .then(|| percent_encoding::percent_decode_str(&literal).decode_utf8().ok())
+        .then(|| {
+            percent_encoding::percent_decode_str(&literal)
+                .decode_utf8()
+                .ok()
+        })
         .flatten()
         .filter(|decoded| {
             *decoded != literal && !decoded.contains('\0') && !is_network_path(decoded)

@@ -4,8 +4,8 @@
 //! come from Node's migrations.
 
 mod edit;
-pub(crate) mod mcp;
 mod input;
+pub(crate) mod mcp;
 mod runner;
 mod schedule;
 mod template;
@@ -29,11 +29,17 @@ pub(in crate::serve) struct TaskError {
 
 impl TaskError {
     fn new(message: impl Into<String>, task_id: &str) -> Self {
-        Self { message: message.into(), task_id: Some(task_id.to_owned()) }
+        Self {
+            message: message.into(),
+            task_id: Some(task_id.to_owned()),
+        }
     }
 
     fn general(message: &str) -> Self {
-        Self { message: message.to_owned(), task_id: None }
+        Self {
+            message: message.to_owned(),
+            task_id: None,
+        }
     }
 
     /// The error as the socket sends it.
@@ -106,7 +112,12 @@ fn policy_block(
 }
 
 /// All tasks, or just `only`.
-fn read_tasks(db: &Connection, operate: bool, policy_block: Option<&str>, only: Option<&str>) -> Result<Vec<Value>> {
+fn read_tasks(
+    db: &Connection,
+    operate: bool,
+    policy_block: Option<&str>,
+    only: Option<&str>,
+) -> Result<Vec<Value>> {
     // Not updated_at: toggles, runs and edits rewrite it, and clients render this order as-is.
     let mut query = db.prepare(
         "SELECT task_id,title,prompt,enabled,schedule_json,project_id,thread_id,thread_mode,
@@ -132,7 +143,12 @@ fn read_tasks(db: &Connection, operate: bool, policy_block: Option<&str>, only: 
             "lastRunError": row.get::<_, Option<String>>(19)?,
             "runCount": row.get::<_, i64>(20)?,
         });
-        Ok((task, row.get::<_, Option<String>>(7)?, row.get::<_, Option<String>>(21)?, row.get::<_, Option<String>>(22)?.is_some()))
+        Ok((
+            task,
+            row.get::<_, Option<String>>(7)?,
+            row.get::<_, Option<String>>(21)?,
+            row.get::<_, Option<String>>(22)?.is_some(),
+        ))
     })?;
     let mut tasks = Vec::new();
     for row in rows {
@@ -187,8 +203,20 @@ mod tests {
     fn lists_tasks_newest_first_in_nodes_shape() {
         let db = Connection::open_in_memory().unwrap();
         db.execute(TABLE, []).unwrap();
-        insert(&db, "older", r#"{"type":"once","runAt":"2026-12-07T15:54:29.657Z"}"#, "2026-12-01T00:00:00.000Z", None);
-        insert(&db, "newer", r#"{"type":"interval","everyMinutes":5}"#, "2026-12-02T00:00:00.000Z", None);
+        insert(
+            &db,
+            "older",
+            r#"{"type":"once","runAt":"2026-12-07T15:54:29.657Z"}"#,
+            "2026-12-01T00:00:00.000Z",
+            None,
+        );
+        insert(
+            &db,
+            "newer",
+            r#"{"type":"interval","everyMinutes":5}"#,
+            "2026-12-02T00:00:00.000Z",
+            None,
+        );
         let tasks = read_tasks(&db, true, None, None).unwrap();
         assert_eq!(tasks[0]["id"], "newer");
         assert_eq!(
@@ -212,7 +240,13 @@ mod tests {
     fn webhook_endpoints_are_only_shown_to_operators_and_policy_blocks_are_reported() {
         let db = Connection::open_in_memory().unwrap();
         db.execute(TABLE, []).unwrap();
-        insert(&db, "scheduled-task:a b", r#"{"type":"webhook","signature":null}"#, "2026-12-01T00:00:00.000Z", Some("tok"));
+        insert(
+            &db,
+            "scheduled-task:a b",
+            r#"{"type":"webhook","signature":null}"#,
+            "2026-12-01T00:00:00.000Z",
+            Some("tok"),
+        );
         let block = "Example Corp's policy does not allow webhook tasks.";
         let operator = &read_tasks(&db, true, Some(block), None).unwrap()[0];
         assert_eq!(

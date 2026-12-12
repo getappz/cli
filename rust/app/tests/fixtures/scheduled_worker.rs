@@ -18,7 +18,16 @@ fn main() {
     let mut prompt = String::new();
     std::io::stdin().read_to_string(&mut prompt).unwrap();
     assert!(prompt.ends_with("Inspect the scheduled report"));
-    writeln!(std::fs::OpenOptions::new().append(true).create(true).open("scheduled-runs").unwrap(),"{}",args.iter().any(|arg|arg=="resume")).unwrap();
+    writeln!(
+        std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open("scheduled-runs")
+            .unwrap(),
+        "{}",
+        args.iter().any(|arg| arg == "resume")
+    )
+    .unwrap();
     println!(
         "{}",
         r#"{"type":"thread.started","thread_id":"12345678-1234-4abc-8123-123456789abc"}"#

@@ -153,7 +153,10 @@ pub(super) fn older_settled(dir: &Path, input: &Value) -> Result<Value> {
     };
     let projects = match &input["projectIds"] {
         Value::Null => None,
-        ids if ids.as_array().is_some_and(|ids| ids.iter().all(Value::is_string)) => {
+        ids if ids
+            .as_array()
+            .is_some_and(|ids| ids.iter().all(Value::is_string)) =>
+        {
             Some(ids.to_string())
         }
         _ => return Err(INVALID.into()),
@@ -194,7 +197,9 @@ pub(super) fn older_settled(dir: &Path, input: &Value) -> Result<Value> {
             ))?;
             let mut rows = query.query(rusqlite::params![settled_at, after_id, projects])?;
             while let Some(row) = rows.next()? {
-                counts.push(json!({"projectId":row.get::<_, String>(0)?,"count":row.get::<_, i64>(1)?}));
+                counts.push(
+                    json!({"projectId":row.get::<_, String>(0)?,"count":row.get::<_, i64>(1)?}),
+                );
             }
         }
         let mut threads = if ids.is_empty() {
@@ -657,7 +662,9 @@ mod tests {
         ))
         .unwrap();
         drop(db);
-        let snapshot = Feed::default().read_with_activity(dir.path(), true).unwrap();
+        let snapshot = Feed::default()
+            .read_with_activity(dir.path(), true)
+            .unwrap();
         let thread = &snapshot["threads"][0];
         assert_eq!(
             thread["pendingBackgroundTasks"],

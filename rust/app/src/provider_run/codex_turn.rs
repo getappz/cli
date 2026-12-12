@@ -53,7 +53,9 @@ impl Idle {
                             _ => return false,
                         }
                     }
-                    if frame["method"] == "thread/closed" && frame["params"]["threadId"] == self.session {
+                    if frame["method"] == "thread/closed"
+                        && frame["params"]["threadId"] == self.session
+                    {
                         closed = true;
                     }
                     if acknowledged && closed {
@@ -80,7 +82,10 @@ impl Pool {
         // Drop expired processes outside the lock so checkout never waits on process teardown.
         let expired: Vec<_> = {
             let mut idle = self.idle.lock().unwrap();
-            let count = idle.iter().take_while(|entry| entry.since.elapsed() >= IDLE_TIMEOUT).count();
+            let count = idle
+                .iter()
+                .take_while(|entry| entry.since.elapsed() >= IDLE_TIMEOUT)
+                .count();
             idle.drain(..count).collect()
         };
         drop(expired);
@@ -90,9 +95,10 @@ impl Pool {
         let released = {
             let mut idle = self.idle.lock().unwrap();
             let mut released = Vec::new();
-            while let Some(index) = idle.iter().position(|entry| {
-                entry.thread_id == thread_id && entry.ordinal <= through
-            }) {
+            while let Some(index) = idle
+                .iter()
+                .position(|entry| entry.thread_id == thread_id && entry.ordinal <= through)
+            {
                 released.extend(idle.remove(index));
             }
             released
@@ -107,22 +113,30 @@ impl Pool {
     pub(crate) fn release_instance(&self, instance: &str) {
         let released: VecDeque<_> = {
             let mut idle = self.idle.lock().unwrap();
-            let (released, kept) = std::mem::take(&mut *idle).into_iter().partition(|entry| entry.key.instance == instance);
+            let (released, kept) = std::mem::take(&mut *idle)
+                .into_iter()
+                .partition(|entry| entry.key.instance == instance);
             *idle = kept;
             released
         };
-        self.approvals.lock().unwrap().retain(|(key, _), _| key.instance != instance);
+        self.approvals
+            .lock()
+            .unwrap()
+            .retain(|(key, _), _| key.instance != instance);
         drop(released);
     }
 
     fn take(&self, key: &Key) -> Option<Idle> {
         let mut idle = self.idle.lock().unwrap();
-        let index = idle.iter().rposition(|entry| &entry.key == key && entry.since.elapsed() < IDLE_TIMEOUT)?;
+        let index = idle
+            .iter()
+            .rposition(|entry| &entry.key == key && entry.since.elapsed() < IDLE_TIMEOUT)?;
         idle.remove(index)
     }
 
     fn put(&self, key: Key, mut server: AppServer, session: String, thread_id: &str, ordinal: i64) {
-        let Ok(runtime_lease) = crate::codex_install::managed::executable_lease(&key.executable) else {
+        let Ok(runtime_lease) = crate::codex_install::managed::executable_lease(&key.executable)
+        else {
             return;
         };
         let unsubscribe = server.next_id();
@@ -132,10 +146,20 @@ impl Pool {
         }
         let evicted = {
             let mut idle = self.idle.lock().unwrap();
-            let evicted = if idle.len() >= IDLE_LIMIT { idle.pop_front() } else { None };
+            let evicted = if idle.len() >= IDLE_LIMIT {
+                idle.pop_front()
+            } else {
+                None
+            };
             idle.push_back(Idle {
-                key, server, session, thread_id: thread_id.into(), ordinal, unsubscribe,
-                since: Instant::now(), _runtime_lease: runtime_lease,
+                key,
+                server,
+                session,
+                thread_id: thread_id.into(),
+                ordinal,
+                unsubscribe,
+                since: Instant::now(),
+                _runtime_lease: runtime_lease,
             });
             evicted
         };
@@ -173,7 +197,11 @@ pub(super) fn run(
     };
     let startup = Instant::now() + Duration::from_secs(25);
     let warm = pool.take(&key).and_then(|mut idle| {
-        if idle.ready(&mut active) { Some(idle.server) } else { None }
+        if idle.ready(&mut active) {
+            Some(idle.server)
+        } else {
+            None
+        }
     });
     let warm = match warm {
         Some(mut server) => match open_thread(&mut server, turn, sandbox, startup, &mut active) {
@@ -196,15 +224,36 @@ pub(super) fn run(
         }
     };
     let approval_key = (key.clone(), session.clone());
-    let mut approvals = pool.approvals.lock().unwrap().remove(&approval_key)
-        .filter(|(mode, _)| mode == &turn.runtime_mode).map(|(_, kinds)| kinds).unwrap_or_default();
-    let result = run_on(&mut server, turn, &session, sandbox, startup, active, &force_stopped, response, steer, &mut approvals, emit);
+    let mut approvals = pool
+        .approvals
+        .lock()
+        .unwrap()
+        .remove(&approval_key)
+        .filter(|(mode, _)| mode == &turn.runtime_mode)
+        .map(|(_, kinds)| kinds)
+        .unwrap_or_default();
+    let result = run_on(
+        &mut server,
+        turn,
+        &session,
+        sandbox,
+        startup,
+        active,
+        &force_stopped,
+        response,
+        steer,
+        &mut approvals,
+        emit,
+    );
     // A force stop ends the provider session, along with what it was allowed to do.
     if force_stopped() {
         return result;
     }
     if !approvals.is_empty() {
-        pool.approvals.lock().unwrap().insert(approval_key, (turn.runtime_mode.clone(), approvals));
+        pool.approvals
+            .lock()
+            .unwrap()
+            .insert(approval_key, (turn.runtime_mode.clone(), approvals));
     }
     if result.is_ok() {
         pool.put(key, server, session, thread_id, ordinal);
@@ -219,7 +268,9 @@ fn open_thread(
     startup: Instant,
     active: &mut impl FnMut() -> bool,
 ) -> Result<String, String> {
-    let mut config: Map<_, _> = turn.mcp_servers()?.into_iter()
+    let mut config: Map<_, _> = turn
+        .mcp_servers()?
+        .into_iter()
         .map(|(name, config)| (format!("mcp_servers.{name}"), config))
         .collect();
     if let Some(preview) = &turn.preview {
@@ -343,7 +394,10 @@ fn run_on(
             next_read = now + Duration::from_secs(120);
         }
         if cancel_deadline.is_none() {
-            if steering.is_none() && now >= next_steer && let Some(turn_id) = &turn_id {
+            if steering.is_none()
+                && now >= next_steer
+                && let Some(turn_id) = &turn_id
+            {
                 next_steer = now + Duration::from_millis(250);
                 if let Some((message, input)) = steer()? {
                     let id = server.next_id();
@@ -358,7 +412,10 @@ fn run_on(
                 if let Some(answer) = response(id)? {
                     server.send(json!({"id":request.wire_id,"result":request.result(&answer)}))?;
                     if matches!(request.method, "legacy" | "approval")
-                        && matches!(answer["decision"].as_str(), Some("acceptForSession" | "acceptAlways"))
+                        && matches!(
+                            answer["decision"].as_str(),
+                            Some("acceptForSession" | "acceptAlways")
+                        )
                     {
                         approvals.insert(request.kind);
                     }
@@ -375,8 +432,7 @@ fn run_on(
             Err(_) if cancel_deadline.is_some() => return Err("Provider turn canceled".into()),
             Err(error) => return Err(error),
         };
-        if frame["method"].is_null()
-            && steering.as_ref().is_some_and(|(id, _)| frame["id"] == *id)
+        if frame["method"].is_null() && steering.as_ref().is_some_and(|(id, _)| frame["id"] == *id)
         {
             let (_, id) = steering.take().unwrap();
             let error = match AppServer::result(frame) {
@@ -390,17 +446,27 @@ fn run_on(
         if read_id.is_some() && read_id == frame["id"].as_u64() && frame["method"].is_null() {
             read_id = None;
             next_read = now + quiet_interval;
-            let Some(snapshot) = frame.pointer_mut("/result/thread") else { continue };
+            let Some(snapshot) = frame.pointer_mut("/result/thread") else {
+                continue;
+            };
             if cancel_deadline.is_some() || snapshot["id"] != session {
                 continue;
             }
             let Some(turn) = snapshot["turns"].as_array_mut().and_then(|turns| {
-                turns.iter_mut().find(|turn| turn["id"].as_str() == turn_id.as_deref())
-            }) else { continue };
-            if !matches!(turn["status"].as_str(), Some("completed" | "failed" | "interrupted")) {
+                turns
+                    .iter_mut()
+                    .find(|turn| turn["id"].as_str() == turn_id.as_deref())
+            }) else {
+                continue;
+            };
+            if !matches!(
+                turn["status"].as_str(),
+                Some("completed" | "failed" | "interrupted")
+            ) {
                 continue;
             }
-            frame = json!({"method":"turn/completed","params":{"threadId":session,"turn":turn.take()}});
+            frame =
+                json!({"method":"turn/completed","params":{"threadId":session,"turn":turn.take()}});
         }
         if frame["id"] == start_id && frame["method"].is_null() {
             let result = AppServer::result(frame)?;
@@ -427,18 +493,23 @@ fn run_on(
                 "item/commandExecution/requestApproval" => Some(("command", "approval")),
                 "item/fileChange/requestApproval" => Some(("file-change", "approval")),
                 "item/tool/requestUserInput" => Some(("user_input", "input")),
-                "item/permissions/requestApproval" if params["permissions"].is_object() =>
-                    Some((permission_kind(&params["permissions"]), "permissions")),
+                "item/permissions/requestApproval" if params["permissions"].is_object() => {
+                    Some((permission_kind(&params["permissions"]), "permissions"))
+                }
                 "execCommandApproval" => Some(("command", "legacy")),
                 "applyPatchApproval" => Some(("file-change", "legacy")),
                 "mcpServer/elicitation/request" => Some(("mcp-elicitation", "elicitation")),
                 _ => None,
             };
-            if requests.values().any(|request| request.wire_id == frame["id"]) {
+            if requests
+                .values()
+                .any(|request| request.wire_id == frame["id"])
+            {
                 continue;
             }
             if let Some((kind, protocol)) = request
-                && turn_id.is_some() && cancel_deadline.is_none()
+                && turn_id.is_some()
+                && cancel_deadline.is_none()
                 && if protocol == "legacy" {
                     params["conversationId"] == session
                 } else {
@@ -448,7 +519,11 @@ fn run_on(
                 }
             {
                 if matches!(protocol, "legacy" | "approval") && approvals.contains(kind) {
-                    let decision = if protocol == "legacy" { "approved_for_session" } else { "acceptForSession" };
+                    let decision = if protocol == "legacy" {
+                        "approved_for_session"
+                    } else {
+                        "acceptForSession"
+                    };
                     server.send(json!({"id":frame["id"],"result":{"decision":decision}}))?;
                     continue;
                 }
@@ -456,8 +531,13 @@ fn run_on(
                 if protocol == "elicitation" {
                     let acceptance = elicitation::result(params, "accept");
                     // Keep requests under T3's own MCP names interactive without an ownership lookup.
-                    let t3_server = matches!(params["serverName"].as_str(), Some("t3-code" | "t3-code-direct"));
-                    if acceptance["action"] != "accept" || (turn.runtime_mode == "full-access" && !t3_server) {
+                    let t3_server = matches!(
+                        params["serverName"].as_str(),
+                        Some("t3-code" | "t3-code-direct")
+                    );
+                    if acceptance["action"] != "accept"
+                        || (turn.runtime_mode == "full-access" && !t3_server)
+                    {
                         server.send(json!({"id":frame["id"],"result":acceptance}))?;
                         continue;
                     }
@@ -465,36 +545,58 @@ fn run_on(
                 } else if protocol == "legacy" {
                     projection["itemId"] = params["callId"].clone();
                     if let Some(command) = params["command"].as_array() {
-                        projection["command"] = command.iter().filter_map(Value::as_str)
-                            .collect::<Vec<_>>().join(" ").into();
+                        projection["command"] = command
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .into();
                     }
                     if kind == "file-change" {
-                        let changes = params["fileChanges"].as_object()
+                        let changes = params["fileChanges"]
+                            .as_object()
                             .or_else(|| params["changes"].as_object());
-                        let mut operations: Vec<_> = changes.into_iter().flatten().map(|(path, change)| {
-                            let mut operation = change["type"].as_str()
-                                .map_or_else(|| path.clone(), |kind| format!("{kind} {path}"));
-                            if change["type"] == "update"
-                                && let Some(destination) = change["move_path"].as_str().filter(|path| !path.is_empty())
-                            {
-                                operation.push_str(&format!(" -> {destination}"));
-                            }
-                            operation
-                        }).collect();
-                        if let Some(root) = params["grantRoot"].as_str().map(str::trim).filter(|root| !root.is_empty()) {
+                        let mut operations: Vec<_> = changes
+                            .into_iter()
+                            .flatten()
+                            .map(|(path, change)| {
+                                let mut operation = change["type"]
+                                    .as_str()
+                                    .map_or_else(|| path.clone(), |kind| format!("{kind} {path}"));
+                                if change["type"] == "update"
+                                    && let Some(destination) =
+                                        change["move_path"].as_str().filter(|path| !path.is_empty())
+                                {
+                                    operation.push_str(&format!(" -> {destination}"));
+                                }
+                                operation
+                            })
+                            .collect();
+                        if let Some(root) = params["grantRoot"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|root| !root.is_empty())
+                        {
                             operations.push(format!("write {root}"));
                         }
                         projection["command"] = operations.join("\n").into();
                     }
                 }
                 let id = uuid::Uuid::new_v4().to_string();
-                emit(&Event::Request { id: id.clone(), kind, params: projection })?;
-                requests.insert(id, PendingRequest {
-                    wire_id: frame["id"].clone(),
+                emit(&Event::Request {
+                    id: id.clone(),
                     kind,
-                    method: protocol,
-                    params: params.clone(),
-                });
+                    params: projection,
+                })?;
+                requests.insert(
+                    id,
+                    PendingRequest {
+                        wire_id: frame["id"].clone(),
+                        kind,
+                        method: protocol,
+                        params: params.clone(),
+                    },
+                );
             } else if method == "mcpServer/elicitation/request" {
                 server.send(json!({"id":frame["id"],"result":{"action":"cancel"}}))?;
             } else {
@@ -545,7 +647,8 @@ fn run_on(
                     assistant(&mut messages, id, text, false, &mut emit)?;
                 }
             }
-            let completed_at = turn["completedAt"].as_i64()
+            let completed_at = turn["completedAt"]
+                .as_i64()
                 .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
                 .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
             return Ok(Completed {
@@ -641,10 +744,12 @@ fn approval_policy(mode: &str) -> Value {
 fn permission_kind(permissions: &Value) -> &'static str {
     let filesystem = &permissions["fileSystem"];
     let requests = |access: &str| {
-        filesystem[access].as_array().is_some_and(|paths| !paths.is_empty())
-            || filesystem["entries"].as_array().is_some_and(|entries| {
-                entries.iter().any(|entry| entry["access"] == access)
-            })
+        filesystem[access]
+            .as_array()
+            .is_some_and(|paths| !paths.is_empty())
+            || filesystem["entries"]
+                .as_array()
+                .is_some_and(|entries| entries.iter().any(|entry| entry["access"] == access))
     };
     match (requests("write"), requests("read")) {
         (true, _) => "file-change",
@@ -677,7 +782,10 @@ impl PendingRequest {
             };
         }
         if self.kind == "user_input" {
-            let answers: Map<_, _> = answer["answers"].as_object().into_iter().flatten()
+            let answers: Map<_, _> = answer["answers"]
+                .as_object()
+                .into_iter()
+                .flatten()
                 .map(|(id, value)| (id.clone(), json!({"answers":value})))
                 .collect();
             return json!({"answers":answers});

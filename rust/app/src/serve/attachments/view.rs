@@ -8,25 +8,53 @@ const REFERENCE_VIEW: &str = "attachment-project-reference-view";
 const HTML_MIME: &str = "text/html; charset=utf-8";
 const SVG_MIME: &str = "image/svg+xml";
 
-pub(in crate::serve) fn issue_reference_view(authority: &auth::Authority, sid: &str, path: &str) -> Value {
+pub(in crate::serve) fn issue_reference_view(
+    authority: &auth::Authority,
+    sid: &str,
+    path: &str,
+) -> Value {
     let now = auth::millis();
     let exp = now + 120_000;
-    let token = authority.sign(&json!({"v":1,"kind":REFERENCE_VIEW,"sid":sid,"iat":now,"exp":exp,"path":path}));
+    let token = authority
+        .sign(&json!({"v":1,"kind":REFERENCE_VIEW,"sid":sid,"iat":now,"exp":exp,"path":path}));
     json!({"downloadPath":path,"relativeUrl":format!("{path}?access={token}"),"expiresAt":exp})
 }
 
-pub(in crate::serve) async fn reference_view(authority: Arc<auth::Authority>, request: Request) -> Response {
+pub(in crate::serve) async fn reference_view(
+    authority: Arc<auth::Authority>,
+    request: Request,
+) -> Response {
     let path = request.uri().path().to_owned();
-    let ticket = request.uri().query().and_then(|q| q.strip_prefix("access="))
-        .filter(|t| t.len() <= 4096).map(str::to_owned);
-    let bearer = request.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer ")).map(str::to_owned);
+    let ticket = request
+        .uri()
+        .query()
+        .and_then(|q| q.strip_prefix("access="))
+        .filter(|t| t.len() <= 4096)
+        .map(str::to_owned);
+    let bearer = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::to_owned);
     let file = tokio::task::spawn_blocking(move || {
         let allowed = match (bearer, ticket) {
-            (Some(token), None) => authority.bearer(&token).ok().is_some_and(|grant|
-                grant["permissions"].as_array().is_some_and(|scopes| scopes.iter().any(|s| s == READ_SCOPE))),
-            (None, Some(token)) => authority.verify(&token, REFERENCE_VIEW).ok().is_some_and(|claims|
-                claims["path"] == path && claims["sid"].as_str().is_some_and(|sid| authority.has_scope(sid, READ_SCOPE))),
+            (Some(token), None) => authority.bearer(&token).ok().is_some_and(|grant| {
+                grant["permissions"]
+                    .as_array()
+                    .is_some_and(|scopes| scopes.iter().any(|s| s == READ_SCOPE))
+            }),
+            (None, Some(token)) => {
+                authority
+                    .verify(&token, REFERENCE_VIEW)
+                    .ok()
+                    .is_some_and(|claims| {
+                        claims["path"] == path
+                            && claims["sid"]
+                                .as_str()
+                                .is_some_and(|sid| authority.has_scope(sid, READ_SCOPE))
+                    })
+            }
             _ => false,
         };
         if !allowed {
@@ -35,7 +63,10 @@ pub(in crate::serve) async fn reference_view(authority: Arc<auth::Authority>, re
         let db = shell::open(authority.dir()).ok()?;
         let tx = db.unchecked_transaction().ok()?;
         crate::project_coordination::references::download(authority.dir(), &tx, &path)
-    }).await.ok().flatten();
+    })
+    .await
+    .ok()
+    .flatten();
     let Some(file) = file else {
         return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response();
     };
@@ -133,17 +164,26 @@ pub(in crate::serve) fn issue_view(
     let token = authority.sign(&json!({"v":1,"kind":kind,"sid":session,"iat":now,"exp":exp,
         "file":file,"disposition":disposition,"label":label}));
     let mut result = json!({"relativeUrl":format!("{VIEW_PREFIX}{token}/{file}"),"expiresAt":exp});
-    if kind == IMAGE_VIEW && let Ok(path) = dir.join(&file).canonicalize()
+    if kind == IMAGE_VIEW
+        && let Ok(path) = dir.join(&file).canonicalize()
         && path.parent() == dir.canonicalize().ok().as_deref()
         && let Ok(f) = workspace_files::open(&path)
-        && let Some(dim) = super::assets::image_dimensions::from_file(&f) {
+        && let Some(dim) = super::assets::image_dimensions::from_file(&f)
+    {
         result["imageDimensions"] = dim;
     }
     Some(result)
 }
 
 pub(in crate::serve) async fn view(authority: Arc<auth::Authority>, request: Request) -> Response {
-    if let Some(response) = super::assets::serve(authority.clone(), request.uri().path().to_owned(), request.method().clone(), request.headers().clone()).await {
+    if let Some(response) = super::assets::serve(
+        authority.clone(),
+        request.uri().path().to_owned(),
+        request.method().clone(),
+        request.headers().clone(),
+    )
+    .await
+    {
         return response;
     }
     let Some((path, mime, disposition)) = authorize_view(authority, request.uri().path()).await
@@ -153,7 +193,12 @@ pub(in crate::serve) async fn view(authority: Arc<auth::Authority>, request: Req
     serve_file(path, mime, disposition, request).await
 }
 
-async fn serve_file(path: PathBuf, mime: &'static str, disposition: header::HeaderValue, request: Request) -> Response {
+async fn serve_file(
+    path: PathBuf,
+    mime: &'static str,
+    disposition: header::HeaderValue,
+    request: Request,
+) -> Response {
     let result = match ServeFile::new(path).oneshot(request).await {
         Ok(result) => result,
         Err(never) => match never {},

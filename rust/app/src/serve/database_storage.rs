@@ -145,7 +145,9 @@ pub(super) fn request_reclaim(dir: &Path, restartable: bool) -> Result<(), Strin
         ));
     }
     match fs::remove_file(dir.join(FAILURE)) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(unprepared(error)),
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(unprepared(error));
+        }
         _ => {}
     }
     let requested_at = std::time::SystemTime::UNIX_EPOCH
@@ -271,8 +273,10 @@ mod tests {
         std::fs::create_dir(&userdata).unwrap();
         crate::serve::bootstrap(&userdata).unwrap();
         let db = Connection::open(userdata.join("statev2.sqlite")).unwrap();
-        db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA auto_vacuum=NONE; VACUUM; PRAGMA journal_mode=WAL")
-            .unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode=DELETE; PRAGMA auto_vacuum=NONE; VACUUM; PRAGMA journal_mode=WAL",
+        )
+        .unwrap();
         (base, userdata)
     }
 
@@ -285,7 +289,10 @@ mod tests {
     fn reclaim_is_refused_without_a_supervisor_to_start_the_server_again() {
         let (_base, userdata) = predates_auto_vacuum();
         let reason = request_reclaim(&userdata, false).unwrap_err();
-        assert!(reason.starts_with("Stop Appz Studio on this machine, then run: "), "{reason}");
+        assert!(
+            reason.starts_with("Stop Appz Studio on this machine, then run: "),
+            "{reason}"
+        );
         assert!(reason.contains(" doctor "), "{reason}");
         assert!(!userdata.join("reclaim-requested").exists());
     }

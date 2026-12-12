@@ -54,7 +54,10 @@ fn decode_component(part: &str) -> Option<String> {
             return None;
         }
     }
-    percent_encoding::percent_decode_str(part).decode_utf8().ok().map(Into::into)
+    percent_encoding::percent_decode_str(part)
+        .decode_utf8()
+        .ok()
+        .map(Into::into)
 }
 
 /// An `EnvironmentId`/`ThreadId`/`MessageId`: trimmed, non-blank, at most 4096 units.
@@ -80,9 +83,16 @@ fn parse(href: &str) -> Option<Citation> {
     {
         return None;
     }
-    let pairs: Vec<(String, String)> = url.query_pairs().map(|(k, v)| (k.into(), v.into())).collect();
+    let pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect();
     let all = |key: &str| -> Vec<String> {
-        pairs.iter().filter(|(k, _)| k == key).map(|(_, v)| v.clone()).collect()
+        pairs
+            .iter()
+            .filter(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+            .collect()
     };
     let one = |key: &str| match <[String; 1]>::try_from(all(key)) {
         Ok([value]) => Some(value),
@@ -95,7 +105,10 @@ fn parse(href: &str) -> Option<Citation> {
     let offset = |key: &str| {
         let value = one(key)?;
         let digits = (1..=16).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_digit());
-        digits.then(|| value.parse::<u64>().ok()).flatten().filter(|&n| n <= MAX_SAFE_INTEGER)
+        digits
+            .then(|| value.parse::<u64>().ok())
+            .flatten()
+            .filter(|&n| n <= MAX_SAFE_INTEGER)
     };
     let (text, comment) = (one("text")?, one("comment"));
     let (prefix, suffix) = (one("prefix")?, one("suffix")?);
@@ -113,7 +126,10 @@ fn parse(href: &str) -> Option<Citation> {
     };
     let valid = !citation.text.trim().is_empty()
         && utf16_len(&citation.text) <= MAX_TEXT
-        && citation.comment.as_deref().is_none_or(|comment| utf16_len(comment) <= MAX_TEXT)
+        && citation
+            .comment
+            .as_deref()
+            .is_none_or(|comment| utf16_len(comment) <= MAX_TEXT)
         && utf16_len(&citation.prefix) <= CONTEXT
         && utf16_len(&citation.suffix) <= CONTEXT
         && citation.end > citation.start;
@@ -128,10 +144,15 @@ pub(super) fn expand(prompt: &str) -> String {
     let mut cursor = 0;
     for m in LINK.captures_iter(prompt) {
         let whole = m.get(0).expect("match");
-        let Some(citation) = parse(&m[1]) else { continue };
+        let Some(citation) = parse(&m[1]) else {
+            continue;
+        };
         let id = ids.entry(whole.as_str()).or_insert_with(|| {
             let id = format!("assistant-quote-{}", entries.len() + 1);
-            entries.push(Entry { id: id.clone(), citation });
+            entries.push(Entry {
+                id: id.clone(),
+                citation,
+            });
             id
         });
         text.push_str(&prompt[cursor..whole.start()]);

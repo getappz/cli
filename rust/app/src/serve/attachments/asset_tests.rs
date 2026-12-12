@@ -189,7 +189,11 @@ async fn inline_html_attachments_run_only_in_a_sandbox() {
         ("svg", "attachment", "application/octet-stream", "sandbox"),
     ] {
         let id = format!("thread-00000000-0000-4000-8000-000000000000-{ext}");
-        fs::write(state.path().join(format!("attachments/{id}.{ext}")), "<p>hi</p>").unwrap();
+        fs::write(
+            state.path().join(format!("attachments/{id}.{ext}")),
+            "<p>hi</p>",
+        )
+        .unwrap();
         let resource = json!({"attachmentId":id,"disposition":disposition});
         let issued = crate::serve::attachments::issue_view(&a, sid, &resource).unwrap();
         let request = Request::builder()

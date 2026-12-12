@@ -37,8 +37,7 @@ pub(super) fn call(
     tool: &str,
     args: &Value,
 ) -> Result<Value, String> {
-    let refuse =
-        |code: &str, message: &str| json!({"code":code,"message":message}).to_string();
+    let refuse = |code: &str, message: &str| json!({"code":code,"message":message}).to_string();
     let invalid = || refuse("invalid_params", &format!("Invalid arguments for {tool}"));
     let thread = principal
         .thread_id
@@ -57,7 +56,11 @@ pub(super) fn call(
             .map(str::trim)
             .filter(|tab| !tab.is_empty() && tab.encode_utf16().count() <= 128)
             .ok_or_else(invalid)?;
-        if !principal.scopes.iter().any(|s| s == "orchestration:operate") {
+        if !principal
+            .scopes
+            .iter()
+            .any(|s| s == "orchestration:operate")
+        {
             return Err(refuse("capability_denied", super::READ_ONLY_ATTACHMENT));
         }
         // Refuses a run that is no longer active.
@@ -71,7 +74,9 @@ pub(super) fn call(
         limit => limit.min(50) as usize,
     };
     let mut result = authority.preview_tabs(thread);
-    let sessions = result["sessions"].as_array_mut().ok_or("Preview tabs are unavailable.")?;
+    let sessions = result["sessions"]
+        .as_array_mut()
+        .ok_or("Preview tabs are unavailable.")?;
     let end = cursor.saturating_add(limit);
     let next = (end < sessions.len()).then_some(end);
     *sessions = std::mem::take(sessions)

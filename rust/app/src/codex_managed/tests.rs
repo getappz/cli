@@ -134,7 +134,15 @@ fn provider_managed_codex_does_not_expose_an_unshared_or_revoked_session() {
 
     sessions["sessions"][0]["scopes"] = json!(["chatgpt.tokens.use.direct"]);
     fs::write(&path, sessions.to_string()).unwrap();
-    assert!(account::access(&path, None, |_, _| Err(account::RenewalError::Disconnected), |_| {}).is_err());
+    assert!(
+        account::access(
+            &path,
+            None,
+            |_, _| Err(account::RenewalError::Disconnected),
+            |_| {}
+        )
+        .is_err()
+    );
     let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert!(saved["activeClientId"].is_null());
     assert_eq!(saved["sessions"], json!([other]));

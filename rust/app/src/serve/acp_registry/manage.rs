@@ -22,8 +22,7 @@ const CURSOR_MAX: usize = 65_536;
 const LEGACY_CURSOR_MAX: usize = 2_048;
 
 pub(crate) static AUTHENTICATION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:authenticat(?:e|ed|es|ing|ion)|credentials?|log(?:[\s-]+)?in)\b")
-        .unwrap()
+    Regex::new(r"(?i)\b(?:authenticat(?:e|ed|es|ing|ion)|credentials?|log(?:[\s-]+)?in)\b").unwrap()
 });
 
 struct Continuation {
@@ -64,7 +63,10 @@ impl Operation {
                 "providers_unsupported",
                 "The ACP agent does not advertise provider configuration.",
             ),
-            Self::Logout => error("logout_unsupported", "The ACP agent does not advertise logout."),
+            Self::Logout => error(
+                "logout_unsupported",
+                "The ACP agent does not advertise logout.",
+            ),
             Self::Import => error(
                 "session_resume_unsupported",
                 "The ACP agent cannot load or resume native sessions.",
@@ -126,7 +128,10 @@ impl Operation {
 }
 
 fn import_failed() -> Value {
-    error("session_import_failed", "Could not import the ACP session history.")
+    error(
+        "session_import_failed",
+        "Could not import the ACP session history.",
+    )
 }
 
 fn authentication() -> Value {
@@ -164,9 +169,8 @@ fn project(dir: &Path, payload: &Value) -> Result<PathBuf, Value> {
             .ok()
         })
         .flatten();
-    root.map(PathBuf::from).ok_or_else(|| {
-        error("project_not_found", format!("Project {id} was not found."))
-    })
+    root.map(PathBuf::from)
+        .ok_or_else(|| error("project_not_found", format!("Project {id} was not found.")))
 }
 
 /// Node's `AcpRegistrySessions.sessionManager` plus the management runtime's agent start.
@@ -245,14 +249,17 @@ fn imported(dir: &Path, instance: &str, session: &str) -> Result<Option<Imported
             |row| row.get(0),
         )
         .map_err(|_| failed())?;
-    Ok(Some(Imported { thread, pending, owned, project }))
+    Ok(Some(Imported {
+        thread,
+        pending,
+        owned,
+        project,
+    }))
 }
 
 /// Node's `IdAllocator.deriveThreadFromProviderThread` for an ACP Registry instance.
 fn imported_thread_id(instance: &str, session: &str) -> String {
-    let part = |value: &str| {
-        percent_encoding::utf8_percent_encode(value, COMPONENT).to_string()
-    };
+    let part = |value: &str| percent_encoding::utf8_percent_encode(value, COMPONENT).to_string();
     format!(
         "thread:provider:acpRegistry:provider-instance:{}:native-thread:{}",
         part(instance),
@@ -288,12 +295,20 @@ fn path(value: &Value, max: usize) -> Option<&str> {
 pub(crate) fn text(value: &Value, max: usize) -> Value {
     value.as_str().map_or(Value::Null, |text| {
         let text: String = text.trim().chars().take(max).collect();
-        if text.is_empty() { Value::Null } else { text.into() }
+        if text.is_empty() {
+            Value::Null
+        } else {
+            text.into()
+        }
     })
 }
 
 /// `server.listAcpRegistrySessions`.
-pub(in crate::serve) fn list_sessions(dir: &Path, payload: &Value, active: &impl Fn() -> bool) -> Reply {
+pub(in crate::serve) fn list_sessions(
+    dir: &Path,
+    payload: &Value,
+    active: &impl Fn() -> bool,
+) -> Reply {
     let instance = instance_id(payload).ok_or(Value::Null)?;
     let cursor = match payload.get("cursor") {
         None => None,
@@ -323,7 +338,10 @@ pub(in crate::serve) fn list_sessions(dir: &Path, payload: &Value, active: &impl
         Some((_, _, listed)) => listed,
         None => fetch_sessions(dir, instance, &cwd, cursor, active)?,
     };
-    let sessions = listed["sessions"].as_array_mut().map(std::mem::take).unwrap_or_default();
+    let sessions = listed["sessions"]
+        .as_array_mut()
+        .map(std::mem::take)
+        .unwrap_or_default();
     if sessions.len() <= MAX_LISTED_SESSIONS {
         listed["sessions"] = sessions.into();
         annotate(dir, instance, &mut listed)?;
@@ -432,7 +450,10 @@ fn fetch_sessions(
 fn annotate(dir: &Path, instance: &str, listed: &mut Value) -> Result<(), Value> {
     for session in listed["sessions"].as_array_mut().into_iter().flatten() {
         let id = session["sessionId"].as_str().unwrap_or_default().to_owned();
-        if let Some(Imported { thread, pending, .. }) = imported(dir, instance, &id)? {
+        if let Some(Imported {
+            thread, pending, ..
+        }) = imported(dir, instance, &id)?
+        {
             session["importedThreadId"] = thread.into();
             if pending {
                 session["nativeHistoryPending"] = true.into();
@@ -443,7 +464,11 @@ fn annotate(dir: &Path, instance: &str, listed: &mut Value) -> Result<(), Value>
 }
 
 /// `server.deleteAcpRegistrySession`.
-pub(in crate::serve) fn delete_session(dir: &Path, payload: &Value, active: &impl Fn() -> bool) -> Reply {
+pub(in crate::serve) fn delete_session(
+    dir: &Path,
+    payload: &Value,
+    active: &impl Fn() -> bool,
+) -> Reply {
     let instance = instance_id(payload).ok_or(Value::Null)?;
     let session = trimmed(&payload["sessionId"], 1_024).ok_or(Value::Null)?;
     let cwd = project(dir, payload)?;
@@ -469,7 +494,10 @@ pub(in crate::serve) fn delete_session(dir: &Path, payload: &Value, active: &imp
         .map_err(|failure| operation.failure(failure))?;
     drop(agent);
     let mut continuations = CONTINUATIONS.lock().unwrap_or_else(|e| e.into_inner());
-    for (_, entry) in continuations.iter_mut().filter(|(_, entry)| entry.instance == instance) {
+    for (_, entry) in continuations
+        .iter_mut()
+        .filter(|(_, entry)| entry.instance == instance)
+    {
         if let Some(sessions) = entry.listed["sessions"].as_array_mut() {
             sessions.retain(|listed| listed["sessionId"] != session);
         }
@@ -482,7 +510,11 @@ pub(in crate::serve) fn delete_session(dir: &Path, payload: &Value, active: &imp
 static IMPORTS: Mutex<()> = Mutex::new(());
 
 /// `server.importAcpRegistrySession`, as Node's `AcpRegistrySessions.importSession`.
-pub(in crate::serve) fn import_session(dir: &Path, payload: &Value, active: &impl Fn() -> bool) -> Reply {
+pub(in crate::serve) fn import_session(
+    dir: &Path,
+    payload: &Value,
+    active: &impl Fn() -> bool,
+) -> Reply {
     let instance = instance_id(payload).ok_or(Value::Null)?;
     let session = trimmed(&payload["sessionId"], 1_024).ok_or(Value::Null)?;
     let optional = |key: &str, max: usize| match payload.get(key) {
@@ -521,7 +553,9 @@ pub(in crate::serve) fn import_session(dir: &Path, payload: &Value, active: &imp
         failed["threadId"] = thread.clone().into();
         failed
     };
-    let history = agent.load_history(session, &cwd, active).map_err(|_| failed())?;
+    let history = agent
+        .load_history(session, &cwd, active)
+        .map_err(|_| failed())?;
     drop(agent);
     crate::provider_jobs::write_native_history(dir, &thread, history).map_err(|_| failed())?;
     Ok(json!({"threadId":thread,"imported":true}))
@@ -551,7 +585,10 @@ fn providers(agent: &mut AcpAgent, active: &impl Fn() -> bool) -> Reply {
                 .take(16)
                 .collect();
             let current = &provider["current"];
-            let current = match (opaque(&current["apiType"], 64), web_url(&current["baseUrl"])) {
+            let current = match (
+                opaque(&current["apiType"], 64),
+                web_url(&current["baseUrl"]),
+            ) {
                 (Some(api), Some(url)) => json!({"apiType":api,"baseUrl":url}),
                 _ => Value::Null,
             };
@@ -574,7 +611,11 @@ pub(crate) fn web_url(value: &Value) -> Option<String> {
 }
 
 /// `server.listAcpRegistryProviders`.
-pub(in crate::serve) fn list_providers(dir: &Path, payload: &Value, active: &impl Fn() -> bool) -> Reply {
+pub(in crate::serve) fn list_providers(
+    dir: &Path,
+    payload: &Value,
+    active: &impl Fn() -> bool,
+) -> Reply {
     let instance = instance_id(payload).ok_or(Value::Null)?;
     let cwd = project(dir, payload)?;
     let operation = Operation::ProvidersList;
@@ -671,7 +712,11 @@ pub(in crate::serve) fn configure_provider(
             format!("Could not stop live sessions before {action} the ACP provider."),
         ));
     }
-    let method = if disable { "providers/disable" } else { "providers/set" };
+    let method = if disable {
+        "providers/disable"
+    } else {
+        "providers/set"
+    };
     agent
         .call(method, request, active)
         .map_err(|failure| operation.failure(failure))?;
@@ -723,15 +768,40 @@ mod tests {
     #[test]
     fn failures_classify_like_node_management() {
         let reason = |operation: Operation, failure| operation.failure(failure)["reason"].clone();
-        let code = |code: i64, message: &str| Failure::Error(json!({"code":code,"message":message}));
-        assert_eq!(reason(Operation::List, code(-32601, "nope")), "session_list_unsupported");
-        assert_eq!(reason(Operation::ProvidersSet, code(-32601, "nope")), "providers_unsupported");
-        assert_eq!(reason(Operation::Logout, code(-32601, "nope")), "logout_unsupported");
-        assert_eq!(reason(Operation::Delete, code(-32000, "x")), "authentication_failed");
-        assert_eq!(reason(Operation::Delete, code(-1, "please log in first")), "authentication_failed");
-        assert_eq!(reason(Operation::Delete, code(-1, "boom")), "session_delete_failed");
-        assert_eq!(reason(Operation::ProvidersList, code(-1, "boom")), "providers_list_failed");
-        assert_eq!(reason(Operation::ProvidersDisable, code(-1, "boom")), "provider_configuration_failed");
+        let code =
+            |code: i64, message: &str| Failure::Error(json!({"code":code,"message":message}));
+        assert_eq!(
+            reason(Operation::List, code(-32601, "nope")),
+            "session_list_unsupported"
+        );
+        assert_eq!(
+            reason(Operation::ProvidersSet, code(-32601, "nope")),
+            "providers_unsupported"
+        );
+        assert_eq!(
+            reason(Operation::Logout, code(-32601, "nope")),
+            "logout_unsupported"
+        );
+        assert_eq!(
+            reason(Operation::Delete, code(-32000, "x")),
+            "authentication_failed"
+        );
+        assert_eq!(
+            reason(Operation::Delete, code(-1, "please log in first")),
+            "authentication_failed"
+        );
+        assert_eq!(
+            reason(Operation::Delete, code(-1, "boom")),
+            "session_delete_failed"
+        );
+        assert_eq!(
+            reason(Operation::ProvidersList, code(-1, "boom")),
+            "providers_list_failed"
+        );
+        assert_eq!(
+            reason(Operation::ProvidersDisable, code(-1, "boom")),
+            "provider_configuration_failed"
+        );
         assert_eq!(reason(Operation::List, code(-1, "boom")), "probe_failed");
         assert_eq!(
             Operation::List.failure(Failure::TimedOut)["message"],
@@ -793,7 +863,10 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
                 "nextCursor":"next","canLoad":true,"canResume":false,"canDelete":true})
         );
         let deleted = json!({"instanceId":"fake","projectId":"p","sessionId":"s1"});
-        assert_eq!(delete_session(&state, &deleted, &active).unwrap(), json!({"deleted":true}));
+        assert_eq!(
+            delete_session(&state, &deleted, &active).unwrap(),
+            json!({"deleted":true})
+        );
         assert_eq!(
             list_providers(&state, &payload, &active).unwrap()["providers"][0],
             json!({"providerId":"main","supported":["openai"],"required":true,
@@ -802,7 +875,10 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
 
         let required = json!({"instanceId":"fake","projectId":"p","providerId":"main"});
         let refused = configure_provider(&state, &required, true, || unreachable!(), &active);
-        assert_eq!(refused.unwrap_err()["message"], "Provider main is required and cannot be disabled.");
+        assert_eq!(
+            refused.unwrap_err()["message"],
+            "Provider main is required and cannot be disabled."
+        );
         let set = json!({"instanceId":"fake","projectId":"p","providerId":"extra",
             "apiType":"anthropic","baseUrl":"https://x.test"});
         let stopped = std::cell::Cell::new(0);
@@ -810,20 +886,37 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
             stopped.set(stopped.get() + 1);
             true
         };
-        assert_eq!(configure_provider(&state, &set, false, stop, &active).unwrap(), json!({"configured":true}));
+        assert_eq!(
+            configure_provider(&state, &set, false, stop, &active).unwrap(),
+            json!({"configured":true})
+        );
         assert_eq!(
             configure_provider(&state, &set, false, || false, &active).unwrap_err()["message"],
             "Could not stop live sessions before updating the ACP provider."
         );
-        assert_eq!(logout(&state, &payload, stop, &active).unwrap(), json!({"loggedOut":true}));
+        assert_eq!(
+            logout(&state, &payload, stop, &active).unwrap(),
+            json!({"loggedOut":true})
+        );
         assert_eq!(stopped.get(), 2);
 
         let calls = std::fs::read_to_string(&log).unwrap();
-        let calls: Vec<&str> = calls.lines().filter(|method| *method != "initialize").collect();
+        let calls: Vec<&str> = calls
+            .lines()
+            .filter(|method| *method != "initialize")
+            .collect();
         assert_eq!(
             calls,
-            ["session/list", "session/delete", "providers/list", "providers/list",
-                "providers/list", "providers/set", "providers/list", "logout"]
+            [
+                "session/list",
+                "session/delete",
+                "providers/list",
+                "providers/list",
+                "providers/list",
+                "providers/set",
+                "providers/list",
+                "logout"
+            ]
         );
     }
 
@@ -878,7 +971,10 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .unwrap();
-        assert_eq!((title.as_str(), origin.as_str(), instance.as_str()), ("One", "v1_import", "fake"));
+        assert_eq!(
+            (title.as_str(), origin.as_str(), instance.as_str()),
+            ("One", "v1_import", "fake")
+        );
         let items: Vec<(String, String)> = db
             .prepare(
                 "SELECT type,json_extract(payload_json,'$.text') FROM orchestration_v2_projection_turn_items
@@ -889,9 +985,16 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        let expected = [("user_message", "Fix it"), ("reasoning", "Looking"),
-            ("assistant_message", "Done."), ("assistant_message", "Again")];
-        assert_eq!(items, expected.map(|(kind, text)| (kind.to_owned(), text.to_owned())));
+        let expected = [
+            ("user_message", "Fix it"),
+            ("reasoning", "Looking"),
+            ("assistant_message", "Done."),
+            ("assistant_message", "Again"),
+        ];
+        assert_eq!(
+            items,
+            expected.map(|(kind, text)| (kind.to_owned(), text.to_owned()))
+        );
         let messages: i64 = db
             .query_row(
                 "SELECT count(*) FROM orchestration_v2_projection_messages WHERE thread_id=?1",
@@ -917,7 +1020,12 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
 
         let again = import_session(&state, &payload, &active).unwrap();
         assert_eq!(again, json!({"threadId":thread,"imported":false}));
-        let listed = list_sessions(&state, &json!({"instanceId":"fake","projectId":"p"}), &active).unwrap();
+        let listed = list_sessions(
+            &state,
+            &json!({"instanceId":"fake","projectId":"p"}),
+            &active,
+        )
+        .unwrap();
         assert_eq!(listed["sessions"][0]["importedThreadId"], thread);
         assert!(listed["sessions"][0].get("nativeHistoryPending").is_none());
     }
@@ -931,6 +1039,9 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
         assert_eq!(text(&json!("  "), 10), Value::Null);
         assert_eq!(text(&json!(" abc "), 2), json!("ab"));
         assert_eq!(web_url(&json!("ftp://x")), None);
-        assert_eq!(web_url(&json!("https://x.test")), Some("https://x.test/".into()));
+        assert_eq!(
+            web_url(&json!("https://x.test")),
+            Some("https://x.test/".into())
+        );
     }
 }

@@ -103,7 +103,11 @@ if env::var("T3_TEST_FAIL").is_ok_and(|v|a.contains(&v)){std::process::exit(1);}
     fn node_candidate(&self, version: &str) -> PathBuf {
         let dir = self.base.join("runtime/versions").join(version);
         fs::create_dir_all(&dir).unwrap();
-        let executable = if cfg!(windows) { "appz-code.exe" } else { "appz-code" };
+        let executable = if cfg!(windows) {
+            "appz-code.exe"
+        } else {
+            "appz-code"
+        };
         fs::write(dir.join(executable), "fixture candidate").unwrap();
         dir
     }
@@ -111,16 +115,28 @@ if env::var("T3_TEST_FAIL").is_ok_and(|v|a.contains(&v)){std::process::exit(1);}
     fn native_candidate(&self, version: &str, body: &str) {
         let dir = self.base.join("runtime/standalone").join(version);
         fs::create_dir_all(&dir).unwrap();
-        let executable = if cfg!(windows) { "appz-code.exe" } else { "appz-code" };
+        let executable = if cfg!(windows) {
+            "appz-code.exe"
+        } else {
+            "appz-code"
+        };
         let source = self.root.path().join("candidate.rs");
-        fs::write(&source, format!(
-            r#"fn main() {{ eprintln!("T3CODE-STANDALONE-RUST/1/v{version}/END"); {body} }}"#,
-        )).unwrap();
-        assert!(Command::new("rustc")
-            .arg(&source)
-            .arg("-o")
-            .arg(dir.join(executable))
-            .status().unwrap().success());
+        fs::write(
+            &source,
+            format!(
+                r#"fn main() {{ eprintln!("T3CODE-STANDALONE-RUST/1/v{version}/END"); {body} }}"#,
+            ),
+        )
+        .unwrap();
+        assert!(
+            Command::new("rustc")
+                .arg(&source)
+                .arg("-o")
+                .arg(dir.join(executable))
+                .status()
+                .unwrap()
+                .success()
+        );
     }
 }
 
@@ -253,7 +269,10 @@ fn launcher_releases_serving_lock_when_another_server_owns_the_home() {
         let lifetime = rusqlite::Connection::open(lifetime_path).unwrap();
         lifetime.busy_timeout(Duration::ZERO).unwrap();
         assert_eq!(
-            lifetime.execute_batch("BEGIN EXCLUSIVE").unwrap_err().sqlite_error_code(),
+            lifetime
+                .execute_batch("BEGIN EXCLUSIVE")
+                .unwrap_err()
+                .sqlite_error_code(),
             Some(rusqlite::ErrorCode::DatabaseBusy),
         );
         drop(launcher);
@@ -283,7 +302,10 @@ fn launcher_waits_for_the_previous_launcher_before_reading_the_selection() {
 
     assert_eq!(await_exit(&mut next).code(), Some(1));
     let stderr = fs::read_to_string(f.root.path().join("launcher-stderr")).unwrap();
-    assert!(stderr.contains("active standalone service executable is missing"), "{stderr}");
+    assert!(
+        stderr.contains("active standalone service executable is missing"),
+        "{stderr}"
+    );
     assert!(!marker.exists());
 }
 
@@ -311,7 +333,10 @@ fn launcher_acknowledges_only_restart_markers_for_the_active_version_or_older() 
         let result = f.run(&["__service-launcher"]);
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert_eq!(result.status.code(), Some(1));
-        assert!(stderr.contains("active standalone service executable is missing"), "{stderr}");
+        assert!(
+            stderr.contains("active standalone service executable is missing"),
+            "{stderr}"
+        );
         if retained {
             assert_eq!(fs::read_to_string(&marker).unwrap(), awaited);
         } else {
@@ -348,7 +373,10 @@ fn launcher_preserves_the_restart_marker_when_the_update_record_changes() {
     fs::remove_file(owner).unwrap();
     assert_eq!(await_exit(&mut launcher).code(), Some(1));
     let stderr = fs::read_to_string(f.root.path().join("launcher-stderr")).unwrap();
-    assert!(stderr.contains("active standalone service executable is missing"), "{stderr}");
+    assert!(
+        stderr.contains("active standalone service executable is missing"),
+        "{stderr}"
+    );
     assert!(!stderr.contains("Could not clear"), "{stderr}");
     assert_eq!(fs::read_to_string(marker).unwrap(), "2.0.0\n");
 }
@@ -379,9 +407,15 @@ fn launcher_preserves_an_unfinished_service_update_and_its_database() {
     let run = |message: &str| {
         let result = f.run(&["__service-launcher"]);
         assert_eq!(result.status.code(), Some(1), "{result:?}");
-        assert!(String::from_utf8_lossy(&result.stderr).contains(message), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(message),
+            "{result:?}"
+        );
         assert_eq!(fs::read_to_string(&selection).unwrap(), state);
-        assert_eq!(fs::read_to_string(&database).unwrap(), "trial database contents");
+        assert_eq!(
+            fs::read_to_string(&database).unwrap(),
+            "trial database contents"
+        );
         assert!(!f.base.join("userdata/statev2.sqlite").exists());
     };
     run("A service update is pending.");
@@ -390,20 +424,38 @@ fn launcher_preserves_an_unfinished_service_update_and_its_database() {
     run("The staged database restore for update fixture-trial must finish");
 
     let service_log = f.root.path().join("service.log");
-    let logged = f.run(&["__service-launcher", "--log-file", service_log.to_str().unwrap()]);
+    let logged = f.run(&[
+        "__service-launcher",
+        "--log-file",
+        service_log.to_str().unwrap(),
+    ]);
     assert_eq!(logged.status.code(), Some(1), "{logged:?}");
-    assert!(fs::read_to_string(service_log).unwrap().contains("[service-launcher] The staged database restore"));
+    assert!(
+        fs::read_to_string(service_log)
+            .unwrap()
+            .contains("[service-launcher] The staged database restore")
+    );
 
     let direct_log = f.root.path().join("direct.log");
-    let mut direct = Launcher(f.cmd()
-        .args(["serve", "--no-browser"])
-        .stdout(Stdio::null())
-        .stderr(fs::File::create(&direct_log).unwrap())
-        .spawn().unwrap());
+    let mut direct = Launcher(
+        f.cmd()
+            .args(["serve", "--no-browser"])
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&direct_log).unwrap())
+            .spawn()
+            .unwrap(),
+    );
     assert_eq!(await_exit(&mut direct).code(), Some(1));
-    assert!(fs::read_to_string(direct_log).unwrap().contains("The staged database restore"));
+    assert!(
+        fs::read_to_string(direct_log)
+            .unwrap()
+            .contains("The staged database restore")
+    );
     assert!(!f.base.join("userdata/statev2.sqlite").exists());
-    assert_eq!(fs::read_to_string(&database).unwrap(), "trial database contents");
+    assert_eq!(
+        fs::read_to_string(&database).unwrap(),
+        "trial database contents"
+    );
 }
 
 #[test]
@@ -465,7 +517,10 @@ fn launcher_finishes_an_interrupted_database_restore_before_starting_the_previou
         "{stderr}"
     );
     assert_eq!(fs::read_to_string(&database).unwrap(), "previous database");
-    assert_eq!(fs::read_to_string(database_alias).unwrap(), "previous database");
+    assert_eq!(
+        fs::read_to_string(database_alias).unwrap(),
+        "previous database"
+    );
     assert_eq!(
         fs::read_to_string(database.with_extension("sqlite-wal")).unwrap(),
         "previous WAL"
@@ -498,7 +553,11 @@ fn launcher_rolls_back_when_the_staged_candidate_is_missing_or_incomplete() {
             fs::create_dir(f.node_candidate("2.0.0").join(".install-complete")).unwrap();
             let native = runtime.join("standalone/2.0.0");
             fs::create_dir_all(&native).unwrap();
-            let executable = if cfg!(windows) { "appz-code.exe" } else { "appz-code" };
+            let executable = if cfg!(windows) {
+                "appz-code.exe"
+            } else {
+                "appz-code"
+            };
             fs::write(native.join(executable), "").unwrap();
             fs::create_dir_all(&backup).unwrap();
             fs::write(backup.join("database"), "previous database").unwrap();
@@ -535,11 +594,14 @@ fn launcher_rolls_back_when_the_staged_candidate_is_missing_or_incomplete() {
 #[test]
 fn launcher_creates_one_snapshot_before_a_staged_update_trial() {
     let f = Fixture::new();
-    f.native_candidate("2.0.0", r#"
+    f.native_candidate(
+        "2.0.0",
+        r#"
         let home = std::path::PathBuf::from(std::env::var_os("T3CODE_HOME").unwrap());
         std::fs::write(home.join("runtime/candidate-started"), "").unwrap();
         loop { std::thread::sleep(std::time::Duration::from_secs(1)); }
-    "#);
+    "#,
+    );
     let runtime = f.base.join("runtime");
     let started = runtime.join("candidate-started");
     let selection = runtime.join("service-state.json");
@@ -561,10 +623,18 @@ fn launcher_creates_one_snapshot_before_a_staged_update_trial() {
 
     let run = || {
         let mut launcher = launch(&f);
-        await_launch_within(&f, &mut launcher, Duration::from_secs(60), || started.is_file());
+        await_launch_within(&f, &mut launcher, Duration::from_secs(60), || {
+            started.is_file()
+        });
         assert_eq!(fs::read_to_string(&selection).unwrap(), state.to_string());
-        assert_eq!(fs::read_to_string(backup.join("database")).unwrap(), "active database");
-        assert_eq!(fs::read_to_string(backup.join("database-wal")).unwrap(), "active WAL");
+        assert_eq!(
+            fs::read_to_string(backup.join("database")).unwrap(),
+            "active database"
+        );
+        assert_eq!(
+            fs::read_to_string(backup.join("database-wal")).unwrap(),
+            "active WAL"
+        );
         assert!(!backup.join("database-shm").exists());
         assert!(!staging.exists());
         drop(launcher);
@@ -574,12 +644,18 @@ fn launcher_creates_one_snapshot_before_a_staged_update_trial() {
     fs::write(&database, "changed after the snapshot").unwrap();
     fs::write(&wal, "changed WAL").unwrap();
     run();
-    assert_eq!(fs::read_to_string(&database).unwrap(), "changed after the snapshot");
+    assert_eq!(
+        fs::read_to_string(&database).unwrap(),
+        "changed after the snapshot"
+    );
 
     fs::create_dir(backup.join("database-shm")).unwrap();
     let result = f.run(&["__service-launcher"]);
     assert!(String::from_utf8_lossy(&result.stderr).contains("is not a regular file"));
-    assert_eq!(fs::read_to_string(backup.join("database")).unwrap(), "active database");
+    assert_eq!(
+        fs::read_to_string(backup.join("database")).unwrap(),
+        "active database"
+    );
 }
 
 #[test]
@@ -590,7 +666,8 @@ fn trial_server_waits_for_a_commit_message_and_a_committed_selection() {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
 
-    for (authenticate_controller, commit_selection) in [(false, false), (true, false), (true, true)] {
+    for (authenticate_controller, commit_selection) in [(false, false), (true, false), (true, true)]
+    {
         let f = Fixture::new();
         let version = env!("CARGO_PKG_VERSION");
         let runtime = f.base.join("runtime");
@@ -636,8 +713,12 @@ fn trial_server_waits_for_a_commit_message_and_a_committed_selection() {
             fs::remove_file(&snapshot).unwrap();
             fs::copy(&database, snapshot).unwrap();
         }
-        let mut trial = Launcher(cmd.stdout(Stdio::null())
-            .stderr(fs::File::create(&log).unwrap()).spawn().unwrap());
+        let mut trial = Launcher(
+            cmd.stdout(Stdio::null())
+                .stderr(fs::File::create(&log).unwrap())
+                .spawn()
+                .unwrap(),
+        );
         let accepted = RefCell::new(None);
         await_launch(&f, &mut trial, || match control.accept() {
             Ok((socket, _)) => {
@@ -649,7 +730,9 @@ fn trial_server_waits_for_a_commit_message_and_a_committed_selection() {
         });
         let mut control = accepted.into_inner().unwrap();
         control.set_nonblocking(false).unwrap();
-        control.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        control
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
         let mut reader = BufReader::new(control.try_clone().unwrap());
         let mut receive = || {
             let mut line = String::new();
@@ -666,13 +749,22 @@ fn trial_server_waits_for_a_commit_message_and_a_committed_selection() {
         };
         assert_eq!(hello["proof"], proof("hello"));
         assert!(hello.get("token").is_none());
-        writeln!(control, "{}", serde_json::json!({
-            "type": "start", "updateId": "fixture-trial", "proof":
-                if authenticate_controller { proof("start") } else { hello["proof"].clone() },
-        })).unwrap();
+        writeln!(
+            control,
+            "{}",
+            serde_json::json!({
+                "type": "start", "updateId": "fixture-trial", "proof":
+                    if authenticate_controller { proof("start") } else { hello["proof"].clone() },
+            })
+        )
+        .unwrap();
         if !authenticate_controller {
             assert_eq!(await_exit(&mut trial).code(), Some(1));
-            assert!(fs::read_to_string(log).unwrap().contains("unexpected control message"));
+            assert!(
+                fs::read_to_string(log)
+                    .unwrap()
+                    .contains("unexpected control message")
+            );
             let db = rusqlite::Connection::open(&database).unwrap();
             let migrated: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'native_provider_jobs')",
@@ -688,12 +780,21 @@ fn trial_server_waits_for_a_commit_message_and_a_committed_selection() {
         assert_eq!(prepared["proof"], proof("prepared"));
         let port = prepared["port"].as_u64().unwrap() as u16;
         let url = format!("http://127.0.0.1:{port}/.well-known/t3/environment");
-        let http = ureq::AgentBuilder::new().timeout(Duration::from_secs(3)).build();
+        let http = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(3))
+            .build();
         let mut waiting = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        waiting.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
-        waiting.write_all(b"GET /.well-known/t3/environment HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        waiting
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        waiting
+            .write_all(b"GET /.well-known/t3/environment HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
         let error = waiting.read(&mut [0]).unwrap_err();
-        assert!(matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut));
+        assert!(matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ));
         drop(waiting);
         let runtime_record = f.base.join("userdata/server-runtime.json");
         assert!(!runtime_record.exists());
@@ -702,15 +803,24 @@ fn trial_server_waits_for_a_commit_message_and_a_committed_selection() {
             state["update"]["status"] = "committed".into();
             fs::write(&selection, state.to_string()).unwrap();
         }
-        writeln!(control, "{}", serde_json::json!({
-            "type": "committed", "updateId": "fixture-trial", "proof": proof("committed"),
-        })).unwrap();
+        writeln!(
+            control,
+            "{}",
+            serde_json::json!({
+                "type": "committed", "updateId": "fixture-trial", "proof": proof("committed"),
+            })
+        )
+        .unwrap();
         if commit_selection {
             await_launch(&f, &mut trial, || http.get(&url).call().is_ok());
             assert!(runtime_record.exists());
         } else {
             assert_eq!(await_exit(&mut trial).code(), Some(1));
-            assert!(fs::read_to_string(log).unwrap().contains("was not committed"));
+            assert!(
+                fs::read_to_string(log)
+                    .unwrap()
+                    .contains("was not committed")
+            );
             assert!(!runtime_record.exists());
         }
     }
@@ -731,14 +841,20 @@ fn launcher_commits_a_native_trial_or_restores_the_snapshot_when_it_exits() {
         let db = rusqlite::Connection::open(&database).unwrap();
         db.execute_batch("PRAGMA user_version = 0").unwrap();
         drop(db);
-        let (previous, target) = if fails { (current, "999.0.0") } else { ("0.0.1", current) };
+        let (previous, target) = if fails {
+            (current, "999.0.0")
+        } else {
+            ("0.0.1", current)
+        };
         if fails {
             f.native_candidate(target, "std::process::exit(17);");
             fs::create_dir_all(&backup).unwrap();
             fs::copy(&database, backup.join("database")).unwrap();
             fs::write(backup.join(".trial-started"), "").unwrap();
-            rusqlite::Connection::open(&database).unwrap()
-                .execute_batch("CREATE TABLE trial_only (value INTEGER)").unwrap();
+            rusqlite::Connection::open(&database)
+                .unwrap()
+                .execute_batch("CREATE TABLE trial_only (value INTEGER)")
+                .unwrap();
         }
         let state = serde_json::json!({
             "protocol": 4, "activeVersion": previous,
@@ -758,10 +874,13 @@ fn launcher_commits_a_native_trial_or_restores_the_snapshot_when_it_exits() {
             assert_eq!(selected["update"]["status"], "rolled-back");
             assert_eq!(selected["update"]["reason"], "candidate-exited:17");
             let db = rusqlite::Connection::open(&database).unwrap();
-            let trial_data: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'trial_only')",
-                [], |row| row.get(0),
-            ).unwrap();
+            let trial_data: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'trial_only')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
             assert!(!trial_data);
         } else {
             assert_eq!(selected["update"]["status"], "committed");
@@ -778,64 +897,128 @@ fn native_server_requests_activation_and_reports_rollback_on_reconnect() {
     f.manager();
     assert!(f.run(&["service", "install"]).status.success());
     let target = "999.0.0";
-    f.native_candidate(target, r#"
+    f.native_candidate(
+        target,
+        r#"
         if std::env::args().nth(1).as_deref() == Some("__service-preflight") {
             println!("{{\"status\":\"ready\",\"version\":\"999.0.0\"}}");
         } else {
             std::process::exit(17);
         }
-    "#);
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    "#,
+    );
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
     fs::write(f.base.join("service.env"), format!("T3CODE_PORT={port}\n")).unwrap();
     let mut launcher = launch(&f);
     let runtime = f.base.join("userdata/server-runtime.json");
-    let read_json = |path: &Path| -> Option<Value> {
-        serde_json::from_slice(&fs::read(path).ok()?).ok()
-    };
-    await_launch_within(&f, &mut launcher, Duration::from_secs(60), || runtime.is_file());
+    let read_json =
+        |path: &Path| -> Option<Value> { serde_json::from_slice(&fs::read(path).ok()?).ok() };
+    await_launch_within(&f, &mut launcher, Duration::from_secs(60), || {
+        runtime.is_file()
+    });
     let old_pid = read_json(&runtime).unwrap()["pid"].clone();
     let mut pair = f.cmd();
     if let Some(system_root) = std::env::var_os("SystemRoot") {
         pair.env("SystemRoot", system_root);
     }
-    let pair = pair.args(["pair", "--scope", "orchestration:read", "--scope", "environment:maintain"])
-        .output().unwrap();
-    assert!(pair.status.success(), "{}", String::from_utf8_lossy(&pair.stderr));
+    let pair = pair
+        .args([
+            "pair",
+            "--scope",
+            "orchestration:read",
+            "--scope",
+            "environment:maintain",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pair.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pair.stderr)
+    );
     let text = String::from_utf8(pair.stdout).unwrap();
-    let credential = text.lines().find_map(|line| line.strip_prefix("Token: ")).unwrap();
-    let http = ureq::AgentBuilder::new().timeout(Duration::from_secs(10)).build();
+    let credential = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Token: "))
+        .unwrap();
+    let http = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(10))
+        .build();
     let origin = format!("http://127.0.0.1:{port}");
-    let listening = || http.get(&format!("{origin}/.well-known/t3/environment")).call().is_ok();
+    let listening = || {
+        http.get(&format!("{origin}/.well-known/t3/environment"))
+            .call()
+            .is_ok()
+    };
     await_launch(&f, &mut launcher, listening);
-    let authenticated = http.post(&format!("{origin}/api/auth/browser-session"))
+    let authenticated = http
+        .post(&format!("{origin}/api/auth/browser-session"))
         .set("Content-Type", "application/json")
-        .send_string(&json!({"credential": credential}).to_string()).unwrap();
-    let cookie = authenticated.header("Set-Cookie").unwrap().split(';').next().unwrap();
+        .send_string(&json!({"credential": credential}).to_string())
+        .unwrap();
+    let cookie = authenticated
+        .header("Set-Cookie")
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
     let open = || {
-        let ticket: Value = serde_json::from_str(&http.post(&format!("{origin}/api/auth/websocket-ticket/rpc"))
-            .set("Cookie", cookie).call().unwrap().into_string().unwrap()).unwrap();
-        let (mut socket, _) = connect(format!("ws://127.0.0.1:{port}/ws?orchestrationProtocol=2&wsTicket={}",
-            ticket["ticket"].as_str().unwrap())).unwrap();
+        let ticket: Value = serde_json::from_str(
+            &http
+                .post(&format!("{origin}/api/auth/websocket-ticket/rpc"))
+                .set("Cookie", cookie)
+                .call()
+                .unwrap()
+                .into_string()
+                .unwrap(),
+        )
+        .unwrap();
+        let (mut socket, _) = connect(format!(
+            "ws://127.0.0.1:{port}/ws?orchestrationProtocol=2&wsTicket={}",
+            ticket["ticket"].as_str().unwrap()
+        ))
+        .unwrap();
         if let tungstenite::stream::MaybeTlsStream::Plain(stream) = socket.get_mut() {
-            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
         }
         socket
     };
 
     let mut ws = open();
-    ws.send(Message::Text(json!({"_tag":"Request", "id":"update", "tag":"server.updateServerWithProgress",
-        "headers":[], "payload":{"targetVersion":target}}).to_string().into())).unwrap();
+    ws.send(Message::Text(
+        json!({"_tag":"Request", "id":"update", "tag":"server.updateServerWithProgress",
+        "headers":[], "payload":{"targetVersion":target}})
+        .to_string()
+        .into(),
+    ))
+    .unwrap();
     for stage in ["downloading", "installing"] {
         let message: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
-        assert_eq!(message["values"][0], json!({"type":"progress", "stage":stage}), "{message}");
-        ws.send(Message::Text(r#"{"_tag":"Ack","requestId":"update"}"#.into())).unwrap();
+        assert_eq!(
+            message["values"][0],
+            json!({"type":"progress", "stage":stage}),
+            "{message}"
+        );
+        ws.send(Message::Text(
+            r#"{"_tag":"Ack","requestId":"update"}"#.into(),
+        ))
+        .unwrap();
     }
     let complete: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(complete["values"][0]["type"], "complete");
     let result = &complete["values"][0]["result"];
     assert_eq!(result["targetVersion"], target);
     let id = result["updateId"].as_str().unwrap();
-    ws.send(Message::Text(r#"{"_tag":"Ack","requestId":"update"}"#.into())).unwrap();
+    ws.send(Message::Text(
+        r#"{"_tag":"Ack","requestId":"update"}"#.into(),
+    ))
+    .unwrap();
     let finished: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(finished["exit"]["_tag"], "Success");
     drop(ws);
@@ -849,15 +1032,21 @@ fn native_server_requests_activation_and_reports_rollback_on_reconnect() {
     let mut ws = open();
     ws.send(Message::Text(r#"{"_tag":"Request","id":"ready","tag":"subscribeServerLifecycle","headers":[],"payload":{}}"#.into())).unwrap();
     let lifecycle: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
-    assert_eq!(lifecycle["values"][1]["payload"]["updateOutcome"], json!({
-        "id": id, "fromVersion": env!("CARGO_PKG_VERSION"), "targetVersion": target,
-        "status": "rolled-back", "reason": "candidate-exited:17"
-    }));
+    assert_eq!(
+        lifecycle["values"][1]["payload"]["updateOutcome"],
+        json!({
+            "id": id, "fromVersion": env!("CARGO_PKG_VERSION"), "targetVersion": target,
+            "status": "rolled-back", "reason": "candidate-exited:17"
+        })
+    );
 }
 
 #[test]
 fn launcher_applies_an_update_requested_by_the_active_node_server() {
-    let Ok(node) = Command::new("node").args(["-p", "process.execPath"]).output() else {
+    let Ok(node) = Command::new("node")
+        .args(["-p", "process.execPath"])
+        .output()
+    else {
         return;
     };
     assert!(node.status.success());
@@ -875,8 +1064,16 @@ fn launcher_applies_an_update_requested_by_the_active_node_server() {
         .unwrap();
     let active = runtime.join("versions/0.0.1");
     fs::create_dir_all(&active).unwrap();
-    let executable = if cfg!(windows) { "appz-code.exe" } else { "appz-code" };
-    fs::copy(String::from_utf8_lossy(&node.stdout).trim(), active.join(executable)).unwrap();
+    let executable = if cfg!(windows) {
+        "appz-code.exe"
+    } else {
+        "appz-code"
+    };
+    fs::copy(
+        String::from_utf8_lossy(&node.stdout).trim(),
+        active.join(executable),
+    )
+    .unwrap();
     fs::write(active.join(".install-complete"), "0.0.1\n").unwrap();
     fs::write(&selection, r#"{"protocol":4,"activeVersion":"0.0.1"}"#).unwrap();
     fs::write(f.root.path().join("serve"), format!(r#"
@@ -923,7 +1120,10 @@ request('statev2.sqlite');
 
 #[test]
 fn launcher_commits_and_restarts_a_node_backed_candidate() {
-    let Ok(node) = Command::new("node").args(["-p", "process.execPath"]).output() else {
+    let Ok(node) = Command::new("node")
+        .args(["-p", "process.execPath"])
+        .output()
+    else {
         return;
     };
     if !node.status.success() {
@@ -937,9 +1137,21 @@ fn launcher_commits_and_restarts_a_node_backed_candidate() {
     fs::write(&database, "fixture database").unwrap();
     let candidate = runtime.join("versions/2.0.0");
     fs::create_dir_all(&candidate).unwrap();
-    let executable = if cfg!(windows) { "appz-code.exe" } else { "appz-code" };
-    fs::copy(String::from_utf8_lossy(&node.stdout).trim(), candidate.join(executable)).unwrap();
-    let companion = if cfg!(windows) { "t3-native.exe" } else { "t3-native" };
+    let executable = if cfg!(windows) {
+        "appz-code.exe"
+    } else {
+        "appz-code"
+    };
+    fs::copy(
+        String::from_utf8_lossy(&node.stdout).trim(),
+        candidate.join(executable),
+    )
+    .unwrap();
+    let companion = if cfg!(windows) {
+        "t3-native.exe"
+    } else {
+        "t3-native"
+    };
     let companion = candidate.join(companion);
     fs::write(&companion, "fixture ownership helper").unwrap();
     fs::write(candidate.join(".install-complete"), "2.0.0\n").unwrap();
@@ -1002,23 +1214,34 @@ setInterval(() => {}, 1000);
     // The stub's write is not atomic, so wait for the content rather than the file.
     let published = |status: &str| fs::read_to_string(&record).is_ok_and(|value| value == status);
     let mut launcher = launch(&f);
-    await_launch_within(&f, &mut launcher, Duration::from_secs(60), || published("pending"));
+    await_launch_within(&f, &mut launcher, Duration::from_secs(60), || {
+        published("pending")
+    });
     drop(launcher);
     fs::remove_file(&record).unwrap();
     fs::remove_file(&companion).unwrap();
 
     let mut restarted = launch(&f);
-    await_launch_within(&f, &mut restarted, Duration::from_secs(60), || published("committed"));
+    await_launch_within(&f, &mut restarted, Duration::from_secs(60), || {
+        published("committed")
+    });
     drop(restarted);
     fs::remove_file(&record).unwrap();
     f.native_candidate("999.0.0", "std::process::exit(17);");
-    fs::write(&selection, serde_json::json!({
-        "protocol": 4, "activeVersion": "2.0.0",
-        "update": { "id": "failed-rust-trial", "status": "pending", "dbPath": database,
-                    "fromVersion": "2.0.0", "targetVersion": "999.0.0" },
-    }).to_string()).unwrap();
+    fs::write(
+        &selection,
+        serde_json::json!({
+            "protocol": 4, "activeVersion": "2.0.0",
+            "update": { "id": "failed-rust-trial", "status": "pending", "dbPath": database,
+                        "fromVersion": "2.0.0", "targetVersion": "999.0.0" },
+        })
+        .to_string(),
+    )
+    .unwrap();
     let mut fallback = launch(&f);
-    await_launch_within(&f, &mut fallback, Duration::from_secs(60), || published("rolled-back"));
+    await_launch_within(&f, &mut fallback, Duration::from_secs(60), || {
+        published("rolled-back")
+    });
     let restored: Value = serde_json::from_slice(&fs::read(&selection).unwrap()).unwrap();
     assert_eq!(restored["activeVersion"], "2.0.0");
     assert_eq!(restored["update"]["reason"], "candidate-exited:17");
@@ -1047,7 +1270,10 @@ setInterval(() => {}, 1000);
         fs::read_to_string(&writer).is_ok_and(|value| value == "refused") && !backup.exists()
     });
     assert_eq!(fs::read_to_string(selection).unwrap(), state.to_string());
-    assert_eq!(fs::read_to_string(database).unwrap(), "new data from a competing writer");
+    assert_eq!(
+        fs::read_to_string(database).unwrap(),
+        "new data from a competing writer"
+    );
     assert!(!record.exists());
 }
 
@@ -1066,7 +1292,8 @@ fn launcher_discards_a_stale_trial_snapshot_after_another_server_writes() {
         fs::write(backup.join("database"), "obsolete snapshot").unwrap();
         fs::write(&database, "data written by the actual owner").unwrap();
         let _owner = owner_still_running.then(|| {
-            let owner = rusqlite::Connection::open(f.base.join("userdata/server-owner.sqlite")).unwrap();
+            let owner =
+                rusqlite::Connection::open(f.base.join("userdata/server-owner.sqlite")).unwrap();
             owner.execute_batch("BEGIN EXCLUSIVE").unwrap();
             owner
         });
@@ -1078,7 +1305,9 @@ fn launcher_discards_a_stale_trial_snapshot_after_another_server_writes() {
         fs::write(&selection, state.to_string()).unwrap();
 
         let mut launcher = launch(&f);
-        await_launch_within(&f, &mut launcher, Duration::from_secs(60), || !backup.exists());
+        await_launch_within(&f, &mut launcher, Duration::from_secs(60), || {
+            !backup.exists()
+        });
         assert_eq!(fs::read_to_string(selection).unwrap(), state.to_string());
         assert_eq!(
             fs::read_to_string(database).unwrap(),
@@ -1313,7 +1542,10 @@ fn task_scheduler_restart_waits_for_launcher_exit_before_registering() {
         stopping.starts_with("/Change /TN t3code-T3-fixture /DISABLE\n/End /TN"),
         "{stopping}"
     );
-    assert!(!stopping.contains("/Create") && !stopping.contains("/Run"), "{stopping}");
+    assert!(
+        !stopping.contains("/Create") && !stopping.contains("/Run"),
+        "{stopping}"
+    );
     assert!(restart.0.try_wait().unwrap().is_none());
 
     drop(lock);
@@ -1448,7 +1680,8 @@ fn systemd_restart_reactivates_the_saved_unit_and_queues_from_inside_the_service
     let f = Fixture::new();
     f.manager();
     assert!(f.run(&["service", "install"]).status.success());
-    let unit = fs::read_to_string(f.root.path().join("config/systemd/user/t3code.service")).unwrap();
+    let unit =
+        fs::read_to_string(f.root.path().join("config/systemd/user/t3code.service")).unwrap();
     // uresourced loops on this preference (upstream #25185).
     assert!(!unit.contains("ManagedOOMPreference"), "{unit}");
     assert!(unit.contains("OOMScoreAdjust=100\n"), "{unit}");
@@ -1456,7 +1689,8 @@ fn systemd_restart_reactivates_the_saved_unit_and_queues_from_inside_the_service
     let restart = |inside: bool, fail: Option<&str>| {
         fs::write(&calls, "").unwrap();
         let mut cmd = f.cmd();
-        cmd.args(["service", "restart"]).env_remove("T3_BOOT_SERVICE_UNIT");
+        cmd.args(["service", "restart"])
+            .env_remove("T3_BOOT_SERVICE_UNIT");
         if inside {
             cmd.env("T3_BOOT_SERVICE_UNIT", "t3code.service");
         }
@@ -1480,32 +1714,44 @@ fn systemd_restart_reactivates_the_saved_unit_and_queues_from_inside_the_service
 
     let (output, steps) = restart(false, None);
     assert!(output.status.success(), "{output:?}");
-    assert_eq!(steps, [
-        "--user stop t3code.service",
-        "--user daemon-reload",
-        "--user enable t3code.service",
-        "--user reset-failed t3code.service",
-        "--user restart t3code.service",
-    ]);
+    assert_eq!(
+        steps,
+        [
+            "--user stop t3code.service",
+            "--user daemon-reload",
+            "--user enable t3code.service",
+            "--user reset-failed t3code.service",
+            "--user restart t3code.service",
+        ]
+    );
 
     let (output, steps) = restart(false, Some("daemon-reload"));
     assert!(!output.status.success(), "{output:?}");
-    assert_eq!(steps, [
-        "--user stop t3code.service",
-        "--user daemon-reload",
-        "--user reset-failed t3code.service",
-        "--user restart t3code.service",
-    ]);
+    assert_eq!(
+        steps,
+        [
+            "--user stop t3code.service",
+            "--user daemon-reload",
+            "--user reset-failed t3code.service",
+            "--user restart t3code.service",
+        ]
+    );
 
     let (output, steps) = restart(true, None);
     assert!(output.status.success(), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stdout).contains("Queued a restart of the Appz Studio service"));
-    assert_eq!(steps, [
-        "--user daemon-reload",
-        "--user enable t3code.service",
-        "--user reset-failed t3code.service",
-        "--user restart --no-block t3code.service",
-    ]);
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .contains("Queued a restart of the Appz Studio service")
+    );
+    assert_eq!(
+        steps,
+        [
+            "--user daemon-reload",
+            "--user enable t3code.service",
+            "--user reset-failed t3code.service",
+            "--user restart --no-block t3code.service",
+        ]
+    );
 }
 
 #[test]
@@ -1533,7 +1779,9 @@ fn failed_registration_leaves_the_selection_retryable() {
         serde_json::from_slice(&fs::read(runtime.join("service-state.json")).unwrap()).unwrap();
     assert_eq!(selection["activeVersion"], env!("CARGO_PKG_VERSION"));
     assert_eq!(
-        fs::read_to_string(runtime.join(".restart-pending")).unwrap().trim(),
+        fs::read_to_string(runtime.join(".restart-pending"))
+            .unwrap()
+            .trim(),
         env!("CARGO_PKG_VERSION")
     );
     assert_eq!(
@@ -1541,10 +1789,12 @@ fn failed_registration_leaves_the_selection_retryable() {
         "T3CODE_LAN=false\n"
     );
 
-    let retry = f.cmd()
+    let retry = f
+        .cmd()
         .env("T3_TEST_UNIT", f.unit())
         .args(["service", "install"])
-        .output().unwrap();
+        .output()
+        .unwrap();
     assert!(retry.status.success(), "{retry:?}");
     assert!(!runtime.join(".restart-pending").exists());
 }
@@ -1560,11 +1810,13 @@ fn install_preserves_a_newer_selection_written_during_activation() {
     } else {
         "restart"
     };
-    let output = f.cmd()
+    let output = f
+        .cmd()
         .env("T3_TEST_UNIT", f.unit())
         .env("T3_TEST_RESELECT_ON", activation)
         .args(["service", "install"])
-        .output().unwrap();
+        .output()
+        .unwrap();
     assert!(output.status.success(), "{output:?}");
     let runtime = f.base.join("runtime");
     assert_eq!(
@@ -1618,7 +1870,11 @@ fn install_rechecks_selection_under_the_shared_state_and_unit_leases() {
     let unit_lock = unit_dir.join(format!("{unit_name}.selection-lock"));
     let own = |path: &Path| {
         fs::create_dir_all(path).unwrap();
-        fs::write(path.join(format!("{}.unknown.fixture", std::process::id())), "").unwrap();
+        fs::write(
+            path.join(format!("{}.unknown.fixture", std::process::id())),
+            "",
+        )
+        .unwrap();
     };
     let release = |path: &Path| {
         fs::remove_file(path.join(format!("{}.unknown.fixture", std::process::id()))).unwrap();
@@ -1634,41 +1890,73 @@ fn install_rechecks_selection_under_the_shared_state_and_unit_leases() {
     own(&state_lock);
     own(&unit_lock);
     let stderr = f.root.path().join("launcher-stderr");
-    let mut child = Launcher(f.cmd().args(["service", "install"])
-        .stdout(Stdio::null())
-        .stderr(fs::File::create(&stderr).unwrap())
-        .spawn().unwrap());
+    let mut child = Launcher(
+        f.cmd()
+            .args(["service", "install"])
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&stderr).unwrap())
+            .spawn()
+            .unwrap(),
+    );
     let waiting = |directory: &Path, prefix: &str| {
-        fs::read_dir(directory).unwrap().any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with(prefix))
+        fs::read_dir(directory).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(prefix)
+        })
     };
-    await_launch(&f, &mut child, || waiting(&runtime, "service-state.json.selection-lock."));
+    await_launch(&f, &mut child, || {
+        waiting(&runtime, "service-state.json.selection-lock.")
+    });
     assert!(!unit.exists());
     let state = runtime.join("service-state.json");
     let pending = r#"{"protocol":4,"activeVersion":"0.1.0","update":{"status":"pending"}}"#;
     fs::write(&state, pending).unwrap();
     release(&state_lock);
-    await_launch(&f, &mut child, || waiting(unit_dir, &format!("{unit_name}.selection-lock.")));
+    await_launch(&f, &mut child, || {
+        waiting(unit_dir, &format!("{unit_name}.selection-lock."))
+    });
     assert!(!unit.exists());
     release(&unit_lock);
     assert_eq!(await_exit(&mut child).code(), Some(1));
-    assert!(fs::read_to_string(stderr).unwrap().contains("A service update is pending."));
+    assert!(
+        fs::read_to_string(stderr)
+            .unwrap()
+            .contains("A service update is pending.")
+    );
     assert_eq!(fs::read_to_string(state).unwrap(), pending);
     assert!(!unit.exists());
 }
 
 #[test]
 fn up_preserves_settings_when_a_needed_restart_fails() {
-    let f=Fixture::new();
+    let f = Fixture::new();
     f.manager();
-    assert!(f.run(&["service","install"]).status.success());
-    let original="T3CODE_LAN=true\n# keep exactly this text\nOTHER='more\nthan one line'\n";
-    fs::write(f.base.join("service.env"),original).unwrap();
-    let fail=if cfg!(windows){"/Run"}else if cfg!(target_os="macos"){"kickstart"}else{"restart"};
-    let out=f.cmd().env("T3_TEST_FAIL",fail).args(["up","--no-lan"]).output().unwrap();
+    assert!(f.run(&["service", "install"]).status.success());
+    let original = "T3CODE_LAN=true\n# keep exactly this text\nOTHER='more\nthan one line'\n";
+    fs::write(f.base.join("service.env"), original).unwrap();
+    let fail = if cfg!(windows) {
+        "/Run"
+    } else if cfg!(target_os = "macos") {
+        "kickstart"
+    } else {
+        "restart"
+    };
+    let out = f
+        .cmd()
+        .env("T3_TEST_FAIL", fail)
+        .args(["up", "--no-lan"])
+        .output()
+        .unwrap();
     assert!(!out.status.success());
-    assert_eq!(fs::read_to_string(f.base.join("service.env")).unwrap(),original);
-    assert!(f.run(&["up","--no-lan"]).status.success());
-    let after=fs::read_to_string(f.base.join("service.env")).unwrap();
+    assert_eq!(
+        fs::read_to_string(f.base.join("service.env")).unwrap(),
+        original
+    );
+    assert!(f.run(&["up", "--no-lan"]).status.success());
+    let after = fs::read_to_string(f.base.join("service.env")).unwrap();
     assert!(after.contains("# keep exactly this text\nOTHER='more\nthan one line'\n"));
     assert!(after.contains("T3CODE_LAN=false"));
 }
@@ -1714,7 +2002,12 @@ fn launcher_falls_back_to_packaged_node_http_server() {
     let release = Path::new(&release);
     let marker = fs::read_to_string(release.join(".install-complete")).unwrap();
     let version = marker.trim();
-    assert!(version.starts_with("0.") && version.bytes().all(|byte| byte.is_ascii_alphanumeric() || b".-".contains(&byte)));
+    assert!(
+        version.starts_with("0.")
+            && version
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b".-".contains(&byte))
+    );
     fn stage(source: &Path, target: &Path) {
         fs::create_dir_all(target).unwrap();
         for entry in fs::read_dir(source).unwrap() {
@@ -1733,40 +2026,76 @@ fn launcher_falls_back_to_packaged_node_http_server() {
     let userdata = f.base.join("userdata");
     fs::create_dir_all(&userdata).unwrap();
     let database = userdata.join("statev2.sqlite");
-    rusqlite::Connection::open(&database).unwrap().execute_batch("PRAGMA user_version=0").unwrap();
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute_batch("PRAGMA user_version=0")
+        .unwrap();
     f.native_candidate("999.0.0", "std::process::exit(17);");
     let selection = f.base.join("runtime/service-state.json");
-    fs::write(&selection, serde_json::json!({
-        "protocol": 4, "activeVersion": version,
-        "update": { "id": "actual-node-fallback", "status": "pending", "dbPath": database,
-                    "fromVersion": version, "targetVersion": "999.0.0" },
-    }).to_string()).unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    fs::write(
+        &selection,
+        serde_json::json!({
+            "protocol": 4, "activeVersion": version,
+            "update": { "id": "actual-node-fallback", "status": "pending", "dbPath": database,
+                        "fromVersion": version, "targetVersion": "999.0.0" },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
     fs::write(f.base.join("service.env"), format!("T3CODE_PORT={port}\n")).unwrap();
     let mut launcher = launch(&f);
     let url = format!("http://127.0.0.1:{port}/.well-known/t3/environment");
-    let http = ureq::AgentBuilder::new().timeout(Duration::from_secs(2)).build();
-    await_launch_within(&f, &mut launcher, Duration::from_secs(60), || http.get(&url).call().is_ok());
-    let response: Value = serde_json::from_str(&http.get(&url).call().unwrap().into_string().unwrap()).unwrap();
+    let http = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(2))
+        .build();
+    await_launch_within(&f, &mut launcher, Duration::from_secs(60), || {
+        http.get(&url).call().is_ok()
+    });
+    let response: Value =
+        serde_json::from_str(&http.get(&url).call().unwrap().into_string().unwrap()).unwrap();
     assert!(response.is_object(), "{response}");
     let selected: Value = serde_json::from_slice(&fs::read(selection).unwrap()).unwrap();
     assert_eq!(selected["activeVersion"], version);
     assert_eq!(selected["update"]["status"], "rolled-back");
     assert_eq!(selected["update"]["reason"], "candidate-exited:17");
-    let executable = if cfg!(windows) { "appz-code.exe" } else { "appz-code" };
+    let executable = if cfg!(windows) {
+        "appz-code.exe"
+    } else {
+        "appz-code"
+    };
     let pair = Command::new(candidate.join(executable))
         .args(["pair", "--scope", "orchestration:read", "--base-dir"])
-        .arg(&f.base).output().unwrap();
+        .arg(&f.base)
+        .output()
+        .unwrap();
     assert!(pair.status.success(), "Node pairing command failed");
     let output = String::from_utf8(pair.stdout).unwrap();
-    let credential = output.lines().find_map(|line| line.strip_prefix("Token: ")).expect("Node pairing produced no token");
+    let credential = output
+        .lines()
+        .find_map(|line| line.strip_prefix("Token: "))
+        .expect("Node pairing produced no token");
     let origin = format!("http://127.0.0.1:{port}");
-    let authenticated = http.post(&format!("{origin}/api/auth/browser-session"))
+    let authenticated = http
+        .post(&format!("{origin}/api/auth/browser-session"))
         .set("Content-Type", "application/json")
         .send_string(&serde_json::json!({"credential":credential}).to_string())
         .expect("Node HTTP server did not redeem its pairing token");
-    let cookie = authenticated.header("Set-Cookie").unwrap().split(';').next().unwrap();
-    let session = http.get(&format!("{origin}/api/auth/session")).set("Cookie", cookie).call().unwrap();
+    let cookie = authenticated
+        .header("Set-Cookie")
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let session = http
+        .get(&format!("{origin}/api/auth/session"))
+        .set("Cookie", cookie)
+        .call()
+        .unwrap();
     let session: Value = serde_json::from_str(&session.into_string().unwrap()).unwrap();
     assert!(session["sessionId"].as_str().is_some());
 }

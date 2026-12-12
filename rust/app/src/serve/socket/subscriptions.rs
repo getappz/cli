@@ -1,6 +1,7 @@
 use super::{
-    Arc, OPERATE_SCOPE, READ_SCOPE, RpcId, Value, WebSocket, auth, exit, failure, json, missing_thread, read_denied, reply_frame,
-    lifecycle::Lifecycle, rpc_config, scheduled_tasks, shell, thread_detail, thread_find, thread_id,
+    Arc, OPERATE_SCOPE, READ_SCOPE, RpcId, Value, WebSocket, auth, exit, failure, json,
+    lifecycle::Lifecycle, missing_thread, read_denied, reply_frame, rpc_config, scheduled_tasks,
+    shell, thread_detail, thread_find, thread_id,
 };
 use crate::mcp_server::WorkflowFeed;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -127,12 +128,23 @@ impl Subscriptions {
         })
     }
 
-    pub(super) fn start_terminal(&mut self, id: &RpcId, stream: crate::serve::terminal::Output, scope: &'static str) {
-        self.desktop.insert(id.clone(), desktop::Subscription::terminal(stream, scope));
+    pub(super) fn start_terminal(
+        &mut self,
+        id: &RpcId,
+        stream: crate::serve::terminal::Output,
+        scope: &'static str,
+    ) {
+        self.desktop
+            .insert(id.clone(), desktop::Subscription::terminal(stream, scope));
     }
 
-    pub(super) fn start_handoff(&mut self, id: &RpcId, handoff: crate::codex_managed::signin::Handoff) {
-        self.desktop.insert(id.clone(), desktop::Subscription::handoff(handoff));
+    pub(super) fn start_handoff(
+        &mut self,
+        id: &RpcId,
+        handoff: crate::codex_managed::signin::Handoff,
+    ) {
+        self.desktop
+            .insert(id.clone(), desktop::Subscription::handoff(handoff));
     }
 
     pub(super) fn start_desktop(
@@ -198,7 +210,11 @@ impl Subscriptions {
                     after_sequence,
                 }
             }
-            Some("pullRequests.subscribeRefreshes" | "pullRequests.subscribeLinkedThreadRefreshes" | "subscribeWorktreeSetup") => Kind::Idle,
+            Some(
+                "pullRequests.subscribeRefreshes"
+                | "pullRequests.subscribeLinkedThreadRefreshes"
+                | "subscribeWorktreeSetup",
+            ) => Kind::Idle,
             _ => Kind::Runs { changes },
         };
         let thread_encoding = thread_detail::Encoding {
@@ -218,9 +234,11 @@ impl Subscriptions {
                 waiting_for_ack: false,
                 previous: None,
                 statuses: 0,
-                source_updates: matches!(kind, Kind::Config) && input["payload"]["usageLimitSources"] == true,
+                source_updates: matches!(kind, Kind::Config)
+                    && input["payload"]["usageLimitSources"] == true,
                 previous_sources: None,
-                usage_commands: matches!(kind, Kind::Config) && input["payload"]["usageLimitsCommand"] == true,
+                usage_commands: matches!(kind, Kind::Config)
+                    && input["payload"]["usageLimitsCommand"] == true,
                 previous_coverage: None,
             },
         );
@@ -245,14 +263,20 @@ impl Subscriptions {
 
     pub(super) fn mark_dirty(&mut self, thread: Option<&str>) {
         for stream in self.active.values_mut() {
-            if stream.thread.as_ref().is_some_and(|selection| thread.is_none_or(|id| selection.id == id)) {
+            if stream
+                .thread
+                .as_ref()
+                .is_some_and(|selection| thread.is_none_or(|id| selection.id == id))
+            {
                 stream.dirty = true;
             }
         }
     }
 
     pub(super) fn needs_refresh(&self) -> bool {
-        self.active.values().any(|stream| stream.dirty && !stream.waiting_for_ack)
+        self.active
+            .values()
+            .any(|stream| stream.dirty && !stream.waiting_for_ack)
             || self.vcs.values().any(vcs::Watch::is_new)
     }
 
@@ -260,7 +284,11 @@ impl Subscriptions {
         if self.lifecycle.changed().await.is_err() {
             return false;
         }
-        for stream in self.active.values_mut().filter(|stream| matches!(stream.kind, Kind::Lifecycle)) {
+        for stream in self
+            .active
+            .values_mut()
+            .filter(|stream| matches!(stream.kind, Kind::Lifecycle))
+        {
             stream.dirty = true;
         }
         true
@@ -359,7 +387,11 @@ impl Subscriptions {
             let telemetry = (wants_telemetry && a.has_scope(&sid, "diagnostics:read"))
                 .then(super::super::diagnostics::resource_telemetry_snapshot);
             let tasks = automations
-                .then(|| scheduled_tasks::list(a.dir(), a.has_scope(&sid, OPERATE_SCOPE)).map(Arc::new).map_err(|_| ()))
+                .then(|| {
+                    scheduled_tasks::list(a.dir(), a.has_scope(&sid, OPERATE_SCOPE))
+                        .map(Arc::new)
+                        .map_err(|_| ())
+                })
                 .transpose();
             let snapshot = wants_shell
                 .then(|| shell.read(a.dir()).map_err(|_| ()))
@@ -367,12 +399,23 @@ impl Subscriptions {
             let details = threads
                 .read(a.dir(), &active_threads, &requested_threads)
                 .map_err(|_| ());
-            a.has_scope(&sid, READ_SCOPE)
-                .then_some((feed, shell, threads, values, settings, telemetry, tasks, snapshot, details))
+            a.has_scope(&sid, READ_SCOPE).then_some((
+                feed, shell, threads, values, settings, telemetry, tasks, snapshot, details,
+            ))
         })
         .await;
         let (values, settings, telemetry, tasks, snapshot, details) = match result {
-            Ok(Some((feed, shell, threads, values, settings, telemetry, tasks, snapshot, details))) => {
+            Ok(Some((
+                feed,
+                shell,
+                threads,
+                values,
+                settings,
+                telemetry,
+                tasks,
+                snapshot,
+                details,
+            ))) => {
                 self.feed = feed;
                 self.shell = shell;
                 self.threads = threads;
@@ -401,7 +444,9 @@ impl Subscriptions {
                 Kind::Shell { .. } => snapshot.is_err(),
                 Kind::ScheduledTasks => tasks.is_err(),
                 Kind::Thread { .. } => match &details {
-                    Ok(details) => details.get(*id).is_some_and(|update| !matches!(update, Ok(Some(_)))),
+                    Ok(details) => details
+                        .get(*id)
+                        .is_some_and(|update| !matches!(update, Ok(Some(_)))),
                     Err(()) => true,
                 },
                 Kind::Config | Kind::Lifecycle | Kind::Idle => false,
@@ -411,9 +456,18 @@ impl Subscriptions {
             .collect();
         for id in failed {
             let reply = match self.active.remove(&id).and_then(|stream| stream.thread) {
-                Some(thread) if details.as_ref().ok().and_then(|details| details.get(&id)).is_some_and(Result::is_err) => {
-                    failure(&id, json!({"_tag":"OrchestrationV2GetThreadProjectionError","threadId":thread.id,
-                        "message":format!("Failed while replaying orchestration V2 thread {}", thread.id)}))
+                Some(thread)
+                    if details
+                        .as_ref()
+                        .ok()
+                        .and_then(|details| details.get(&id))
+                        .is_some_and(Result::is_err) =>
+                {
+                    failure(
+                        &id,
+                        json!({"_tag":"OrchestrationV2GetThreadProjectionError","threadId":thread.id,
+                        "message":format!("Failed while replaying orchestration V2 thread {}", thread.id)}),
+                    )
                 }
                 Some(thread) => missing_thread(&id, &thread.id),
                 None => exit(&id, None),
@@ -427,9 +481,16 @@ impl Subscriptions {
         let snapshot = snapshot.unwrap_or_default();
         let tasks = tasks.unwrap_or_default();
         let mut details = details.unwrap_or_default();
-        let sources = self.active.values().any(|stream| (stream.source_updates || stream.usage_commands) && !stream.waiting_for_ack)
+        let sources = self
+            .active
+            .values()
+            .any(|stream| {
+                (stream.source_updates || stream.usage_commands) && !stream.waiting_for_ack
+            })
             .then(|| super::limit_sources::current(authority.dir()));
-        let coverage = sources.as_deref().map(super::limit_sources::command_coverage);
+        let coverage = sources
+            .as_deref()
+            .map(super::limit_sources::command_coverage);
         for (id, stream) in self
             .active
             .iter_mut()
@@ -438,8 +499,11 @@ impl Subscriptions {
             if dirty_only && !matches!(stream.kind, Kind::Lifecycle) && !details.contains_key(id) {
                 continue;
             }
-            let (thread_snapshot, replay) =
-                details.remove(id).and_then(Result::ok).flatten().map_or((None, None), |update| {
+            let (thread_snapshot, replay) = details
+                .remove(id)
+                .and_then(Result::ok)
+                .flatten()
+                .map_or((None, None), |update| {
                     (Some(update.snapshot), update.replay)
                 });
             let value = match stream.kind {
@@ -458,16 +522,18 @@ impl Subscriptions {
             };
             let unchanged = stream.previous.as_ref().is_some_and(|previous| {
                 Arc::ptr_eq(previous, value)
-                    || (matches!(stream.kind, Kind::Config | Kind::ScheduledTasks) && previous == value)
+                    || (matches!(stream.kind, Kind::Config | Kind::ScheduledTasks)
+                        && previous == value)
                     || (matches!(stream.kind, Kind::ResourceTelemetry)
                         && previous["readAt"] == value["readAt"])
             });
             // A probe that finishes between snapshots arrives as `providerStatuses`, as in Node.
             let probed =
                 unchanged && matches!(stream.kind, Kind::Config) && stream.statuses != generation;
-            let sources_changed = stream.source_updates
-                && stream.previous_sources.as_ref() != sources.as_ref();
-            let commands_changed = stream.usage_commands && stream.previous_coverage.as_ref() != coverage.as_ref();
+            let sources_changed =
+                stream.source_updates && stream.previous_sources.as_ref() != sources.as_ref();
+            let commands_changed =
+                stream.usage_commands && stream.previous_coverage.as_ref() != coverage.as_ref();
             if unchanged && !probed && !sources_changed && !commands_changed {
                 continue;
             }
@@ -483,7 +549,11 @@ impl Subscriptions {
                 Kind::Lifecycle => lifecycle_items(value, stream.previous.as_deref()),
                 _ => replay.unwrap_or_default(),
             };
-            if !caught_up && !replayed && items.is_empty() && (!unchanged || probed || commands_changed) {
+            if !caught_up
+                && !replayed
+                && items.is_empty()
+                && (!unchanged || probed || commands_changed)
+            {
                 items.push(match (&stream.previous, stream.kind) {
                     (Some(previous), Kind::Runs { changes: true }) => changes(previous, value),
                     (Some(previous), Kind::Config)
@@ -552,8 +622,15 @@ fn lifecycle_items(snapshot: &Value, previous: Option<&Value>) -> Vec<Value> {
         .and_then(|events| events.last())
         .and_then(|event| event["sequence"].as_u64())
         .unwrap_or(0);
-    snapshot.as_array().into_iter().flatten()
-        .filter(|event| event["sequence"].as_u64().is_some_and(|sequence| sequence > after))
+    snapshot
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|event| {
+            event["sequence"]
+                .as_u64()
+                .is_some_and(|sequence| sequence > after)
+        })
         .cloned()
         .collect()
 }
@@ -624,7 +701,10 @@ mod tests {
     #[tokio::test]
     async fn migration_completion_survives_ack_and_replaces_running_for_new_subscribers() {
         let lifecycle = Lifecycle::default();
-        lifecycle.publish("legacyThreadMigration", json!({"status":"running","totalThreadCount":2}));
+        lifecycle.publish(
+            "legacyThreadMigration",
+            json!({"status":"running","totalThreadCount":2}),
+        );
         lifecycle.publish("welcome", json!({}));
         lifecycle.publish("ready", json!({}));
         let mut subscriptions = Subscriptions::new(lifecycle.clone(), false);
@@ -633,7 +713,10 @@ mod tests {
 
         let running = subscriptions.lifecycle.borrow().clone();
         let initial = lifecycle_items(&running, None);
-        assert_eq!(initial[0]["payload"], json!({"status":"running","totalThreadCount":2}));
+        assert_eq!(
+            initial[0]["payload"],
+            json!({"status":"running","totalThreadCount":2})
+        );
         assert_eq!(initial[0]["sequence"], 1);
         let stream = subscriptions.active.get_mut(&id).unwrap();
         stream.dirty = false;
@@ -648,9 +731,16 @@ mod tests {
         assert!(subscriptions.needs_refresh());
 
         let latest = subscriptions.lifecycle.borrow().clone();
-        let completion = json!({"version":1,"sequence":4,"type":"legacyThreadMigration","payload":complete});
-        assert_eq!(lifecycle_items(&latest, Some(&running)), [completion.clone()]);
-        assert_eq!(lifecycle_items(&latest, None), [initial[1].clone(), initial[2].clone(), completion]);
+        let completion =
+            json!({"version":1,"sequence":4,"type":"legacyThreadMigration","payload":complete});
+        assert_eq!(
+            lifecycle_items(&latest, Some(&running)),
+            [completion.clone()]
+        );
+        assert_eq!(
+            lifecycle_items(&latest, None),
+            [initial[1].clone(), initial[2].clone(), completion]
+        );
         assert!(lifecycle_items(&latest, Some(&latest)).is_empty());
     }
 }

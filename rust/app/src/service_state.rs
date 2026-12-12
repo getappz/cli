@@ -26,7 +26,9 @@ impl PendingUpdate {
 
     pub(crate) fn restore_pending(&self, base: &Path) -> Result<bool, String> {
         let marker = self.backup_dir(base).join(".restore-pending");
-        marker.try_exists().map_err(|error| format!("{}: {error}", marker.display()))
+        marker
+            .try_exists()
+            .map_err(|error| format!("{}: {error}", marker.display()))
     }
 
     pub(crate) fn check_restore_marker(&self, base: &Path) -> Result<(), String> {

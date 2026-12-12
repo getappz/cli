@@ -236,11 +236,7 @@ fn within_one_edit(left: &[u16], right: &[u16], swap_only: bool) -> bool {
     if left.len().abs_diff(right.len()) > usize::from(!swap_only) {
         return false;
     }
-    let index = left
-        .iter()
-        .zip(right)
-        .take_while(|(a, b)| a == b)
-        .count();
+    let index = left.iter().zip(right).take_while(|(a, b)| a == b).count();
     let (left, right) = (&left[index..], &right[index..]);
     let tail = |value: &[u16]| value.get(1..).unwrap_or(&[]).to_vec();
     let swapped = left.len() > 1
@@ -264,7 +260,9 @@ const MID_WORD: f64 = 0.3;
 const TYPO: f64 = 0.45;
 const JOINED_WORDS: f64 = 0.6;
 const PICK_PREFIX_MIN_LENGTH: usize = 3;
-const FILLER_WORDS: [&str; 10] = ["a", "an", "and", "for", "in", "of", "on", "the", "to", "with"];
+const FILLER_WORDS: [&str; 10] = [
+    "a", "an", "and", "for", "in", "of", "on", "the", "to", "with",
+];
 
 #[derive(Default, Clone, Copy)]
 struct Weighted<'a> {
@@ -493,8 +491,8 @@ fn match_fields(query: &str, fields: &[(Weighted, Field)], typos: bool) -> Optio
         if best == 0.0 {
             return None;
         }
-        let whole_name = primary
-            .is_some_and(|(start, end)| start == 0 && end == fields[0].1.text.len());
+        let whole_name =
+            primary.is_some_and(|(start, end)| start == 0 && end == fields[0].1.text.len());
         let bonus = if whole_name {
             WHOLE_NAME - WHOLE_WORD
         } else if primary.is_some() && words.len() > 1 {
@@ -529,8 +527,7 @@ fn match_fields(query: &str, fields: &[(Weighted, Field)], typos: bool) -> Optio
             if best >= weighted.weight && !primary && at_word_start {
                 continue;
             }
-            let Some(score) =
-                match_token(field, &token_units, typos, primary, weighted.mid_word)
+            let Some(score) = match_token(field, &token_units, typos, primary, weighted.mid_word)
             else {
                 continue;
             };
@@ -659,7 +656,9 @@ fn without_branch_prefix(value: &str) -> &str {
 }
 
 fn lower_hex(value: &str) -> bool {
-    value.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+    value
+        .bytes()
+        .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Without pull request and worktree prefixes, so the query matches the stored fields.
@@ -730,7 +729,11 @@ fn thread_fields(subject: &Subject) -> Vec<(Weighted<'_>, Field)> {
             );
         }
     }
-    if let Some(branch) = subject.branch.as_deref().filter(|branch| !branch.is_empty()) {
+    if let Some(branch) = subject
+        .branch
+        .as_deref()
+        .filter(|branch| !branch.is_empty())
+    {
         let branch = without_branch_prefix(branch);
         if !branch.is_empty() {
             push(
@@ -874,8 +877,8 @@ fn score(query: &str, subject: &Subject, now: f64, typos: bool) -> Option<Score>
     let fields = thread_fields(subject);
     let stripped = field_query(query);
     let field_match = match_fields(&stripped, &fields, typos);
-    let reference = field_match.is_none()
-        && reference_match(exact_phrase(query).unwrap_or(query), subject);
+    let reference =
+        field_match.is_none() && reference_match(exact_phrase(query).unwrap_or(query), subject);
     let found = field_match.or_else(|| {
         reference.then_some(FieldsMatch {
             quality: 0.6,

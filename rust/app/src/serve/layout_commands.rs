@@ -10,7 +10,10 @@ fn task_folder_error(operation: &str, detail: impl Into<String>) -> Value {
 }
 
 fn approvals_unreadable() -> Value {
-    task_folder_error("approve", "Could not read the worktree layout command approvals.")
+    task_folder_error(
+        "approve",
+        "Could not read the worktree layout command approvals.",
+    )
 }
 
 fn command_hash(command: &str) -> String {
@@ -38,7 +41,10 @@ pub(crate) fn declared(root: &Path) -> Vec<(&'static str, String)> {
     else {
         return Vec::new();
     };
-    let Some(layout) = file.get("worktreeLayout").filter(|layout| layout.is_object()) else {
+    let Some(layout) = file
+        .get("worktreeLayout")
+        .filter(|layout| layout.is_object())
+    else {
         return Vec::new();
     };
     match (command(layout, "create"), command(layout, "remove")) {
@@ -78,11 +84,14 @@ fn refusal(db: &Connection, project: &str, text: &str, asked: Asked, policy: &Va
     match asked {
         Asked::RequestNotPermitted => return "which this request is not permitted to run.".into(),
         Asked::AgentBelowFullAccess => {
-            let limit = policy["limits"]["maxRuntimeMode"].as_str().and_then(|mode| {
-                let labels = ["Supervised", "Auto-accept edits", "Auto", "Full access"];
-                let rank = crate::provider_jobs::rank(mode).ok()?;
-                (mode != "full-access").then(|| format!("{organization} limits threads to {}.", labels[rank]))
-            });
+            let limit = policy["limits"]["maxRuntimeMode"]
+                .as_str()
+                .and_then(|mode| {
+                    let labels = ["Supervised", "Auto-accept edits", "Auto", "Full access"];
+                    let rank = crate::provider_jobs::rank(mode).ok()?;
+                    (mode != "full-access")
+                        .then(|| format!("{organization} limits threads to {}.", labels[rank]))
+                });
             return format!(
                 "which an agent can only have run from a thread in Full access. {}",
                 match limit {
@@ -94,7 +103,9 @@ fn refusal(db: &Connection, project: &str, text: &str, asked: Asked, policy: &Va
         Asked::Permitted => {}
     }
     if policy["limits"]["worktreeLayoutCommands"] == false {
-        return format!("and {organization}'s policy does not allow project worktree layout commands.");
+        return format!(
+            "and {organization}'s policy does not allow project worktree layout commands."
+        );
     }
     if !approved(db, project, "create", text).unwrap_or(false) {
         return "which nobody has approved as it is written now. Review and approve it in the web or desktop app, under Worktree layout in the project's settings or when starting a worktree thread there.".into();
@@ -110,12 +121,17 @@ pub(crate) fn guard_create(
     root: &Path,
     asked: Asked,
 ) -> Result<(), String> {
-    let Some((_, text)) = declared(root).into_iter().find(|(kind, _)| *kind == "create") else {
+    let Some((_, text)) = declared(root)
+        .into_iter()
+        .find(|(kind, _)| *kind == "create")
+    else {
         return Ok(());
     };
     let policy = match crate::policy_cli::installed_policy() {
         Ok(policy) => policy.map_or(Value::Null, |(_, document)| document),
-        Err(_) => json!({"organization":"The administrator","limits":{"worktreeLayoutCommands":false}}),
+        Err(_) => {
+            json!({"organization":"The administrator","limits":{"worktreeLayoutCommands":false}})
+        }
     };
     Err(format!(
         "This project lays out its worktrees with its own command (worktreeLayout in t3.json), {}",
@@ -132,12 +148,13 @@ pub(crate) fn list(db: &Connection, project: &str) -> Result<Value, Value> {
         )
         .optional()
         .map_err(|_| task_folder_error("read", "Could not read the project."))?;
-    let root = root
-        .ok_or_else(|| task_folder_error("read", format!("Project {project} was not found.")))?;
+    let root =
+        root.ok_or_else(|| task_folder_error("read", format!("Project {project} was not found.")))?;
     let commands = declared(&std::path::absolute(&root).unwrap_or_else(|_| root.into()))
         .into_iter()
         .map(|(kind, command)| {
-            let approved = approved(db, project, kind, &command).map_err(|_| approvals_unreadable())?;
+            let approved =
+                approved(db, project, kind, &command).map_err(|_| approvals_unreadable())?;
             Ok(json!({"kind":kind,"command":command,"approved":approved}))
         })
         .collect::<Result<Vec<_>, Value>>()?;
@@ -145,13 +162,16 @@ pub(crate) fn list(db: &Connection, project: &str) -> Result<Value, Value> {
 }
 
 fn project_id(payload: &Value) -> Option<&str> {
-    payload["projectId"].as_str().filter(|id| !id.trim().is_empty())
+    payload["projectId"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
 }
 
 pub(crate) fn read(dir: &Path, payload: &Value) -> Result<Value, Value> {
     let project = project_id(payload).ok_or(Value::Null)?;
-    let db = Connection::open_with_flags(dir.join("statev2.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|_| task_folder_error("read", "Could not read the project."))?;
+    let db =
+        Connection::open_with_flags(dir.join("statev2.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|_| task_folder_error("read", "Could not read the project."))?;
     list(&db, project)
 }
 
@@ -163,7 +183,9 @@ pub(crate) fn approve(dir: &Path, payload: &Value) -> Result<Value, Value> {
         .ok_or(Value::Null)?
         .iter()
         .map(|approval| {
-            let kind = approval["kind"].as_str().filter(|kind| matches!(*kind, "create" | "remove"));
+            let kind = approval["kind"]
+                .as_str()
+                .filter(|kind| matches!(*kind, "create" | "remove"));
             let command = match &approval["command"] {
                 Value::Null => Some(None),
                 Value::String(text) if text.encode_utf16().count() <= COMMAND_MAX_LENGTH => {
@@ -174,9 +196,13 @@ pub(crate) fn approve(dir: &Path, payload: &Value) -> Result<Value, Value> {
             kind.zip(command).ok_or(Value::Null)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let mut db = Connection::open_with_flags(dir.join("statev2.sqlite"), OpenFlags::SQLITE_OPEN_READ_WRITE)
+    let mut db = Connection::open_with_flags(
+        dir.join("statev2.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .map_err(|_| approvals_unreadable())?;
+    db.busy_timeout(Duration::from_secs(10))
         .map_err(|_| approvals_unreadable())?;
-    db.busy_timeout(Duration::from_secs(10)).map_err(|_| approvals_unreadable())?;
     let write = || -> rusqlite::Result<()> {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for (kind, command) in approvals {
@@ -256,7 +282,11 @@ mod tests {
         .unwrap();
         assert_eq!(approved["commands"][0]["approved"], true);
         assert_eq!(approved["commands"][1]["approved"], false);
-        fs::write(root.path().join("t3.json"), layout(&format!("{SHOWN} --force"))).unwrap();
+        fs::write(
+            root.path().join("t3.json"),
+            layout(&format!("{SHOWN} --force")),
+        )
+        .unwrap();
         let changed = read(dir.path(), &json!({"projectId":"p1"})).unwrap();
         assert_eq!(changed["commands"][0]["approved"], false);
     }
@@ -267,8 +297,15 @@ mod tests {
         let db = Connection::open(dir.path().join("statev2.sqlite")).unwrap();
         let refusal = |asked| guard_create(&db, "p1", root.path(), asked).unwrap_err();
         assert!(refusal(Asked::Permitted).ends_with("which nobody has approved as it is written now. Review and approve it in the web or desktop app, under Worktree layout in the project's settings or when starting a worktree thread there."));
-        assert!(refusal(Asked::RequestNotPermitted).ends_with("which this request is not permitted to run."));
-        approve(dir.path(), &json!({"projectId":"p1","approvals":[{"kind":"create","command":SHOWN}]})).unwrap();
+        assert!(
+            refusal(Asked::RequestNotPermitted)
+                .ends_with("which this request is not permitted to run.")
+        );
+        approve(
+            dir.path(),
+            &json!({"projectId":"p1","approvals":[{"kind":"create","command":SHOWN}]}),
+        )
+        .unwrap();
         assert!(refusal(Asked::Permitted).contains("which this server cannot run yet"));
         fs::write(root.path().join("t3.json"), "{}").unwrap();
         assert!(guard_create(&db, "p1", root.path(), Asked::AgentBelowFullAccess).is_ok());
@@ -283,7 +320,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(unseen["commands"][0]["approved"], false);
-        approve(dir.path(), &json!({"projectId":"p1","approvals":[{"kind":"create","command":SHOWN}]})).unwrap();
+        approve(
+            dir.path(),
+            &json!({"projectId":"p1","approvals":[{"kind":"create","command":SHOWN}]}),
+        )
+        .unwrap();
         let withdrawn = approve(
             dir.path(),
             &json!({"projectId":"p1","approvals":[{"kind":"create","command":null}]}),
@@ -303,7 +344,11 @@ mod tests {
             r#"{"worktreeLayout":null}"#,
         ] {
             let (dir, _root) = state(source);
-            assert_eq!(read(dir.path(), &json!({"projectId":"p1"})).unwrap(), json!({"commands":[]}), "{source}");
+            assert_eq!(
+                read(dir.path(), &json!({"projectId":"p1"})).unwrap(),
+                json!({"commands":[]}),
+                "{source}"
+            );
         }
     }
 
@@ -320,7 +365,11 @@ mod tests {
             json!({"projectId":" ","approvals":[]}),
             json!({"projectId":"p1"}),
         ] {
-            assert_eq!(approve(dir.path(), &payload).unwrap_err(), Value::Null, "{payload}");
+            assert_eq!(
+                approve(dir.path(), &payload).unwrap_err(),
+                Value::Null,
+                "{payload}"
+            );
         }
     }
 }

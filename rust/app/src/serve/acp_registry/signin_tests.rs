@@ -158,7 +158,10 @@ fn agent_sign_in_authenticates_then_verifies_a_session() {
     assert_eq!(calls(&fixture.log), ["authenticate login", "session/new"]);
     assert_eq!(stopped.load(Ordering::SeqCst), 1);
     assert!(changed.load(Ordering::SeqCst));
-    assert!(crate::provider_status::acp_auth_state::get(&fixture.state, "fake"));
+    assert!(crate::provider_status::acp_auth_state::get(
+        &fixture.state,
+        "fake"
+    ));
 }
 
 #[test]
@@ -285,7 +288,10 @@ fn logout_asks_the_agent_to_sign_out() {
         (Some("idle"), Some("Signed out."))
     );
     assert!(changed.load(Ordering::SeqCst));
-    assert!(!crate::provider_status::acp_auth_state::get(&fixture.state, "fake"));
+    assert!(!crate::provider_status::acp_auth_state::get(
+        &fixture.state,
+        "fake"
+    ));
     assert_eq!(calls(&fixture.log), ["logout"]);
 
     assert_eq!(
@@ -518,16 +524,29 @@ fn until(sign_in: &SignIn, done: impl Fn(&Value) -> bool) -> Value {
 fn waiting_at_the_terminal(fixture: &Fixture, changed: Arc<AtomicBool>) -> (Arc<SignIn>, String) {
     let sign_in = Arc::new(SignIn::default());
     let started = sign_in
-        .start(&fixture.state, "fake", "client", Some("shell"), |_: &str| true, move |_: &str| {
-            changed.store(true, Ordering::SeqCst)
-        })
+        .start(
+            &fixture.state,
+            "fake",
+            "client",
+            Some("shell"),
+            |_: &str| true,
+            move |_: &str| changed.store(true, Ordering::SeqCst),
+        )
         .unwrap();
     let state = until(&sign_in, |state| {
-        state["interaction"]["output"].as_str().is_some_and(|output| output.contains("Enter code:"))
+        state["interaction"]["output"]
+            .as_str()
+            .is_some_and(|output| output.contains("Enter code:"))
     });
-    assert_eq!((state["phase"].as_str(), state["interaction"]["id"].as_str()), (Some("waiting"), Some("terminal")));
+    assert_eq!(
+        (state["phase"].as_str(), state["interaction"]["id"].as_str()),
+        (Some("waiting"), Some("terminal"))
+    );
     let output = state["interaction"]["output"].as_str().unwrap();
-    assert!(state["interaction"]["outputOffset"].as_u64().unwrap() >= output.encode_utf16().count() as u64);
+    assert!(
+        state["interaction"]["outputOffset"].as_u64().unwrap()
+            >= output.encode_utf16().count() as u64
+    );
     assert!(sign_in.view("fake", "other")["interaction"].is_null());
     (sign_in, started["flowId"].as_str().unwrap().to_owned())
 }
@@ -539,14 +558,22 @@ fn terminal_sign_in_types_into_the_login_then_verifies_with_a_fresh_agent() {
     let (sign_in, flow) = waiting_at_the_terminal(&fixture, changed.clone());
     let browser = json!({"type":"browser","action":"accept"});
     assert_eq!(
-        sign_in.respond("fake", "client", &flow, "terminal", &browser).unwrap_err(),
+        sign_in
+            .respond("fake", "client", &flow, "terminal", &browser)
+            .unwrap_err(),
         ("respond", UNAVAILABLE.to_owned())
     );
     let typed = json!({"type":"terminal","data":"123\r","size":{"cols":100,"rows":30}});
-    sign_in.respond("fake", "client", &flow, "terminal", &typed).unwrap();
+    sign_in
+        .respond("fake", "client", &flow, "terminal", &typed)
+        .unwrap();
 
     let state = settled(&sign_in, "fake", "client", &["waiting", "verifying"]);
-    assert_eq!((state["phase"].as_str(), state["interaction"].is_null()), (Some("succeeded"), true), "{state}");
+    assert_eq!(
+        (state["phase"].as_str(), state["interaction"].is_null()),
+        (Some("succeeded"), true),
+        "{state}"
+    );
     assert_eq!(calls(&fixture.log), ["login 123 yes", "session/new"]);
     assert!(changed.load(Ordering::SeqCst));
 }
@@ -557,7 +584,9 @@ fn a_failed_terminal_login_reports_its_last_lines() {
     let changed = Arc::new(AtomicBool::new(false));
     let (sign_in, flow) = waiting_at_the_terminal(&fixture, changed.clone());
     let typed = json!({"type":"terminal","data":"999\r"});
-    sign_in.respond("fake", "client", &flow, "terminal", &typed).unwrap();
+    sign_in
+        .respond("fake", "client", &flow, "terminal", &typed)
+        .unwrap();
 
     let state = settled(&sign_in, "fake", "client", &["waiting"]);
     let message = state["message"].as_str().unwrap();
@@ -570,7 +599,9 @@ fn a_failed_terminal_login_reports_its_last_lines() {
     assert_eq!(calls(&fixture.log), ["login 999 yes"]);
     assert!(!changed.load(Ordering::SeqCst));
     assert_eq!(
-        sign_in.respond("fake", "client", &flow, "terminal", &typed).unwrap_err(),
+        sign_in
+            .respond("fake", "client", &flow, "terminal", &typed)
+            .unwrap_err(),
         ("respond", INACTIVE.to_owned())
     );
 }
@@ -583,7 +614,9 @@ fn cancelling_ends_the_terminal_login() {
     sign_in.cancel("fake", "client", &flow).unwrap();
     let typed = json!({"type":"terminal","data":"123\r"});
     assert_eq!(
-        sign_in.respond("fake", "client", &flow, "terminal", &typed).unwrap_err(),
+        sign_in
+            .respond("fake", "client", &flow, "terminal", &typed)
+            .unwrap_err(),
         ("respond", INACTIVE.to_owned())
     );
     std::thread::sleep(Duration::from_millis(500));

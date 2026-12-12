@@ -87,10 +87,12 @@ impl Subscription {
         let kind = match input["tag"].as_str()? {
             "subscribeAuthAccess" => Kind::Auth,
             "provider.auth.subscribe" => Kind::ProviderAuth(
-                super::super::provider_install::instance_id(input["payload"].get("instanceId")?)?.to_owned(),
+                super::super::provider_install::instance_id(input["payload"].get("instanceId")?)?
+                    .to_owned(),
             ),
             "provider.install.subscribe" => Kind::ProviderInstall(
-                super::super::provider_install::instance_id(input["payload"].get("instanceId")?)?.to_owned(),
+                super::super::provider_install::instance_id(input["payload"].get("instanceId")?)?
+                    .to_owned(),
             ),
             "subscribeProjectClones" => Kind::Clones,
             "server.getDatabaseStorage" => Kind::DatabaseStorage,

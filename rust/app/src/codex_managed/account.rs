@@ -63,7 +63,9 @@ impl Account {
     }
 
     pub(super) fn refresh_token(&self) -> Option<&str> {
-        self.refresh_token.as_deref().filter(|token| !token.is_empty())
+        self.refresh_token
+            .as_deref()
+            .filter(|token| !token.is_empty())
     }
 }
 
@@ -98,7 +100,9 @@ pub(super) fn write_slot(path: &Path, value: &impl Serialize) -> Result<(), ()> 
     fs::create_dir_all(parent).map_err(drop)?;
     let mut file = tempfile::NamedTempFile::new_in(parent).map_err(drop)?;
     serde_json::to_writer(&mut file, value).map_err(drop)?;
-    file.flush().and_then(|_| file.as_file().sync_all()).map_err(drop)?;
+    file.flush()
+        .and_then(|_| file.as_file().sync_all())
+        .map_err(drop)?;
     file.persist(path).map_err(drop)?;
     Ok(())
 }
@@ -113,16 +117,26 @@ pub(super) fn sessions(path: &Path) -> Result<(Option<String>, Vec<Account>), &'
 }
 
 /// Node's `save`: replaces this client's session and makes it active when asked.
-pub(super) fn store_session(path: &Path, lease: &Lease, record: Value, activate: bool) -> Result<(), &'static str> {
+pub(super) fn store_session(
+    path: &Path,
+    lease: &Lease,
+    record: Value,
+    activate: bool,
+) -> Result<(), &'static str> {
     let account: Account = serde_json::from_value(record).map_err(|_| SAVE_ERROR)?;
     let mut saved = match read(path) {
-        Err(SIGN_IN) => Sessions { active_client_id: None, sessions: Vec::new() },
+        Err(SIGN_IN) => Sessions {
+            active_client_id: None,
+            sessions: Vec::new(),
+        },
         saved => saved?,
     };
     if activate {
         saved.active_client_id = Some(account.client_id.clone());
     }
-    saved.sessions.retain(|session| session.client_id != account.client_id);
+    saved
+        .sessions
+        .retain(|session| session.client_id != account.client_id);
     saved.sessions.push(account);
     lease.check()?;
     saved.save(path)
@@ -187,7 +201,12 @@ impl Sessions {
         write_slot(path, self).map_err(|_| SAVE_ERROR)
     }
 
-    fn disconnect(&mut self, index: usize, path: &Path, remember: impl FnOnce(&Account)) -> Result<Account, &'static str> {
+    fn disconnect(
+        &mut self,
+        index: usize,
+        path: &Path,
+        remember: impl FnOnce(&Account),
+    ) -> Result<Account, &'static str> {
         remember(&self.sessions[index]);
         self.sessions.remove(index);
         self.active_client_id = None;
@@ -314,7 +333,9 @@ pub(super) fn access(
             return saved.disconnect(index, path, remember);
         }
         Err(RenewalError::InvalidClient) => {
-            return Err("OpenAI rejected this app's client registration. Reconnect in Appz Studio.");
+            return Err(
+                "OpenAI rejected this app's client registration. Reconnect in Appz Studio.",
+            );
         }
         Err(RenewalError::Temporary) => return Err(RENEW_ERROR),
     };

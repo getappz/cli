@@ -5,7 +5,14 @@ use std::collections::VecDeque;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-pub(super) const ACTIONS: &[&str] = &["list", "read", "edit", "cancel", "reorder", "promote_to_steer"];
+pub(super) const ACTIONS: &[&str] = &[
+    "list",
+    "read",
+    "edit",
+    "cancel",
+    "reorder",
+    "promote_to_steer",
+];
 
 pub(super) fn caller(db: &Connection, principal: &McpPrincipal) -> Result<Option<String>> {
     let table = db.query_row(
@@ -52,9 +59,9 @@ pub(super) fn call(dir: &Path, principal: &McpPrincipal, args: &Value) -> Result
         .ok_or("A threadId is required outside a thread.")?;
     if !matches!(input.action.as_str(), "list" | "read") {
         if !principal
-                .scopes
-                .iter()
-                .any(|scope| scope == "orchestration:operate")
+            .scopes
+            .iter()
+            .any(|scope| scope == "orchestration:operate")
         {
             return Err("Access denied.".into());
         }
@@ -162,7 +169,10 @@ fn mutate(
     command["type"] = match input.action.as_str() {
         "cancel" => "queued-run.cancel",
         "promote_to_steer" => {
-            let target = input.target_run_id.as_deref().ok_or("This action needs `targetRunId`.")?;
+            let target = input
+                .target_run_id
+                .as_deref()
+                .ok_or("This action needs `targetRunId`.")?;
             command.as_object_mut().unwrap().remove("runId");
             command["queuedRunId"] = run.into();
             command["targetRunId"] = target.into();
@@ -192,15 +202,22 @@ fn mutate(
         _ => return Err("Invalid queue action.".into()),
     }
     .into();
-    let target_run = (input.action == "promote_to_steer").then_some(input.target_run_id.as_deref()).flatten();
+    let target_run = (input.action == "promote_to_steer")
+        .then_some(input.target_run_id.as_deref())
+        .flatten();
     let queued_run = (input.action == "promote_to_steer").then_some(run);
-    let authorized = || authorize_write(db, principal, caller, thread, target_run, queued_run).is_ok();
+    let authorized =
+        || authorize_write(db, principal, caller, thread, target_run, queued_run).is_ok();
     // A parked message later reaches a turn the editor may not be allowed to write to, and a
     // command never steers one, so either edit leaves it an ordinary queued message.
     if input.action == "edit" {
         let unrestricted = authorize_write(db, principal, caller, thread, None, None)
             .map_err(|error| error.to_string())?;
-        if !unrestricted || command["text"].as_str().is_some_and(|text| text.trim_start().starts_with('/')) {
+        if !unrestricted
+            || command["text"]
+                .as_str()
+                .is_some_and(|text| text.trim_start().starts_with('/'))
+        {
             crate::provider_jobs::unpark(dir, run).map_err(|error| error.to_string())?;
         }
     }
@@ -222,7 +239,8 @@ fn caller_limits(
          WHERE session_id=? AND subject='mcp-client' AND method='bearer-access-token'
            AND revoked_at IS NULL AND julianday(expires_at)>julianday('now')
            AND EXISTS(SELECT 1 FROM json_each(scopes) WHERE value='orchestration:operate'))",
-        [&principal.session_id], |row| row.get::<_, bool>(0),
+        [&principal.session_id],
+        |row| row.get::<_, bool>(0),
     )? {
         return Err("Access denied.".into());
     }
@@ -274,7 +292,8 @@ fn authorize_write(
     let (runtime, interaction, link) = caller_limits(db, principal, caller)?;
     let within_limits = |mode: &str, target_interaction: &str| -> Result<bool> {
         Ok(rank(mode)? <= runtime
-            && (target_interaction == "plan" || target_interaction == "default" && interaction == "default"))
+            && (target_interaction == "plan"
+                || target_interaction == "default" && interaction == "default"))
     };
     if caller != Some(thread) {
         let (mode, target_interaction, target_link): (String, String, Option<String>) = db.query_row(
@@ -292,8 +311,9 @@ fn authorize_write(
     if let (Some(run), Some(queued)) = (target_run, queued_run)
         && !crate::provider_jobs::reorders_only(db, queued, run)?
     {
-        let started: Option<(String, String)> = db.query_row(
-            "SELECT json_extract(a.payload_json,'$.startedModes.runtimeMode'),
+        let started: Option<(String, String)> = db
+            .query_row(
+                "SELECT json_extract(a.payload_json,'$.startedModes.runtimeMode'),
                     json_extract(a.payload_json,'$.startedModes.interactionMode')
              FROM orchestration_v2_projection_runs r
              JOIN orchestration_v2_projection_run_attempts a
@@ -302,8 +322,10 @@ fn authorize_write(
                ON t.run_attempt_id=a.attempt_id AND t.status='running'
              WHERE r.thread_id=?1 AND r.run_id=?2 AND a.status='running'
                AND NOT EXISTS(SELECT 1 FROM native_provider_restarts s WHERE s.run_id=r.run_id)",
-            params![thread, run], |row| Ok((row.get(0)?,row.get(1)?)),
-        ).optional()?;
+                params![thread, run],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
         match started {
             Some((mode, target_interaction)) if !within_limits(&mode, &target_interaction)? => {
                 return Err("Access denied.".into());

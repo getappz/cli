@@ -161,7 +161,12 @@ pub(crate) fn stop_instance_sessions(
         .query_map([instance], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (thread_id, run_id) in runs {
-        force_stop(dir, &json!({"threadId":thread_id,"runId":run_id}), codex, || true)?;
+        force_stop(
+            dir,
+            &json!({"threadId":thread_id,"runId":run_id}),
+            codex,
+            || true,
+        )?;
     }
     codex.release_instance(instance);
     Ok(())
@@ -407,7 +412,10 @@ fn dispatch_command(
                 "DELETE FROM native_provider_setup_waits WHERE run_id=?1",
                 [run_id],
             )?;
-            tx.execute("DELETE FROM native_queued_steers WHERE queued_run_id=?1", [run_id])?;
+            tx.execute(
+                "DELETE FROM native_queued_steers WHERE queued_run_id=?1",
+                [run_id],
+            )?;
             projection::status(&tx, run_id, "cancelled", &at)?;
             None
         }
@@ -443,34 +451,75 @@ pub(super) fn active_codex(db: &Connection, tid: &str) -> Result<Option<(String,
                       WHERE t.run_attempt_id=a.attempt_id AND t.status='running')",
         [tid], |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional()?;
-    active.map(|(rid, raw)| Ok((rid, serde_json::from_str(&raw)?))).transpose()
+    active
+        .map(|(rid, raw)| Ok((rid, serde_json::from_str(&raw)?)))
+        .transpose()
 }
 
-pub(super) fn enqueue_steer(tx: &Transaction, tid: &str, rid: &str, mid: &str, prompt: &str, at: &str) -> Result<()> {
-    tx.execute("INSERT INTO native_provider_steers(message_id,run_id,prompt,after_ordinal)
+pub(super) fn enqueue_steer(
+    tx: &Transaction,
+    tid: &str,
+    rid: &str,
+    mid: &str,
+    prompt: &str,
+    at: &str,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO native_provider_steers(message_id,run_id,prompt,after_ordinal)
         SELECT ?1,?2,?3,max(ordinal) FROM orchestration_v2_projection_runs WHERE thread_id=?4",
-        params![mid, rid, prompt, tid])?;
+        params![mid, rid, prompt, tid],
+    )?;
     let raw: String = tx.query_row(
         "UPDATE orchestration_v2_projection_turn_items SET status='pending',
            payload_json=json_set(payload_json,'$.inputIntent','steer','$.status','pending','$.completedAt',NULL)
          WHERE turn_item_id=?1 RETURNING payload_json",
         [format!("item:{mid}")], |row| row.get(0),
     )?;
-    projection::event(tx, tid, Some(rid), "turn-item.updated", &serde_json::from_str(&raw)?, at)
+    projection::event(
+        tx,
+        tid,
+        Some(rid),
+        "turn-item.updated",
+        &serde_json::from_str(&raw)?,
+        at,
+    )
 }
 
-pub(super) fn steer_finished(tx: &Transaction, tid: &str, rid: &str, mid: &str, status: &str, at: &str) -> Result<()> {
-    tx.execute("DELETE FROM native_provider_steers WHERE message_id=?1 AND run_id=?2", params![mid, rid])?;
+pub(super) fn steer_finished(
+    tx: &Transaction,
+    tid: &str,
+    rid: &str,
+    mid: &str,
+    status: &str,
+    at: &str,
+) -> Result<()> {
+    tx.execute(
+        "DELETE FROM native_provider_steers WHERE message_id=?1 AND run_id=?2",
+        params![mid, rid],
+    )?;
     let raw: String = tx.query_row(
         "UPDATE orchestration_v2_projection_turn_items SET status=?2,updated_at=?3,
            payload_json=json_set(payload_json,'$.status',?2,'$.completedAt',?3,'$.updatedAt',?3)
          WHERE turn_item_id=?1 RETURNING payload_json",
-        params![format!("item:{mid}"), status, at], |row| row.get(0),
+        params![format!("item:{mid}"), status, at],
+        |row| row.get(0),
     )?;
-    projection::event(tx, tid, Some(rid), "turn-item.updated", &serde_json::from_str(&raw)?, at)
+    projection::event(
+        tx,
+        tid,
+        Some(rid),
+        "turn-item.updated",
+        &serde_json::from_str(&raw)?,
+        at,
+    )
 }
 
-pub(super) fn cancel_steers(tx: &Transaction, tid: &str, rid: &str, at: &str) -> Result<Vec<String>> {
+pub(super) fn cancel_steers(
+    tx: &Transaction,
+    tid: &str,
+    rid: &str,
+    at: &str,
+) -> Result<Vec<String>> {
     let messages = tx.prepare(
         "SELECT s.message_id,json_extract(m.payload_json,'$.text') FROM native_provider_steers s
          JOIN orchestration_v2_projection_messages m USING(message_id) WHERE s.run_id=?1 ORDER BY s.rowid",
@@ -485,10 +534,18 @@ pub(super) fn cancel_steers(tx: &Transaction, tid: &str, rid: &str, at: &str) ->
 }
 
 pub(super) fn recover_steers(tx: &Transaction, tid: &str, rid: &str, at: &str) -> Result<()> {
-    let steers = tx.prepare(
-        "SELECT message_id,prompt,after_ordinal FROM native_provider_steers
+    let steers = tx
+        .prepare(
+            "SELECT message_id,prompt,after_ordinal FROM native_provider_steers
          WHERE run_id=?1 ORDER BY rowid",
-    )?.query_map([rid], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<i64>>(2)?)))?
+        )?
+        .query_map([rid], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+            ))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if steers.is_empty() {
         return Ok(());
@@ -496,13 +553,15 @@ pub(super) fn recover_steers(tx: &Transaction, tid: &str, rid: &str, at: &str) -
     let (project, mode, selection, driver): (String, String, String, String) = tx.query_row(
         "SELECT j.project_id,j.mode,j.selection,r.provider FROM native_provider_jobs j
          JOIN orchestration_v2_projection_runs r USING(run_id) WHERE j.run_id=?1",
-        [rid], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        [rid],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )?;
     let model = serde_json::from_str(&selection)?;
     for (mid, prompt, after) in steers {
         let followup = id();
-        let queued = tx.prepare(
-            "SELECT r.run_id,
+        let queued = tx
+            .prepare(
+                "SELECT r.run_id,
                     ?2 IS NULL OR r.ordinal<=?2 OR coalesce(i.ordinal<steer.ordinal,0)
              FROM orchestration_v2_projection_runs r JOIN native_provider_jobs j USING(run_id)
              JOIN orchestration_v2_projection_turn_items steer ON steer.turn_item_id='item:'||?3
@@ -510,11 +569,19 @@ pub(super) fn recover_steers(tx: &Transaction, tid: &str, rid: &str, at: &str) -
                  ON i.turn_item_id='item:'||json_extract(r.payload_json,'$.userMessageId')
              WHERE r.thread_id=?1 AND r.status='queued' AND j.state='queued'
              ORDER BY coalesce(json_extract(r.payload_json,'$.queuePosition'),r.ordinal),r.ordinal",
-        )?.query_map(params![tid, after, mid], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)))?
+            )?
+            .query_map(params![tid, after, mid], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let position = queued.iter().rposition(|(_, before)| *before).map_or(0, |index| index + 1);
+        let position = queued
+            .iter()
+            .rposition(|(_, before)| *before)
+            .map_or(0, |index| index + 1);
         let before = queued.get(position).map(|(run, _)| run.as_str());
-        projection::create_run(tx, tid, &followup, &mid, &model, &driver, "queued", false, None, at)?;
+        projection::create_run(
+            tx, tid, &followup, &mid, &model, &driver, "queued", false, None, at,
+        )?;
         tx.execute("INSERT INTO native_provider_jobs(run_id,thread_id,project_id,selection,mode,prompt,state)
                     VALUES (?1,?2,?3,?4,?5,?6,'queued')",
             params![followup, tid, project, selection, mode, prompt])?;
@@ -531,9 +598,17 @@ pub(super) fn recover_steers(tx: &Transaction, tid: &str, rid: &str, at: &str) -
             "UPDATE orchestration_v2_projection_messages SET run_id=?2,node_id=?3,updated_at=?4,
                payload_json=json_set(payload_json,'$.runId',?2,'$.nodeId',?3,'$.updatedAt',?4)
              WHERE message_id=?1 RETURNING payload_json",
-            params![mid, followup, node, at], |row| row.get(0),
+            params![mid, followup, node, at],
+            |row| row.get(0),
         )?;
-        projection::event(tx, tid, Some(&followup), "message.updated", &serde_json::from_str(&message)?, at)?;
+        projection::event(
+            tx,
+            tid,
+            Some(&followup),
+            "message.updated",
+            &serde_json::from_str(&message)?,
+            at,
+        )?;
         let item: String = tx.query_row(
             "UPDATE orchestration_v2_projection_turn_items SET run_id=?2,node_id=?3,status='completed',updated_at=?4,
                payload_json=json_set(payload_json,'$.runId',?2,'$.nodeId',?3,'$.status','completed',
@@ -541,13 +616,28 @@ pub(super) fn recover_steers(tx: &Transaction, tid: &str, rid: &str, at: &str) -
              WHERE turn_item_id=?1 RETURNING payload_json",
             params![format!("item:{mid}"), followup, node, at], |row| row.get(0),
         )?;
-        projection::event(tx, tid, Some(&followup), "turn-item.updated", &serde_json::from_str(&item)?, at)?;
-        tx.execute("DELETE FROM native_provider_steers WHERE message_id=?1", [&mid])?;
+        projection::event(
+            tx,
+            tid,
+            Some(&followup),
+            "turn-item.updated",
+            &serde_json::from_str(&item)?,
+            at,
+        )?;
+        tx.execute(
+            "DELETE FROM native_provider_steers WHERE message_id=?1",
+            [&mid],
+        )?;
     }
     Ok(())
 }
 
-pub(super) fn interrupt_run(tx: &Transaction, thread_id: &str, run_id: &str, at: &str) -> Result<()> {
+pub(super) fn interrupt_run(
+    tx: &Transaction,
+    thread_id: &str,
+    run_id: &str,
+    at: &str,
+) -> Result<()> {
     stop_native_job(tx, thread_id, run_id, true, None)?;
     projection::status(tx, run_id, "interrupted", at)
 }
@@ -667,13 +757,33 @@ mod tests {
         for (thread, instance) in [("changed", "codex"), ("other", "codex-work")] {
             let selection = json!({"instanceId":instance,"model":"gpt-5","options":[]});
             projection::create_thread(
-                &tx, thread, "project", "Thread", &selection, "codex", "approval-required",
-                "default", "web", None, None, None, None, &at,
+                &tx,
+                thread,
+                "project",
+                "Thread",
+                &selection,
+                "codex",
+                "approval-required",
+                "default",
+                "web",
+                None,
+                None,
+                None,
+                None,
+                &at,
             )
             .unwrap();
             projection::create_run(
-                &tx, thread, &format!("{thread}-run"), &format!("{thread}-message"), &selection,
-                "codex", "running", false, None, &at,
+                &tx,
+                thread,
+                &format!("{thread}-run"),
+                &format!("{thread}-message"),
+                &selection,
+                "codex",
+                "running",
+                false,
+                None,
+                &at,
             )
             .unwrap();
         }

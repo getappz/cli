@@ -134,7 +134,8 @@ pub(crate) fn generate(
             .map_err(|_| "Could not allocate an OpenCode title server port")?
             .port();
         let password = if configured_password.is_empty() {
-            command.get_envs()
+            command
+                .get_envs()
                 .find(|(key, _)| *key == "OPENCODE_SERVER_PASSWORD")
                 .and_then(|(_, value)| value.and_then(std::ffi::OsStr::to_str).map(str::to_owned))
                 .or_else(|| std::env::var("OPENCODE_SERVER_PASSWORD").ok())

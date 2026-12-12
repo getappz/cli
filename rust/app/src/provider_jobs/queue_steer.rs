@@ -22,8 +22,17 @@ const REFUSED: &str = "This queued message cannot steer the specified active tur
 
 pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool) -> Result<Value> {
     let command = Promote::deserialize(input)?;
-    let Promote { command_id, thread_id, queued_run_id, target_run_id, .. } = command;
-    if [command_id, thread_id, queued_run_id, target_run_id].into_iter().any(|id| !valid_browser_id(id)) {
+    let Promote {
+        command_id,
+        thread_id,
+        queued_run_id,
+        target_run_id,
+        ..
+    } = command;
+    if [command_id, thread_id, queued_run_id, target_run_id]
+        .into_iter()
+        .any(|id| !valid_browser_id(id))
+    {
         return Err("Invalid command, thread or run identifier".into());
     }
     let mut db = open(dir)?;
@@ -68,7 +77,8 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
     ).optional()?;
     // A compacting turn takes no steering input, so promoting skips the compaction instead.
     if let Some((live, message, files)) = &target
-        && *files == 0 && message.trim().eq_ignore_ascii_case("/compact")
+        && *files == 0
+        && message.trim().eq_ignore_ascii_case("/compact")
     {
         let at = now();
         run_next(&tx, thread_id, queued_run_id, &at)?;
@@ -123,9 +133,17 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
             "UPDATE orchestration_v2_projection_runs
              SET payload_json=json_set(payload_json,'$.steerWhenReadyRunId',?2)
              WHERE run_id=?1 RETURNING payload_json",
-            params![queued_run_id, target_run_id], |row| row.get(0),
+            params![queued_run_id, target_run_id],
+            |row| row.get(0),
         )?;
-        projection::event(&tx, thread_id, Some(queued_run_id), "run.updated", &serde_json::from_str(&raw)?, &now())?;
+        projection::event(
+            &tx,
+            thread_id,
+            Some(queued_run_id),
+            "run.updated",
+            &serde_json::from_str(&raw)?,
+            &now(),
+        )?;
     }
     control::commit(tx, thread_id, &key, input)
 }
@@ -146,8 +164,18 @@ pub(crate) fn unpark(dir: &Path, queued: &str) -> Result<()> {
     if in_flight(&tx, queued)? {
         return Ok(());
     }
-    tx.execute("DELETE FROM native_queued_steers WHERE queued_run_id=?1", [queued])?;
-    projection::event(&tx, &tid, Some(queued), "run.updated", &serde_json::from_str(&raw)?, &now())?;
+    tx.execute(
+        "DELETE FROM native_queued_steers WHERE queued_run_id=?1",
+        [queued],
+    )?;
+    projection::event(
+        &tx,
+        &tid,
+        Some(queued),
+        "run.updated",
+        &serde_json::from_str(&raw)?,
+        &now(),
+    )?;
     tx.commit()?;
     super::worker::notify();
     Ok(())
@@ -162,7 +190,8 @@ pub(crate) fn reorders_only(db: &Connection, queued: &str, target: &str) -> rusq
          WHERE coalesce(json_array_length(m.payload_json,'$.attachments'),0)=0
            AND (r.run_id=?1 AND ltrim(json_extract(m.payload_json,'$.text')) LIKE '/%'
              OR r.run_id=?2 AND lower(trim(json_extract(m.payload_json,'$.text')))='/compact'))",
-        [queued, target], |row| row.get(0),
+        [queued, target],
+        |row| row.get(0),
     )
 }
 
@@ -174,7 +203,10 @@ fn run_next(tx: &Transaction, tid: &str, rid: &str, at: &str) -> Result<bool> {
          ORDER BY coalesce(json_extract(r.payload_json,'$.queuePosition'),r.ordinal),r.ordinal LIMIT 1",
         [tid], |row| row.get(0),
     )?;
-    tx.execute("DELETE FROM native_queued_steers WHERE queued_run_id=?", [rid])?;
+    tx.execute(
+        "DELETE FROM native_queued_steers WHERE queued_run_id=?",
+        [rid],
+    )?;
     if first == rid {
         return Ok(false);
     }
@@ -217,7 +249,13 @@ pub(super) fn next(db: &Connection, rid: &str) -> Result<Option<(String, String,
 }
 
 /// Runs inside the writer's transaction; the caller publishes the projection after it commits.
-pub(super) fn finish(tx: &Transaction, tid: &str, rid: &str, queued: &str, accepted: bool) -> Result<()> {
+pub(super) fn finish(
+    tx: &Transaction,
+    tid: &str,
+    rid: &str,
+    queued: &str,
+    accepted: bool,
+) -> Result<()> {
     let changed = tx.execute(
         "DELETE FROM native_queued_steers WHERE queued_run_id=?1 AND target_run_id=?2",
         params![queued, rid],
@@ -228,28 +266,40 @@ pub(super) fn finish(tx: &Transaction, tid: &str, rid: &str, queued: &str, accep
     let at = now();
     if !accepted {
         // The message stays queued in its place, so it no longer waits on this turn.
-        let raw: Option<String> = tx.query_row(
-            "UPDATE orchestration_v2_projection_runs
+        let raw: Option<String> = tx
+            .query_row(
+                "UPDATE orchestration_v2_projection_runs
              SET payload_json=json_remove(payload_json,'$.steerWhenReadyRunId')
              WHERE run_id=?1 AND json_extract(payload_json,'$.steerWhenReadyRunId') IS NOT NULL
              RETURNING payload_json",
-            [queued], |row| row.get(0),
-        ).optional()?;
+                [queued],
+                |row| row.get(0),
+            )
+            .optional()?;
         if let Some(raw) = raw {
-            projection::event(tx, tid, Some(queued), "run.updated", &serde_json::from_str(&raw)?, &at)?;
+            projection::event(
+                tx,
+                tid,
+                Some(queued),
+                "run.updated",
+                &serde_json::from_str(&raw)?,
+                &at,
+            )?;
         }
         return Ok(());
     }
-    let (mid, node, provider_thread, provider_turn): (String, String, String, String) = tx.query_row(
-        "SELECT json_extract(q.payload_json,'$.userMessageId'),
+    let (mid, node, provider_thread, provider_turn): (String, String, String, String) = tx
+        .query_row(
+            "SELECT json_extract(q.payload_json,'$.userMessageId'),
                 t.node_id,t.provider_thread_id,t.provider_turn_id
          FROM orchestration_v2_projection_runs q
          JOIN orchestration_v2_projection_runs r ON r.run_id=?2 AND r.thread_id=q.thread_id
          JOIN orchestration_v2_projection_provider_turns t
            ON t.run_attempt_id=json_extract(r.payload_json,'$.activeAttemptId')
          WHERE q.run_id=?1",
-        params![queued, rid], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
-    )?;
+            params![queued, rid],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
     // The sender's model pick reaches the thread; a scheduled delivery follows the thread's own.
     let picked: Option<String> = tx.query_row(
         "SELECT q.selection FROM native_provider_jobs q
@@ -261,17 +311,34 @@ pub(super) fn finish(tx: &Transaction, tid: &str, rid: &str, queued: &str, accep
         params![queued, mid], |row| row.get(0),
     ).optional()?;
     if let Some(selection) = picked {
-        projection::select_model(tx, tid, &serde_json::from_str(&selection)?, provider_run::Provider::Codex, &at)?;
+        projection::select_model(
+            tx,
+            tid,
+            &serde_json::from_str(&selection)?,
+            provider_run::Provider::Codex,
+            &at,
+        )?;
     }
-    tx.execute("UPDATE native_provider_jobs SET state='cancelled' WHERE run_id=? AND state='queued'", [queued])?;
+    tx.execute(
+        "UPDATE native_provider_jobs SET state='cancelled' WHERE run_id=? AND state='queued'",
+        [queued],
+    )?;
     projection::status(tx, queued, "cancelled", &at)?;
     let raw: String = tx.query_row(
         "UPDATE orchestration_v2_projection_messages SET run_id=?2,node_id=?3,updated_at=?4,
              payload_json=json_set(payload_json,'$.runId',?2,'$.nodeId',?3,'$.updatedAt',?4)
          WHERE message_id=?1 RETURNING payload_json",
-        params![mid, rid, node, at], |row| row.get(0),
+        params![mid, rid, node, at],
+        |row| row.get(0),
     )?;
-    projection::event(tx, tid, Some(rid), "message.updated", &serde_json::from_str(&raw)?, &at)?;
+    projection::event(
+        tx,
+        tid,
+        Some(rid),
+        "message.updated",
+        &serde_json::from_str(&raw)?,
+        &at,
+    )?;
     let ordinal: i64 = tx.query_row(
         "SELECT coalesce(max(ordinal),0)+1 FROM orchestration_v2_projection_turn_items WHERE thread_id=?",
         [tid], |row| row.get(0),
@@ -285,5 +352,12 @@ pub(super) fn finish(tx: &Transaction, tid: &str, rid: &str, queued: &str, accep
         params![format!("item:{mid}"), rid, node, at, provider_thread, provider_turn, ordinal],
         |row| row.get(0),
     )?;
-    projection::event(tx, tid, Some(rid), "turn-item.updated", &serde_json::from_str(&raw)?, &at)
+    projection::event(
+        tx,
+        tid,
+        Some(rid),
+        "turn-item.updated",
+        &serde_json::from_str(&raw)?,
+        &at,
+    )
 }

@@ -11,8 +11,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) fn command(executable: &Path, environment: &[(String, String)]) -> Result<Command, String> {
-    let executable = super::binary_on_instance_path(super::Provider::Pi, executable.into(), environment)?;
+pub(super) fn command(
+    executable: &Path,
+    environment: &[(String, String)],
+) -> Result<Command, String> {
+    let executable =
+        super::binary_on_instance_path(super::Provider::Pi, executable.into(), environment)?;
     let executable = executable.as_path();
     let resolved = super::binary(executable).map(Command::new);
     #[cfg(windows)]
@@ -40,7 +44,8 @@ pub(super) fn command(executable: &Path, environment: &[(String, String)]) -> Re
                 .map(|scope| modules.join(scope).join("pi-coding-agent/dist/cli.js"))
                 .find(|file| file.is_file())
                 .ok_or("Could not find the Pi npm launcher")?;
-            let node = super::binary_on_instance_path(super::Provider::Pi, "node".into(), environment)?;
+            let node =
+                super::binary_on_instance_path(super::Provider::Pi, "node".into(), environment)?;
             let mut command = Command::new(super::binary(&node)?);
             command.arg(entry);
             return Ok(command);

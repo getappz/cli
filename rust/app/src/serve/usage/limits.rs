@@ -643,7 +643,8 @@ pub(in crate::serve) fn consume_reset_credit(
 
 pub(super) fn get(dir: &Path, id: &str, instance: &Value) -> Option<Value> {
     if instance["usageAccess"] != "allowed"
-        || (instance["driver"].as_str().unwrap_or(id) == "codex" && crate::codex_managed::managed(instance))
+        || (instance["driver"].as_str().unwrap_or(id) == "codex"
+            && crate::codex_managed::managed(instance))
     {
         return None;
     }

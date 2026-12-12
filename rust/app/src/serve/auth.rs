@@ -177,19 +177,26 @@ pub(crate) fn issue_connect_code(
         |row| row.get(0),
     )?;
     let pending = require_approval && !approved;
-    if pending && let Some(existing) = tx.query_row(
-        "SELECT credential,expires_at FROM auth_pairing_links
+    if pending
+        && let Some(existing) = tx
+            .query_row(
+                "SELECT credential,expires_at FROM auth_pairing_links
          WHERE proof_key_thumbprint=?1 AND subject='cloud-connect' AND requires_connect_approval=1
          AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at>?2
          ORDER BY created_at DESC LIMIT 1",
-        params![thumbprint, timestamp],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    ).optional()? {
+                params![thumbprint, timestamp],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+    {
         return Ok(existing);
     }
     let mut random = [0; 12];
     getrandom::fill(&mut random).map_err(|error| error.to_string())?;
-    let code: String = random.iter().map(|byte| char::from(CODE[(byte & 31) as usize])).collect();
+    let code: String = random
+        .iter()
+        .map(|byte| char::from(CODE[(byte & 31) as usize]))
+        .collect();
     let expires = iso(now + if pending { 600_000 } else { 120_000 })?;
     tx.execute(
         "INSERT INTO auth_pairing_links(id,credential,method,scopes,subject,label,requires_connect_approval,
@@ -275,7 +282,10 @@ impl Drop for CliSession {
     fn drop(&mut self) {
         if let Ok(db) = db(&self.database) {
             let _=db.execute("UPDATE auth_sessions SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE session_id=?1 AND subject IN ('cli','mcp-client') AND revoked_at IS NULL",[&self.id]);
-            let _ = db.execute("DELETE FROM native_agent_mcp_sessions WHERE session_id=?1", [&self.id]);
+            let _ = db.execute(
+                "DELETE FROM native_agent_mcp_sessions WHERE session_id=?1",
+                [&self.id],
+            );
         }
     }
 }
@@ -291,13 +301,18 @@ pub(crate) fn agent_mcp_session(dir: &Path, run: &str) -> Result<CliSession> {
     let conn = db(&dir.join("statev2.sqlite"))?;
     let (thread, mode): (String, String) = conn.query_row(
         "SELECT thread_id,mode FROM native_provider_jobs WHERE run_id=?1 AND state='running'",
-        [run], |row| Ok((row.get(0)?, row.get(1)?)),
+        [run],
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let session = mcp_session(dir, "T3 agent tools", &mode, crate::mcp_client::LONG_LEASE)?;
-    conn.execute_batch("CREATE TABLE IF NOT EXISTS native_agent_mcp_sessions(
-        session_id TEXT PRIMARY KEY,thread_id TEXT NOT NULL,run_id TEXT NOT NULL)")?;
-    conn.execute("INSERT INTO native_agent_mcp_sessions(session_id,thread_id,run_id) VALUES(?1,?2,?3)",
-        params![session.id, thread, run])?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS native_agent_mcp_sessions(
+        session_id TEXT PRIMARY KEY,thread_id TEXT NOT NULL,run_id TEXT NOT NULL)",
+    )?;
+    conn.execute(
+        "INSERT INTO native_agent_mcp_sessions(session_id,thread_id,run_id) VALUES(?1,?2,?3)",
+        params![session.id, thread, run],
+    )?;
     Ok(session)
 }
 fn local_session(
@@ -623,11 +638,23 @@ impl Authority {
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='native_agent_mcp_sessions')",
             [], |row| row.get(0))?;
         let agent = if has_agent_sessions {
-            conn.query_row("SELECT a.thread_id,j.mode,j.state FROM native_agent_mcp_sessions a
+            conn.query_row(
+                "SELECT a.thread_id,j.mode,j.state FROM native_agent_mcp_sessions a
                 LEFT JOIN native_provider_jobs j ON j.run_id=a.run_id AND j.thread_id=a.thread_id
-                WHERE a.session_id=?1", [sid], |row| Ok((row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?, row.get::<_, Option<String>>(2)?))).optional()?
-        } else { None };
+                WHERE a.session_id=?1",
+                [sid],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+        } else {
+            None
+        };
         if let Some((_, mode, state)) = &agent
             && (mode.as_deref() != Some(ceiling) || state.as_deref() != Some("running"))
         {
@@ -635,7 +662,10 @@ impl Authority {
         }
         if v["sub"] != "mcp-client"
             || v["method"] != "bearer-access-token"
-            || (!peer && v["mcp"] != 1 && agent.is_none() && !matches!(ceiling, "full-access" | "read-only"))
+            || (!peer
+                && v["mcp"] != 1
+                && agent.is_none()
+                && !matches!(ceiling, "full-access" | "read-only"))
             || v["scopes"] != json!(expected)
             || peer && links_must_be_on && !crate::environment_cli::enabled(self.dir())
         {
@@ -696,7 +726,9 @@ impl Authority {
         let key = "enableAgentBrowserAccess";
         let overridden = project
             .and_then(|project| settings["projectSettingsOverrides"][project][key].as_bool());
-        Ok(overridden.or_else(|| settings[key].as_bool()).unwrap_or(true))
+        Ok(overridden
+            .or_else(|| settings[key].as_bool())
+            .unwrap_or(true))
     }
     pub fn redeem(
         &self,
@@ -770,23 +802,21 @@ impl Authority {
             json!({"authenticated":true,"permissions":scopes,"scopes":legacy(&scopes),"sessionId":sid,"expiresAt":exp,"sessionMethod":"bearer-access-token"}),
         )
     }
-    fn session_row(
-        &self,
-        sql: &str,
-        params: impl rusqlite::Params,
-    ) -> Result<(String, String)> {
+    fn session_row(&self, sql: &str, params: impl rusqlite::Params) -> Result<(String, String)> {
         // Reuse the connection, but read the current row on every authorization check.
         self.read_state(|db| {
-            db.prepare_cached(sql)?.query_row(params, |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
+            db.prepare_cached(sql)?
+                .query_row(params, |row| Ok((row.get(0)?, row.get(1)?)))
         })
     }
     pub(super) fn read_state<T>(
         &self,
         read: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> Result<T> {
-        let mut reader = self.state_reads.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut reader = self
+            .state_reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if reader.is_none() {
             *reader = Some(db(&self.path)?);
         }
@@ -829,13 +859,20 @@ impl Authority {
         method: &Method,
         url: Option<&url::Url>,
     ) -> std::result::Result<Value, &'static str> {
-        let claims = self.verify_claims(token, "session", false).map_err(|_| "invalid_credential")?;
-        let thumbprint = claims["jkt"].as_str().filter(|value| !value.is_empty()).ok_or("invalid_proof")?;
+        let claims = self
+            .verify_claims(token, "session", false)
+            .map_err(|_| "invalid_credential")?;
+        let thumbprint = claims["jkt"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .ok_or("invalid_proof")?;
         if claims["method"] != connect_exchange::DPOP || claims["sub"] != "cloud-connect" {
             return Err("invalid_proof");
         }
         let sid = claims["sid"].as_str().ok_or("invalid_credential")?;
-        let mut session = self.active_dpop(sid, Some(thumbprint)).map_err(|_| "invalid_credential")?;
+        let mut session = self
+            .active_dpop(sid, Some(thumbprint))
+            .map_err(|_| "invalid_credential")?;
         if session["permissions"] != claims["scopes"] {
             return Err("invalid_credential");
         }
@@ -1002,7 +1039,8 @@ impl Authority {
     ) -> std::result::Result<Value, StatusCode> {
         let mut db = db(&self.path).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let reference = crate::project_coordination::is_reference_link(&payload);
-        let read = reference || crate::project_coordination::is_summary(&payload)
+        let read = reference
+            || crate::project_coordination::is_summary(&payload)
             || crate::project_coordination::linked::is_transcript(&payload);
         let linked = crate::project_coordination::linked::handles(&payload);
         let behavior = if read || linked {
@@ -1010,7 +1048,11 @@ impl Authority {
         } else {
             rusqlite::TransactionBehavior::Immediate
         };
-        let scope = if read { "orchestration:read" } else { "orchestration:operate" };
+        let scope = if read {
+            "orchestration:read"
+        } else {
+            "orchestration:operate"
+        };
         let tx = db
             .transaction_with_behavior(behavior)
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -1027,9 +1069,13 @@ impl Authority {
         let result = crate::project_coordination::apply(self.dir(), &tx, payload, blockers)?;
         tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         if reference {
-            let claims = self.verify(token, "session").map_err(|_| StatusCode::UNAUTHORIZED)?;
+            let claims = self
+                .verify(token, "session")
+                .map_err(|_| StatusCode::UNAUTHORIZED)?;
             let sid = claims["sid"].as_str().ok_or(StatusCode::UNAUTHORIZED)?;
-            let path = result["downloadPath"].as_str().ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+            let path = result["downloadPath"]
+                .as_str()
+                .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
             return Ok(super::attachments::issue_reference_view(self, sid, path));
         }
         Ok(result)
@@ -1056,20 +1102,27 @@ impl Authority {
         url: Option<&url::Url>,
         local: bool,
     ) -> std::result::Result<String, &'static str> {
-        let v = self.verify_claims(token, "websocket", false).map_err(|_| "invalid_credential")?;
+        let v = self
+            .verify_claims(token, "websocket", false)
+            .map_err(|_| "invalid_credential")?;
         if v.get("aud").is_some_and(|aud| aud != "rpc") {
             return Err("invalid_credential");
         }
         let id = v["sid"].as_str().ok_or("invalid_credential")?;
         if let Some(jkt) = v.get("jkt") {
-            let thumbprint = jkt.as_str().filter(|value| !value.is_empty()).ok_or("invalid_proof")?;
-            self.active_dpop(id, Some(thumbprint)).map_err(|_| "invalid_credential")?;
+            let thumbprint = jkt
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .ok_or("invalid_proof")?;
+            self.active_dpop(id, Some(thumbprint))
+                .map_err(|_| "invalid_credential")?;
             connect_exchange::consume_proof(self, proof, &Method::GET, url, thumbprint, token)?;
         } else {
             if !local || proof.is_some() {
                 return Err("invalid_credential");
             }
-            self.active(id, None).or_else(|_| self.active_bearer(id, None))
+            self.active(id, None)
+                .or_else(|_| self.active_bearer(id, None))
                 .map_err(|_| "invalid_credential")?;
         }
         Ok(id.into())
@@ -1078,13 +1131,11 @@ impl Authority {
         self.active_client(id).is_ok()
     }
     pub fn has_scope(&self, id: &str, scope: &str) -> bool {
-        self.active_client(id)
-            .ok()
-            .is_some_and(|v| {
-                v["permissions"]
-                    .as_array()
-                    .is_some_and(|grants| grants.iter().any(|g| g == scope))
-            })
+        self.active_client(id).ok().is_some_and(|v| {
+            v["permissions"]
+                .as_array()
+                .is_some_and(|grants| grants.iter().any(|g| g == scope))
+        })
     }
     /// Node's `clientSessionLabel`: the session's label, or its browser and system.
     pub(crate) fn client_session_label(&self, id: &str) -> String {
@@ -1099,7 +1150,11 @@ impl Authority {
         let (label, browser, os) = row.unwrap_or_default();
         label.unwrap_or_else(|| {
             let parts = [browser, os].into_iter().flatten().collect::<Vec<_>>();
-            if parts.is_empty() { "T3 Code client".into() } else { parts.join(" on ") }
+            if parts.is_empty() {
+                "T3 Code client".into()
+            } else {
+                parts.join(" on ")
+            }
         })
     }
     fn active_client(&self, id: &str) -> Result<Value> {
@@ -1139,15 +1194,35 @@ pub(crate) mod tests {
         let claims = json!({"v":1,"kind":"session","sid":"agent-session","sub":"mcp-client",
             "scopes":scopes,"method":"bearer-access-token","iat":now,"exp":now+60_000,"rtc":"auto-accept-edits"});
         let token = authority.sign(&claims);
-        assert!(authority.mcp_principal(&token).is_err(), "Unbound clients cannot claim an agent ceiling");
+        assert!(
+            authority.mcp_principal(&token).is_err(),
+            "Unbound clients cannot claim an agent ceiling"
+        );
         conn.execute("INSERT INTO native_agent_mcp_sessions VALUES('agent-session','agent-thread','agent-run')", []).unwrap();
-        assert_eq!(authority.mcp_principal(&token).unwrap().runtime_mode_ceiling, "auto-accept-edits");
+        assert_eq!(
+            authority
+                .mcp_principal(&token)
+                .unwrap()
+                .runtime_mode_ceiling,
+            "auto-accept-edits"
+        );
         let mut escalated = claims;
         escalated["rtc"] = json!("full-access");
         escalated["scopes"] = json!(crate::environment_cli::access("full-access").unwrap());
-        assert!(authority.mcp_principal(&authority.sign(&escalated)).is_err());
-        conn.execute("UPDATE native_provider_jobs SET state='succeeded' WHERE run_id='agent-run'", []).unwrap();
-        assert!(authority.mcp_principal(&token).is_err(), "Completed runs lose access");
+        assert!(
+            authority
+                .mcp_principal(&authority.sign(&escalated))
+                .is_err()
+        );
+        conn.execute(
+            "UPDATE native_provider_jobs SET state='succeeded' WHERE run_id='agent-run'",
+            [],
+        )
+        .unwrap();
+        assert!(
+            authority.mcp_principal(&token).is_err(),
+            "Completed runs lose access"
+        );
     }
 
     const DAY: i64 = 86_400_000;
@@ -1265,7 +1340,9 @@ pub(crate) mod tests {
         let mut conn = db(&a.path).unwrap();
         let tx = conn.transaction().unwrap();
         let scopes = ["orchestration:read"];
-        let grant = a.oauth_token(&tx, "peer", "read-only", &scopes, true).unwrap();
+        let grant = a
+            .oauth_token(&tx, "peer", "read-only", &scopes, true)
+            .unwrap();
         tx.commit().unwrap();
         let token = grant["access_token"].as_str().unwrap().to_owned();
         let sid = a.mcp_principal(&token).unwrap().session_id;

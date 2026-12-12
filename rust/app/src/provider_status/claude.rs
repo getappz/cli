@@ -824,39 +824,68 @@ pub(crate) fn usage_limits(
     home: &Path,
     active: impl Fn() -> bool,
 ) -> Result<Option<Usage>, ()> {
-    let mut usage = control_probe(binary, dir, None, Some(home), &[], Duration::from_secs(8), |request| {
-        if !active() {
-            return Err(Failure::Other);
-        }
-        let reply = request(INITIALIZE_ID, initialize_request())?;
-        let account = Capabilities::from_response(&reply);
-        if account.auth_status() != "authenticated" {
-            return Ok(None);
-        }
-        if !active() {
-            return Err(Failure::Other);
-        }
-        let first_party = account.api_provider.as_deref().is_none_or(|value| value == "firstParty");
-        let usage = if first_party {
-            request("t3-usage", json!({"subtype":"get_usage","skip_behaviors":true})).unwrap_or(Value::Null)
-        } else {
-            json!({"rate_limits_available":false})
-        };
-        let mut auth = account.api_provider_metadata().or_else(|| account.metadata())
-            .unwrap_or_else(|| json!({"label":"Claude"}));
-        auth["status"] = "authenticated".into();
-        if let Some(email) = account.email.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            auth["email"] = email.into();
-        }
-        Ok(Some(Usage {
-            auth,
-            response: usage,
-            saved_oauth: first_party && account.subscription_type.as_deref().is_some_and(|value| !value.is_empty())
-                && account.api_key_source.as_deref().is_none_or(str::is_empty)
-                && env::var("CLAUDE_CODE_OAUTH_TOKEN").ok().is_none_or(|token| token.trim().is_empty()),
-            version: None,
-        }))
-    }).map_err(|_| ())?;
+    let mut usage = control_probe(
+        binary,
+        dir,
+        None,
+        Some(home),
+        &[],
+        Duration::from_secs(8),
+        |request| {
+            if !active() {
+                return Err(Failure::Other);
+            }
+            let reply = request(INITIALIZE_ID, initialize_request())?;
+            let account = Capabilities::from_response(&reply);
+            if account.auth_status() != "authenticated" {
+                return Ok(None);
+            }
+            if !active() {
+                return Err(Failure::Other);
+            }
+            let first_party = account
+                .api_provider
+                .as_deref()
+                .is_none_or(|value| value == "firstParty");
+            let usage = if first_party {
+                request(
+                    "t3-usage",
+                    json!({"subtype":"get_usage","skip_behaviors":true}),
+                )
+                .unwrap_or(Value::Null)
+            } else {
+                json!({"rate_limits_available":false})
+            };
+            let mut auth = account
+                .api_provider_metadata()
+                .or_else(|| account.metadata())
+                .unwrap_or_else(|| json!({"label":"Claude"}));
+            auth["status"] = "authenticated".into();
+            if let Some(email) = account
+                .email
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                auth["email"] = email.into();
+            }
+            Ok(Some(Usage {
+                auth,
+                response: usage,
+                saved_oauth: first_party
+                    && account
+                        .subscription_type
+                        .as_deref()
+                        .is_some_and(|value| !value.is_empty())
+                    && account.api_key_source.as_deref().is_none_or(str::is_empty)
+                    && env::var("CLAUDE_CODE_OAUTH_TOKEN")
+                        .ok()
+                        .is_none_or(|token| token.trim().is_empty()),
+                version: None,
+            }))
+        },
+    )
+    .map_err(|_| ())?;
     if let Some(usage) = usage.as_mut()
         && usage.saved_oauth
         && usage.response["rate_limits_available"] == true
@@ -864,7 +893,10 @@ pub(crate) fn usage_limits(
         && !cfg!(target_os = "macos")
         && active()
         && home.join(".credentials.json").is_file()
-        && let Version::Ran { success: true, output } = run_version(binary, dir, None, &[])
+        && let Version::Ran {
+            success: true,
+            output,
+        } = run_version(binary, dir, None, &[])
     {
         usage.version = cli_version(&output);
     }
@@ -889,7 +921,11 @@ fn control_probe<T>(
         "--verbose",
         "--input-format",
         "stream-json",
-        if home.is_some() { "--setting-sources=user" } else { "--setting-sources=user,project,local" },
+        if home.is_some() {
+            "--setting-sources=user"
+        } else {
+            "--setting-sources=user,project,local"
+        },
     ]);
     if let Some(home) = home {
         command.env("CLAUDE_CONFIG_DIR", home);

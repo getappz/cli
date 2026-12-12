@@ -117,20 +117,29 @@ fn publishes_a_page_and_reads_paths_only_for_full_access() {
     for refused in [&secret, &renamed, &linked, &internal] {
         let (code, message) = publish("full-access", by_path(refused)).unwrap_err();
         assert_eq!(code, "invalid_request");
-        assert!(message.contains("is not a readable HTML document"), "{message}");
+        assert!(
+            message.contains("is not a readable HTML document"),
+            "{message}"
+        );
     }
 
     for args in [
         json!({"title":"t","height":100}),
         json!({"html":"<p>","path":page,"title":"t","height":100}),
     ] {
-        assert_eq!(publish("full-access", args).unwrap_err().1, "Pass exactly one of html or path.");
+        assert_eq!(
+            publish("full-access", args).unwrap_err().1,
+            "Pass exactly one of html or path."
+        );
     }
     for args in [
         json!({"html":"<p>","height":100}),
         json!({"html":"<p>","title":"t","height":1.5}),
         json!({"html":"","title":"t","height":100}),
     ] {
-        assert_eq!(publish("full-access", args).unwrap_err().0, "invalid_params");
+        assert_eq!(
+            publish("full-access", args).unwrap_err().0,
+            "invalid_params"
+        );
     }
 }

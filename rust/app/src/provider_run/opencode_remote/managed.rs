@@ -83,7 +83,10 @@ fn config_content(environment: &[(String, String)], mcp: Map<String, Value>) -> 
         for (name, server) in mcp {
             let mut command = vec![server["command"].clone()];
             command.extend(server["args"].as_array().cloned().unwrap_or_default());
-            servers.insert(name, json!({"type":"local","command":command,"enabled":true}));
+            servers.insert(
+                name,
+                json!({"type":"local","command":command,"enabled":true}),
+            );
         }
     }
     Value::Object(config).to_string()
@@ -121,7 +124,9 @@ fn start_once(
     })?;
     let child = tree.child_mut();
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
-        return Err(StartFailure::Other("OpenCode server output is unavailable".into()));
+        return Err(StartFailure::Other(
+            "OpenCode server output is unavailable".into(),
+        ));
     };
     let (lines, output) = mpsc::channel::<String>();
     // fire-and-forget: drains standard output until OpenCode closes it, so a full pipe never
@@ -147,14 +152,22 @@ fn start_once(
                 tail.push_str(&line);
                 if tail.len() > MAX_STARTUP_OUTPUT {
                     let cut = tail.len() - MAX_STARTUP_OUTPUT;
-                    let cut = (cut..tail.len()).find(|at| tail.is_char_boundary(*at)).unwrap_or(0);
+                    let cut = (cut..tail.len())
+                        .find(|at| tail.is_char_boundary(*at))
+                        .unwrap_or(0);
                     tail.drain(..cut);
                 }
             }
             line.clear();
         }
     });
-    let stderr_tail = || errors.lock().ok().and_then(|tail| tail.clone()).unwrap_or_default();
+    let stderr_tail = || {
+        errors
+            .lock()
+            .ok()
+            .and_then(|tail| tail.clone())
+            .unwrap_or_default()
+    };
     let deadline = Instant::now() + timeout;
     let mut stdout_text = String::new();
     loop {
@@ -250,11 +263,11 @@ pub(in super::super) fn run(
     // server API reaches the same session through OpenCode 1's routes.
     let legacy;
     let previous = match turn.resume.as_deref() {
-        Some(session) if session.starts_with(SESSION_PREFIX) => Some(
-            session
-                .strip_prefix(&key)
-                .ok_or("The external OpenCode connection changed since this conversation started")?,
-        ),
+        Some(session) if session.starts_with(SESSION_PREFIX) => {
+            Some(session.strip_prefix(&key).ok_or(
+                "The external OpenCode connection changed since this conversation started",
+            )?)
+        }
         Some(session) => {
             legacy = format!("v1:{session}");
             Some(legacy.as_str())
@@ -273,7 +286,9 @@ pub(in super::super) fn run(
                 .args(["serve", "--hostname=127.0.0.1", &format!("--port={port}")])
                 .current_dir(&turn.cwd);
             turn.apply_environment(&mut command);
-            command.env(PASSWORD_ENV, &password).env(CONFIG_ENV, &content);
+            command
+                .env(PASSWORD_ENV, &password)
+                .env(CONFIG_ENV, &content);
             Ok(command)
         },
         &mut active,
@@ -313,11 +328,21 @@ mod tests {
 
     #[test]
     fn config_content_defaults_and_adds_local_mcp_servers() {
-        assert_eq!(config_content(&[], Map::new()), std::env::var(CONFIG_ENV).unwrap_or("{}".into()));
+        assert_eq!(
+            config_content(&[], Map::new()),
+            std::env::var(CONFIG_ENV).unwrap_or("{}".into())
+        );
         let mut mcp = Map::new();
-        mcp.insert("t3".into(), json!({"command":"t3.exe","args":["__agent-mcp","dir","run"]}));
-        let environment = [(CONFIG_ENV.to_owned(), r#"{"mcp":{"mine":{"type":"remote"}},"x":1}"#.to_owned())];
-        let content: Value = serde_json::from_str(&config_content(&environment, mcp.clone())).unwrap();
+        mcp.insert(
+            "t3".into(),
+            json!({"command":"t3.exe","args":["__agent-mcp","dir","run"]}),
+        );
+        let environment = [(
+            CONFIG_ENV.to_owned(),
+            r#"{"mcp":{"mine":{"type":"remote"}},"x":1}"#.to_owned(),
+        )];
+        let content: Value =
+            serde_json::from_str(&config_content(&environment, mcp.clone())).unwrap();
         assert_eq!(content["x"], 1);
         assert_eq!(content["mcp"]["mine"]["type"], "remote");
         assert_eq!(

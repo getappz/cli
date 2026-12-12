@@ -190,6 +190,9 @@ pub(super) fn run(
         })?;
     drop(pair.slave);
     let (input, writes) = mpsc::sync_channel::<Vec<u8>>(16);
+    // On Unix, dropping the writer types "\n" + EOF into the login. Holding a sender here keeps
+    // the writer until this returns, so a cancel kills the login first.
+    let _writer = input.clone();
     // fire-and-forget: both end when the PTY closes.
     std::thread::spawn(move || {
         for data in writes {

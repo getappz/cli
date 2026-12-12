@@ -60,6 +60,7 @@ pub(crate) mod pull_request_review;
 pub(crate) mod pull_request_update;
 mod preview_sessions;
 mod pull_requests;
+pub(crate) mod managed_projects;
 mod mcp_apps;
 mod source_control;
 pub(crate) use source_control::handle as handle_source_control;

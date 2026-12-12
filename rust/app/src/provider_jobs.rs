@@ -446,6 +446,9 @@ pub(crate) fn dispatch_browser_command(
     if organize::COMMANDS.contains(&input["type"].as_str().unwrap_or_default()) {
         return organize::dispatch(dir, input, authorized);
     }
+    if issue_links::COMMANDS.contains(&input["type"].as_str().unwrap_or_default()) {
+        return issue_links::dispatch(dir, input, authorized);
+    }
     if pull_request_links::COMMANDS.contains(&input["type"].as_str().unwrap_or_default()) {
         return pull_request_links::dispatch(dir, input, authorized);
     }

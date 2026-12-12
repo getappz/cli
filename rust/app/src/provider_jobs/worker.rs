@@ -595,6 +595,8 @@ fn take(dir: &Path) -> Result<Option<(String, String, bool)>> {
 struct Execution {
     result: provider_run::Completed,
     replacement: Option<Replacement>,
+    /// Codex compacted its own session in place.
+    compacted: bool,
 }
 struct Replacement {
     driver: &'static str,
@@ -729,7 +731,9 @@ fn execute(
     if timed_compaction && (provider != Provider::Claude || switching || resume.is_none()) {
         return Err("The Claude session has changed since idle compaction was scheduled.".into());
     }
-    let portable_compact = compact && !timed_compaction;
+    // Codex compacts its own resumed session natively, as Node's adapter does.
+    let portable_compact = compact && !timed_compaction
+        && !(provider == Provider::Codex && resume.is_some() && !switching);
     let merge = (!fresh).then(|| merge_back::pending(&db, tid)).transpose()?.flatten().map(|transfer| {
         let handoff = merge_back::prepare(&db, &transfer, tid, rid)?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>((transfer, handoff))
@@ -1023,6 +1027,7 @@ fn execute(
                 transfers,
                 native_fork,
             }),
+            compacted: false,
         });
     }
     let mut seen = String::new();
@@ -1230,6 +1235,7 @@ fn execute(
     Ok(Execution {
         result,
         replacement: None,
+        compacted: compact && provider == Provider::Codex,
     })
 }
 
@@ -1378,7 +1384,7 @@ fn end(
             projection::select_model(tx, &tid, &replacement.selection, provider, &at)?;
             save_owner(tx, &tid, instance)?;
             if replacement.compacted {
-                projection::compacted(tx, &tid, rid, replacement.driver, &at)?;
+                projection::compacted(tx, &tid, rid, replacement.driver, "Started a fresh session with retained conversation history.", &at)?;
             }
             for (transfer, handoff) in &replacement.transfers {
                 merge_back::consume(tx, transfer.clone(), handoff.clone(), &result.session_id, instance, &at)?;
@@ -1389,6 +1395,8 @@ fn end(
             if replacement.show_reply && !result.text.trim().is_empty() {
                 save_response(tx, &tid, rid, &result.text)?;
             }
+        } else if execution.compacted {
+            projection::compacted(tx, &tid, rid, "codex", "Context compacted", &at)?;
         }
     }
     if let Some(capture) = capture.filter(|_| status == "completed") {

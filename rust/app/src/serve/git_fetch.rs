@@ -116,7 +116,7 @@ fn interval(settings: &serde_json::Value) -> Duration {
 }
 
 /// `None` when the branch has no remote upstream, else whether the fetch worked.
-fn fetch(cwd: &Path) -> Option<bool> {
+pub(super) fn fetch(cwd: &Path) -> Option<bool> {
     let read = |args: &[&str]| {
         let (0, out, _) = git_cmd(cwd, args).ok()? else {
             return None;

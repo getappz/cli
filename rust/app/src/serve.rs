@@ -43,6 +43,7 @@ mod gc;
 mod git_branch;
 mod git_fetch;
 mod git_pr;
+mod git_push;
 mod git_stacked;
 pub(crate) mod git_vcs;
 mod keybindings;

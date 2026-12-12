@@ -9,7 +9,13 @@ import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeURL from "node:url";
 
 const args = process.argv.slice(2);
-const scenarios = ["vcs-init-refs", "vcs-status-review", "vcs-worktree", "git-stacked-commit"];
+const scenarios = [
+  "vcs-init-refs",
+  "vcs-status-review",
+  "vcs-worktree",
+  "git-stacked-commit",
+  "git-stacked-push",
+];
 if (args[0] === "--compare") {
   NodeAssert.default.ok(args[1], "pass the path to the Rust t3 binary");
   const selected = args.slice(2).length ? args.slice(2) : scenarios;
@@ -302,6 +308,80 @@ try {
           .replaceAll(sha.slice(0, 7), "<short>"),
       );
     output = stable({ created, empty, moved, log: git("log", "-1", "--format=%B") });
+  } else if (scenario === "git-stacked-push") {
+    const git = (...args) =>
+      NodeChildProcess.execFileSync("git", args, {
+        cwd: repoDir,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+    const run = async (action, extra = {}) => {
+      const events = [];
+      const exit = await rpc(
+        "git.runStackedAction",
+        { actionId: "action-1", cwd: repoDir, action, ...extra },
+        events,
+      );
+      return { exit: exit._tag, error: exit.cause?.[0]?.error, events };
+    };
+    const change = (name) =>
+      NodeFSP.writeFile(
+        NodePath.join(repoDir, name),
+        `${name}
+`,
+      );
+    const commit = async (name) => {
+      await change(name);
+      git("add", name);
+      git("commit", "-m", `add ${name}`);
+    };
+    const remoteDir = NodePath.join(base, "remote.git").replaceAll("\\", "/");
+    const seen = {};
+    git("branch", "-M", "main");
+    git("init", "--bare", remoteDir);
+    seen.noRemote = await run("push");
+    git("remote", "add", "origin", remoteDir);
+    seen.firstPublish = await run("push");
+    seen.upToDate = await run("push");
+    await commit("on-default.txt");
+    seen.onDefault = await run("push");
+    git("switch", "-c", "feature/x");
+    await change("feature.txt");
+    seen.commitPush = await run("commit_push", { commitMessage: "feat: feature" });
+    seen.commitPushEmpty = await run("commit_push", { commitMessage: "feat: nothing" });
+    await commit("remote-only.txt");
+    git("push", "origin", "feature/x");
+    git("reset", "--hard", "HEAD~1");
+    await commit("diverged.txt");
+    seen.rejected = await run("push");
+    git("switch", "-c", "topic", "--track", "origin/main");
+    await commit("topic.txt");
+    seen.fromBase = await run("push");
+    seen.moved = await run("push", { expectedBranch: "elsewhere" });
+    git("switch", "--detach");
+    seen.detached = await run("push");
+    git("switch", "topic");
+    git("remote", "set-url", "origin", `${remoteDir}-missing`);
+    await commit("unreachable.txt");
+    seen.unreachable = await run("push");
+    git("remote", "set-url", "origin", remoteDir);
+    seen.config = git("config", "--get-regexp", "^branch\.");
+    seen.remoteRefs = NodeChildProcess.execFileSync(
+      "git",
+      ["for-each-ref", "--format=%(refname) %(subject)"],
+      { cwd: remoteDir, encoding: "utf8", windowsHide: true },
+    );
+    // Commit ids and each server's own temporary directory differ between the two runs.
+    const forms = [base, base.replaceAll("\\", "/")].map((dir) => JSON.stringify(dir).slice(1, -1));
+    let text = JSON.stringify(seen);
+    for (const form of forms) text = text.replaceAll(form, "<base>");
+    output = JSON.parse(
+      text
+        .replace(/[0-9a-f]{40}/g, "<sha>")
+        .replace(/(Committed|Pushed) [0-9a-f]{7}/g, "$1 <short>")
+        .replace(/\[([^\]" ]+) [0-9a-f]{7}\]/g, "[$1 <short>]"),
+    );
   } else if (scenario === "vcs-worktree") {
     const wt = await rpc("vcs.createWorktree", {
       cwd: repoDir,

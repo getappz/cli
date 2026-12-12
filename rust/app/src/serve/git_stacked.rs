@@ -1,7 +1,10 @@
-//! `git.runStackedAction`. So far only `commit`, of everything, with the client's own message;
-//! any other request fails before it changes the repository.
+//! `git.runStackedAction`. So far `commit`, `push` and `commit_push`, committing everything with
+//! the client's own message; any other request fails before it changes the repository.
 
-use super::git_vcs::{git_cmd, git_cmd_env, git_cmd_timeout, git_error};
+use super::git_vcs::{
+    default_branch, git_cmd, git_cmd_env, git_cmd_timeout, git_error, vcs_refresh_status,
+};
+use super::{git_pr, git_push};
 use serde_json::{Value, json};
 use std::{fs, path::Path, time::Duration};
 
@@ -57,14 +60,17 @@ fn stacked(payload: &Value, emit: &mut dyn FnMut(Value), phase: &mut Value) -> R
         .as_str()
         .map(|message| message.replace("\r\n", "\n").trim().to_owned())
         .unwrap_or_default();
-    if payload["action"] != "commit"
+    let action = payload["action"].as_str().unwrap_or("");
+    let wants_commit = matches!(action, "commit" | "commit_push");
+    let wants_push = matches!(action, "push" | "commit_push");
+    if !(wants_commit || wants_push)
         || payload["featureBranch"] == true
         || !payload["filePaths"].is_null()
-        || message.is_empty()
+        || (wants_commit && message.is_empty())
     {
         return Err(refused(
             cwd,
-            "This server can only commit all changes with a message you write. Pushing, pull \
+            "This server can only commit all changes with a message you write, and push. Pull \
              requests, feature branches, chosen files and generated messages are not ported yet.",
         ));
     }
@@ -77,30 +83,98 @@ fn stacked(payload: &Value, emit: &mut dyn FnMut(Value), phase: &mut Value) -> R
     if inside.0 != 0 {
         return Err(failed("GitVcsDriver.statusDetails", cwd, &inside));
     }
-    emit(json!({"kind":"action_started","phases":["commit"]}));
+    let phases: Vec<&str> = [
+        wants_commit.then_some("commit"),
+        wants_push.then_some("push"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    emit(json!({"kind":"action_started","phases":phases}));
+    if wants_push && head(dir, "GitVcsDriver.statusDetails")?.is_none() {
+        return Err(refused(cwd, "Cannot push from detached HEAD."));
+    }
     require_branch(dir, cwd, payload)?;
-    *phase = "commit".into();
-    emit(json!({"kind":"phase_started","phase":"commit","label":"Committing..."}));
-    let (subject, body) = message.split_once('\n').unwrap_or((message.as_str(), ""));
-    let (subject, body) = (subject.trim(), body.trim());
-    let sha = commit(dir, cwd, payload, subject, body, emit)?;
-    let commit = match &sha {
-        Some(sha) => json!({"status":"created","commitSha":sha,"subject":subject}),
-        None => json!({"status":"skipped_no_changes"}),
-    };
-    let toast = match &sha {
-        Some(sha) => json!({
-            "title": format!("Committed {}", &sha[..sha.len().min(SHORT_SHA_LENGTH)]),
-            "description": truncated(subject),
-            "cta": {"kind":"run_action","label":"Push","action":{"kind":"push"}},
-        }),
-        None => json!({"title":"Done","cta":{"kind":"none"}}),
-    };
     let skipped = json!({"status":"skipped_not_requested"});
+    let mut committed = skipped.clone();
+    if wants_commit {
+        *phase = "commit".into();
+        emit(json!({"kind":"phase_started","phase":"commit","label":"Committing..."}));
+        let (subject, body) = message.split_once('\n').unwrap_or((message.as_str(), ""));
+        let (subject, body) = (subject.trim(), body.trim());
+        committed = match commit(dir, cwd, payload, subject, body, emit)? {
+            Some(sha) => json!({"status":"created","commitSha":sha,"subject":subject}),
+            None => json!({"status":"skipped_no_changes"}),
+        };
+    }
+    let mut push = skipped.clone();
+    if wants_push {
+        emit(json!({"kind":"phase_started","phase":"push","label":"Pushing..."}));
+        *phase = "push".into();
+        push = git_push::push_current_branch(dir, payload["expectedBranch"].as_str())?;
+    }
+    let toast = toast(dir, action, &committed, &push);
     emit(json!({"kind":"action_finished","result":{
-        "action":"commit","branch":skipped,"commit":commit,"push":skipped,"pr":skipped,"toast":toast,
+        "action":action,"branch":skipped,"commit":committed,"push":push,"pr":skipped,
+        "toast":toast,
     }}));
     Ok(())
+}
+
+/// Node's completion toast: what happened, and the next step to offer.
+fn toast(dir: &Path, action: &str, commit: &Value, push: &Value) -> Value {
+    let sha = commit["commitSha"]
+        .as_str()
+        .map(|sha| &sha[..sha.len().min(SHORT_SHA_LENGTH)]);
+    let pushed = push["status"] == "pushed";
+    let title = if pushed {
+        let branch = push["upstreamBranch"].as_str().or(push["branch"].as_str());
+        let sha = sha.map_or_else(String::new, |sha| format!(" {sha}"));
+        let branch = branch.map_or_else(String::new, |branch| format!(" to {branch}"));
+        format!("Pushed{sha}{branch}")
+    } else if let Some(sha) = sha {
+        format!("Committed {sha}")
+    } else {
+        "Done".into()
+    };
+    let mut toast = json!({ "title": title });
+    if let Some(subject) = commit["subject"].as_str()
+        && (pushed || sha.is_some())
+    {
+        toast["description"] = truncated(subject).into();
+    }
+    toast["cta"] = if action != "commit" {
+        push_cta(dir, pushed)
+    } else if sha.is_some() {
+        json!({"kind":"run_action","label":"Push","action":{"kind":"push"}})
+    } else {
+        json!({"kind":"none"})
+    };
+    toast
+}
+
+fn push_cta(dir: &Path, pushed: bool) -> Value {
+    let none = json!({"kind":"none"});
+    let Ok(mut status) = vcs_refresh_status(dir, false) else {
+        return none;
+    };
+    if !pushed || status["isDefaultRef"] == true {
+        return none;
+    }
+    let term = match status["sourceControlProvider"]["kind"].as_str() {
+        None | Some("unknown") => "change request",
+        Some("gitlab") => "MR",
+        _ => "PR",
+    };
+    if status["hasUpstream"] == true {
+        git_pr::apply(dir, &mut status, default_branch(dir), true);
+        if status["pr"]["state"] == "open"
+            && let Some(url) = status["pr"]["url"].as_str()
+        {
+            return json!({"kind":"open_pr","label":format!("View {term}"),"url":url});
+        }
+    }
+    json!({"kind":"run_action","label":format!("Create {term}"),"action":{"kind":"create_pr"}})
 }
 
 fn truncated(subject: &str) -> String {
@@ -126,16 +200,21 @@ fn failed(operation: &str, cwd: &str, output: &Output) -> Value {
     git_error(operation, "git", cwd, detail, Some(output.0))
 }
 
+/// The checked out branch, or `None` on a detached HEAD.
+fn head(dir: &Path, operation: &str) -> Result<Option<String>, Value> {
+    let head = git(
+        dir,
+        &["symbolic-ref", "--quiet", "--short", "HEAD"],
+        operation,
+    )?;
+    Ok((head.0 == 0).then(|| head.1.trim().to_owned()))
+}
+
 fn require_branch(dir: &Path, cwd: &str, payload: &Value) -> Result<(), Value> {
     let Some(expected) = payload["expectedBranch"].as_str() else {
         return Ok(());
     };
-    let head = git(
-        dir,
-        &["symbolic-ref", "--quiet", "--short", "HEAD"],
-        "GitVcsDriver.commit",
-    )?;
-    if head.0 == 0 && head.1.trim() == expected {
+    if head(dir, "GitVcsDriver.commit")?.as_deref() == Some(expected) {
         return Ok(());
     }
     Err(refused(

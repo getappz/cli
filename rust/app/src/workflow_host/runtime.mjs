@@ -53,45 +53,83 @@ const agents = WorkflowAgents.of({
   }),
 });
 
-async function boot(files) {
+function install() {
   const { Effect, Schema, Option, Duration, Schedule, ...t3 } = api;
-  const registered = new Set();
-  let loading = true;
+  const state = { registered: new Set(), owner: new Map(), file: undefined, loading: true };
   globalThis.T3 = Object.freeze({
     ...t3,
     workflow(...args) {
-      if (!loading) throw new Error("T3.workflow must be called while loading a definition");
+      if (!state.loading) throw new Error("T3.workflow must be called while loading a definition");
       const definition = t3.workflow(...args);
-      registered.add(definition);
+      state.registered.add(definition);
+      state.owner.set(definition, state.file);
       return definition;
     },
   });
   Object.assign(globalThis, { Effect, Schema, Option, Duration, Schedule });
-  try {
-    for (const file of files) {
-      const { default: exported } = await import(/* @vite-ignore */ file);
-      const listed = exported === undefined ? [] : Array.isArray(exported) ? exported : [exported];
-      if (listed.some((definition) => !registered.has(definition))) {
-        throw new Error(file + " exports a value that T3.workflow did not register");
-      }
-    }
-  } finally {
-    loading = false;
+  return state;
+}
+
+async function importFile(state, file) {
+  state.file = file;
+  const { default: exported } = await import(/* @vite-ignore */ file);
+  const listed = exported === undefined ? [] : Array.isArray(exported) ? exported : [exported];
+  if (listed.some((definition) => !state.registered.has(definition))) {
+    throw new Error(file + " exports a value that T3.workflow did not register");
   }
-  const definitions = [...registered];
+}
+
+// Schedules and hooks run in the engine. Issues and pull requests need a forge it lacks here.
+function refuseForgeTrigger(definition) {
+  const opened = definition.triggers.find(
+    (trigger) => trigger.kind === "issues" || trigger.kind === "pullRequests",
+  );
+  if (opened !== undefined) {
+    throw new Error(
+      engineTag(definition) +
+        " declares a " +
+        opened.kind +
+        " trigger, which needs the T3 server's forge",
+    );
+  }
+}
+
+/** Loads each file on its own, without an engine: what it defines, or why it does not load. */
+async function check(files) {
+  const state = install();
+  const checked = {};
+  for (const file of files) {
+    try {
+      await importFile(state, file);
+      const mine = [...state.registered].filter(
+        (definition) => state.owner.get(definition) === file,
+      );
+      mine.forEach(refuseForgeTrigger);
+      checked[file] = { workflows: mine.map(engineTag) };
+    } catch (error) {
+      checked[file] = {
+        problem: String(error?.message ?? error),
+        stack: String(error?.stack ?? ""),
+      };
+    }
+  }
+  state.loading = false;
+  return JSON.stringify(checked);
+}
+
+async function boot(files) {
+  const state = install();
+  try {
+    for (const file of files) await importFile(state, file);
+  } finally {
+    state.loading = false;
+  }
+  const definitions = [...state.registered];
   const tags = new Set();
   for (const definition of definitions) {
     const tag = engineTag(definition);
     if (tags.has(tag)) throw new Error(tag + " is defined twice");
-    // Schedules and hooks run in the engine. Issues and pull requests need a forge it lacks here.
-    const opened = definition.triggers.find(
-      (trigger) => trigger.kind === "issues" || trigger.kind === "pullRequests",
-    );
-    if (opened !== undefined) {
-      throw new Error(
-        tag + " declares a " + opened.kind + " trigger, which needs the T3 server's forge",
-      );
-    }
+    refuseForgeTrigger(definition);
     tags.add(tag);
   }
 
@@ -208,4 +246,4 @@ function checkJournal(tags) {
 
 const files = JSON.parse(globalThis.workflowHostFiles);
 delete globalThis.workflowHostFiles;
-globalThis.workflowHostReady = boot(files);
+globalThis.workflowHostReady = globalThis.workflowHostCheck === true ? check(files) : boot(files);

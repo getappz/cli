@@ -216,6 +216,7 @@ export function inventory() {
     mcp: collect(
       [
         "rust/app/src/mcp_server.rs",
+        "rust/app/src/mcp_server/preview_tabs.rs",
         "rust/app/src/serve/preview.rs",
         "rust/app/src/serve/attachments/delivery.rs",
       ],

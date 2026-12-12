@@ -18,21 +18,39 @@ use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc, time::Duration};
 mod html_render;
 pub(crate) mod access;
+mod environment;
+mod links;
+mod mcp_servers;
+mod forward;
 pub(crate) mod link_origin;
+mod preview_tabs;
 mod pull_requests;
 mod queue;
 mod search;
 mod threads;
+mod project;
+mod worktree;
+
+pub(crate) use search::client as client_thread_search;
 
 const TOOLS: &[(&str, &str)] = &[
     ("t3_project_list", "List projects. Pages can shift."),
+    ("t3_project_read", "Read one project: workspace and saved scripts."),
+    ("t3_project_create", "Register a project folder. `createWorkspaceRootIfMissing` creates it; a registered folder is rejected. No `workspaceRoot`: makes a git repo from `title` with README, icon, first commit (`commitError` on failure; project still exists). Clone first with `t3_project_clone` if needed."),
+    ("t3_project_update", "Update one project's settings. Omitted fields are unchanged."),
+    ("t3_project_delete", "Delete one project. Nonempty needs `force: true`. Folder on disk stays."),
+    ("t3_project_clone", "Clone a repository (`destinationPath` new or empty). Register after with `t3_project_create`, with the same `environmentId`."),
     ("t3_thread_list", "List threads in a project."),
     ("t3_thread_read", "Read a thread and its timeline."),
     ("t3_thread_search", "Search active threads by metadata and message text."),
     ("t3_queue", "List, read, edit, cancel, reorder, or promote a queued message to steer an active turn."),
     ("t3_thread_wait", "Wait for a thread or a specific run."),
+    ("t3_worktree_status", "Report this thread's worktree: attached or not, path, branch, project root, and the `startFromOrigin` default. Check before `t3_worktree_handoff`."),
+    ("t3_worktree_list", "List branch refs and checkout paths for a thread's workspace. Omit `threadId` for this thread. Detached worktrees with no branch are left out."),
     ("t3_thread_launch","Start a thread in a project."),
     ("t3_thread_send","Send a message to a thread."),
+    ("t3_thread_interrupt","Interrupt a top-level thread's running turn. No `runId`: newest running turn. No effect when idle. For a delegate, use `task_cancel`."),
+    ("t3_workflow_stop","Stop a running Claude workflow in a thread. `subagentId`: coordinator from `t3_thread_read` 'activity'. Stops only the workflow, not the thread."),
     ("t3_thread_organize", "Pin, snooze, settle, archive, or mark a thread unread. Omit `threadId` for this thread. `snooze` needs `snoozedUntil`. Settling this thread applies at turn end. A failed turn or queued message leaves it active."),
     ("t3_submit_output", "Submit JSON matching the output schema requested for your current run."),
     ("html_render", "Show a finished HTML page (chart, diagram, mockup) inline in this thread, above your final reply. Do not announce or restate the page. Frame fits height to 20000px. On mobile, content past the given height scrolls. Frame width is reply width (728px desktop, about 360px phones), on the thread background. Leave html, body, and the outer element with no background color, no outer card, border, banner title, or side padding. This wins over any rule that sets a page background. T3 adds an overridable 8px html gutter for selection rings and shadows. Use fluid widths within it. A box that needs its own background gets 16px padding and var(--radius) corners. Give charts fixed pixel heights. Let content set the height. Do not use vh units or height:100% on html or body. Both are rejected or loop. Use theme CSS variables on :root, not fixed colors: --background, --foreground, --muted, --card, --popover, --secondary, --border, --ring, --primary, --accent, --destructive, --warning, --success, --info, --code-background (most have a matching -foreground; accent, destructive, and warning also have -surface), --chart-1 to --chart-6, --radius, --font-sans, --font-mono. The base sheet sets background, text, and font."),
@@ -45,16 +63,76 @@ const TOOLS: &[(&str, &str)] = &[
     ("delete_scheduled_task", "Delete a scheduled task by scheduledTaskId."),
     ("run_scheduled_task_now", "Run a scheduled task now with full access."),
     ("t3_theme_read", "Read T3 Code's own themes and the guide to restyle it: color roles and CSS selectors. Call before `t3_theme_set`."),
+    ("t3_environment_read", "Read this server's identity and preferences."),
+    ("t3_environment_preferences_update", "Update environment-wide preferences. Live full-access or default caller thread only. Omitted fields are unchanged; `customInstructions: ''` clears it."),
+    ("t3_environment_links", "List linked environments (the user's other machines) and whether each answers now. Pass one's `environmentId` to a tool to act there; `delegate_task` takes `target.environmentId`. Expired: link it again with `t3_environment_link`."),
+    ("t3_environment_link", "Ask the user to link another machine, in a card. For a machine the user names that is not linked. Pass `hint` from their words, `environmentId` when one names it (already linked: returns `linked`), `url` only when the user gave an address. Returns `pending`; the outcome arrives as a message in this thread. Do not wait, poll, or call it again to check. Never ask for a pairing code in chat."),
+    ("t3_environment_unlink", "Forget a linked environment. Its session on that machine ends too when the machine answers."),
+    ("t3_mcp_servers_read", "List the MCP servers this environment gives agents, or with `projectId` that project's own entries. A secret shows as `{ stored }`."),
+    ("t3_mcp_server_update", "Add, replace or remove (`server: null`) an MCP server this environment gives agents. Live full-access or default caller only. `command` (+ `args`, `env`) or `url` (+ `headers`, `oauth` for a client the user registered with a server that needs one, such as Google's). Values are saved as written, so a secret is `${ENV_VAR}`, `{ secretRef, prefix? }` from `request_secret`, or `{ stored: true }` to keep one. With `projectId`, that project only; there `{ enabled }` alone switches the environment's server."),
     ("t3_theme_set", "Restyle T3 Code itself, only when the user asks. With `theme`, publish it as `themeId` (same id updates it) and switch this server's web app and this machine's desktop app to it, not remote desktop apps. Without `theme`, switch to a built-in or published `themeId`. `appearance` sets light, dark, or system mode. Live full-access or default caller thread only."),
 ];
 fn tool_schema(name: &str) -> Value {
     if pull_requests::serves(name) {return pull_requests::schema(name)}
+    if preview_tabs::serves(name) {return preview_tabs::schema(name)}
     if matches!(name,"schedule_task"|"list_scheduled_tasks"|"delete_scheduled_task"|"run_scheduled_task_now") {return crate::serve::scheduled_tasks::mcp::schema(name)}
     let integer = json!({"type":"integer"});
     let string = json!({"type":"string"});
     let mut props = json!({});
     let mut required = vec![];
     match name {
+        "t3_worktree_status" => {}
+        "t3_project_read" | "t3_project_delete" => {
+            props = json!({"environmentId":string,"projectId":string});
+            required.push("projectId");
+            if name == "t3_project_delete" {
+                props["force"] = json!({"type":"boolean"});
+            }
+        }
+        "t3_project_create" | "t3_project_update" => {
+            let model = json!({"type":["object","null"]});
+            let objects = json!({"type":"array","items":{"type":"object"}});
+            props = json!({
+                "environmentId": string,
+                "title": string,
+                "workspaceRoot": string,
+                "defaultModelSelection": model,
+                "scripts": objects,
+                "trackedFolders": objects,
+            });
+            if name == "t3_project_create" {
+                props["createWorkspaceRootIfMissing"] = json!({"type":"boolean"});
+                required.push("title");
+            } else {
+                props["projectId"] = string.clone();
+                props["autoPull"] = json!({"type":"boolean"});
+                props["projectIcon"] = json!({"type":["object","null"]});
+                props["faviconPath"] = json!({"type":["string","null"]});
+                props["defaultThreadEnvMode"] = json!({"type":["string","null"],"enum":["local","worktree",null]});
+                props["pinned"] = json!({"type":"boolean"});
+                props["archived"] = json!({"type":"boolean","description":"Threads and files are kept."});
+                props["trackedFolders"]["description"] = "Extra folders by absolute path. Replaces the whole list.".into();
+                required.push("projectId");
+            }
+        }
+        "t3_project_clone" => {
+            for key in ["environmentId", "repository", "remoteUrl", "destinationPath"] {
+                props[key] = string.clone();
+            }
+            props["provider"] = string.clone();
+            props["protocol"] = json!({"type":"string","enum":["auto","ssh","https"]});
+            required.push("destinationPath");
+        }
+        "t3_worktree_list" => {
+            props = json!({
+                "threadId": string,
+                "query": {"type":"string","minLength":1,"maxLength":4096},
+                "cursor": {"type":"integer","minimum":0},
+                "limit": {"type":"integer","minimum":1,"maximum":200},
+                "refKind": {"type":"string","enum":["all","local","remote"]},
+                "includeMatchingRemoteRefs": {"type":"boolean"},
+            });
+        }
         "t3_attachment_prepare_upload" => {
             let upload = |kind, mime, max| json!({
                 "type":"object",
@@ -142,8 +220,71 @@ fn tool_schema(name: &str) -> Value {
             else{props["mode"]=string.clone();props["freshContext"]=json!({"type":"boolean"});}
             required.extend([key,"message"]);
         }
+        "t3_thread_interrupt" => {
+            for k in ["threadId", "runId", "reason", "clientRequestId"] {
+                props[k] = string.clone()
+            }
+            props["stop"] = json!({"type":"boolean"});
+            required.push("threadId");
+        }
+        "t3_workflow_stop" => {
+            for key in ["environmentId", "threadId", "subagentId"] {
+                props[key] = string.clone();
+            }
+            required.extend(["threadId", "subagentId"]);
+        }
         "t3_theme_read" => {
             props["themeId"] = json!({"type":"string","pattern":"^(?!(?:system|light|dark)$)[a-z0-9](?:[a-z0-9-]{0,47})$","description":"Also return this published theme's file."});
+        }
+        "t3_environment_link" => {
+            props["environmentId"] = json!({"type":"string","description":"The machine, when known, e.g. from a mentioned machine. Otherwise the user picks it in the card."});
+            props["url"] = json!({"type":"string","description":"Only an address the user gave: https, Tailscale, LAN or loopback. Never guess one."});
+            props["hint"] = json!({"type":"string","description":"The user's words for the machine, e.g. \"vps\". Preselects it in the card."});
+            props["reason"] = json!({"type":"string","description":"One sentence for the card."});
+            props["requestedAccess"] = json!({"type":"string","enum":["read-only","approval-required","auto-accept-edits","auto","full-access"],"description":"Suggested access. The user picks; default approval-required."});
+            props["clientRequestId"] = json!({"type":"string","maxLength":256});
+        }
+        "t3_environment_unlink" => {
+            props["environmentId"] = json!({"type":"string","description":"The linked environment to forget, from t3_environment_links."});
+            required.push("environmentId");
+        }
+        "t3_environment_read" => {
+            props["environmentId"] = string.clone();
+        }
+        "t3_environment_preferences_update" => {
+            props["environmentId"] = string.clone();
+            props["defaultThreadEnvMode"] = json!({"enum":["local","worktree",null]});
+            props["newWorktreesStartFromOrigin"] = json!({"type":"boolean"});
+            props["enableProviderUpdateChecks"] = json!({"type":"boolean"});
+            props["backgroundActivity"] = json!({"type":"object","properties":{
+                "profile":{"enum":["balanced","performance","battery-saver"]}
+            },"required":["profile"]});
+            props["sourceControlWritingStyle"] = json!({"type":"object","properties":{
+                "mode":{"enum":["repo_conventions","conventional_commits","custom"]},
+                "customInstructions":{"type":"string"},
+                "followChangeRequestTemplates":{"type":"boolean"}
+            }});
+        }
+        "t3_mcp_servers_read" | "t3_mcp_server_update" => {
+            props["environmentId"] = string.clone();
+            props["projectId"] = string.clone();
+            if name == "t3_mcp_server_update" {
+                let value = json!({"anyOf":[{"type":"string"},
+                    {"type":"object","properties":{"secretRef":{"type":"string"},"prefix":{"type":"string"}},"required":["secretRef"]},
+                    {"type":"object","properties":{"stored":{"type":"boolean","enum":[true]}},"required":["stored"]}]});
+                let record = json!({"type":"object","additionalProperties":value});
+                props["name"] = json!({"type":"string","maxLength":48,"pattern":"^[a-z][a-z0-9_-]*$"});
+                props["server"] = json!({"anyOf":[{"type":"object","properties":{
+                    "enabled":{"type":"boolean"},
+                    "command":{"type":"string"},
+                    "args":{"type":"array","items":{"type":"string"}},
+                    "env":record,
+                    "url":{"type":"string"},
+                    "headers":record,
+                    "oauth":{"type":"object","properties":{"clientId":{"type":"string"},"clientSecret":value},"required":["clientId"]}
+                }},{"type":"null"}]});
+                required.extend(["name", "server"]);
+            }
         }
         "t3_theme_set" => {
             props["themeId"] = json!({"type":"string","pattern":"^(?!(?:system|light|dark)$)[a-z0-9](?:[a-z0-9-]{0,47})$"});
@@ -221,7 +362,8 @@ fn tool_schema(name: &str) -> Value {
 const READ_ONLY_ATTACHMENT: &str =
     "This tool changes the environment, and this MCP client was approved for read-only access.";
 
-pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, request: Request) -> Response {
+/// `environment` is this server's descriptor.
+pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, environment: Value, request: Request) -> Response {
     let dir = authority.dir();
     if request.method() != Method::POST {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
@@ -266,14 +408,23 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
         }
         "ping" => json!({}),
         "tools/list" => {
-            json!({"tools":TOOLS.iter().chain(pull_requests::TOOLS).filter(|(name,_)|
-                (!matches!(*name, "t3_submit_output" | "html_render") || principal.thread_id.is_some())
+            let links_on = crate::environment_cli::enabled(dir);
+            json!({"tools":TOOLS.iter().chain(pull_requests::TOOLS).chain(preview_tabs::TOOLS).filter(|(name,_)|
+                (!(matches!(*name, "t3_submit_output" | "t3_worktree_status" | "html_render") || preview_tabs::serves(name))
+                    || principal.thread_id.is_some())
+                    && (links_on || !links::TOOLS.contains(name))
                     && crate::environment_cli::allowed_tool(&principal,name,&json!({}))
             ).map(|(name,description)|json!({"name":name,"description":description,"inputSchema":tool_schema(name)})).collect::<Vec<_>>()})
         }
         "tools/call" => {
             let tool = params["name"].as_str().unwrap_or("").to_owned();
-            if !TOOLS.iter().any(|(name, _)| *name == tool) && !pull_requests::serves(&tool) {
+            // Node hides these from a client outside a thread, so it cannot find them, and does
+            // not register a thread's own status for such a client.
+            if (!TOOLS.iter().any(|(name, _)| *name == tool) && !pull_requests::serves(&tool)
+                && !(preview_tabs::serves(&tool) && principal.thread_id.is_some()))
+                || (links::TOOLS.contains(&tool.as_str()) && !crate::environment_cli::enabled(dir))
+                || (tool == "t3_worktree_status" && principal.thread_id.is_none())
+            {
                 return rpc_error(
                     id,
                     -32602,
@@ -284,11 +435,35 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
             // This tool's refusals carry their own code.
             let plain = pull_requests::serves(&tool);
             let coded = plain
+                || preview_tabs::serves(&tool)
                 || matches!(
                     tool.as_str(),
-                    "t3_thread_send_attachments" | "t3_thread_organize" | "html_render" | "t3_theme_read"
-                        | "t3_theme_set" | "t3_thread_launch" | "t3_thread_send"
-                );
+                    "t3_thread_send_attachments"
+                        | "t3_thread_organize"
+                        | "html_render"
+                        | "t3_theme_read"
+                        | "t3_theme_set"
+                        | "t3_environment_read"
+                        | "t3_environment_preferences_update"
+                        | "t3_environment_links"
+                        | "t3_environment_link"
+                        | "t3_environment_unlink"
+                        | "t3_mcp_servers_read"
+                        | "t3_mcp_server_update"
+                        | "t3_thread_launch"
+                        | "t3_thread_send"
+                        | "t3_worktree_status"
+                        | "t3_worktree_list"
+                        | "t3_project_read"
+                        | "t3_project_create"
+                        | "t3_project_update"
+                        | "t3_project_delete"
+                        | "t3_project_clone"
+                        | "t3_thread_interrupt"
+                        | "t3_workflow_stop"
+                )
+                // A forwarded call's refusal keeps the code the linked environment gave it.
+                || args.get("environmentId").is_some_and(|v| !v.is_null());
             let result = tokio::task::spawn_blocking(move || {
                 if !crate::environment_cli::allowed_tool(&principal,&tool,&args) {
                     return Err("Access denied.".into());
@@ -299,8 +474,20 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
                 if matches!(tool.as_str(),"schedule_task"|"list_scheduled_tasks"|"delete_scheduled_task"|"run_scheduled_task_now") {
                     return crate::serve::scheduled_tasks::mcp::route(authority.dir(),&principal,&tool,&args);
                 }
-                if args.get("environmentId").is_some_and(|v| !v.is_null()) {
-                    return Err("Linked environment routing is unavailable.".into());
+                // Here `environmentId` names the machine to link or forget, not where to run.
+                let linking = matches!(tool.as_str(), "t3_environment_link" | "t3_environment_unlink");
+                if !linking {
+                    if let Some(target) = forward::target(authority.dir(), &args)? {
+                        if !forward::FORWARDED.contains(&tool.as_str()) {
+                            return Err("Linked environment routing is unavailable.".into());
+                        }
+                        return forward::call(authority.dir(), &principal, &tool, &target, &args);
+                    }
+                }
+                // Naming this environment is the same as naming none.
+                let mut args = args;
+                if let Some(fields) = args.as_object_mut().filter(|_| !linking) {
+                    fields.remove("environmentId");
                 }
                 if matches!(tool.as_str(), "t3_attachment_prepare_upload" | "t3_attachment_discard") {
                     if !principal.scopes.iter().any(|s| s == "orchestration:operate") {
@@ -331,10 +518,19 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
                     return crate::provider_jobs::organize::mcp_call(&dir, &args, &principal, plan, close)
                         .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
                 }
+                if matches!(tool.as_str(), "t3_project_read" | "t3_project_create" | "t3_project_update" | "t3_project_delete" | "t3_project_clone") {
+                    return project::call(&authority, &principal, &tool, &args);
+                }
+                if matches!(tool.as_str(), "t3_worktree_status" | "t3_worktree_list") {
+                    return worktree::call(&authority, &principal, &tool, &args);
+                }
                 // Only a thread's agent can render, read-only runs included.
                 if tool == "html_render" {
                     return html_render::call(&dir, &principal, &args)
                         .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
+                if preview_tabs::serves(&tool) {
+                    return preview_tabs::call(&authority, &principal, &tool, &args);
                 }
                 if pull_requests::serves(&tool) {
                     if !pull_requests::reads(&tool) && !principal.scopes.iter().any(|s| s == "orchestration:operate") {
@@ -344,6 +540,37 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
                 }
                 if tool == "t3_theme_read" {
                     return crate::theme_cli::mcp::read(&dir, &args)
+                        .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
+                if tool == "t3_environment_read" {
+                    return Ok(environment::read(&dir, &environment));
+                }
+                if tool == "t3_environment_preferences_update" {
+                    let check = || access::writes_environment(&dir, &principal);
+                    return environment::update_preferences(&dir, &args, check)
+                        .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
+                if tool == "t3_environment_links" {
+                    return links::links(&dir, &principal, &environment["environmentId"])
+                        .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
+                if tool == "t3_environment_link" {
+                    let check = || access::writes_environment(&dir, &principal);
+                    return crate::provider_jobs::link_request::request(&dir, &principal.session_id, &args, check)
+                        .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
+                if tool == "t3_environment_unlink" {
+                    let check = || access::writes_environment(&dir, &principal);
+                    return links::unlink(&dir, &args, check)
+                        .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
+                if tool == "t3_mcp_servers_read" {
+                    return mcp_servers::read(&dir, &args)
+                        .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
+                if tool == "t3_mcp_server_update" {
+                    let check = || access::writes_environment(&dir, &principal);
+                    return mcp_servers::update(&dir, &args, check)
                         .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
                 }
                 if tool == "t3_theme_set" {
@@ -365,6 +592,35 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
                         link_origin::assert_same_link(&db, &principal, thread)?;
                     }
                     return crate::provider_jobs::submit(&dir,&tool,&args,&principal)
+                }
+                if tool == "t3_thread_interrupt" {
+                    if !principal.scopes.iter().any(|s| s == "orchestration:operate") {
+                        return Err(READ_ONLY_ATTACHMENT.into());
+                    }
+                    if crate::serve::scheduled_tasks::mcp::plan_caller(&dir, &principal.session_id)? {
+                        return Err("Plan mode cannot use this native thread mutation.".into());
+                    }
+                    if let Some(thread) = args["threadId"].as_str() {
+                        let db = Connection::open_with_flags(dir.join("statev2.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)
+                            .map_err(|e| e.to_string())?;
+                        link_origin::assert_same_link(&db, &principal, thread)?;
+                    }
+                    return crate::provider_jobs::interrupt::mcp_call(&dir, &principal, &args);
+                }
+                if tool == "t3_workflow_stop" {
+                    if !principal.scopes.iter().any(|s| s == "orchestration:operate") {
+                        return Err(READ_ONLY_ATTACHMENT.into());
+                    }
+                    let (Some(thread), Some(subagent)) = (args["threadId"].as_str(), args["subagentId"].as_str()) else {
+                        return Err(json!({"code":"invalid_params","message":"threadId and subagentId are required."}).to_string());
+                    };
+                    let db = Connection::open_with_flags(dir.join("statev2.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .map_err(|e| e.to_string())?;
+                    link_origin::assert_same_link(&db, &principal, thread)?;
+                    let reason = crate::provider_jobs::stop_workflow::stop_workflow(&dir, thread, subagent);
+                    let code = if reason == "unavailable" { "orchestration_error" } else { "invalid_request" };
+                    let message = crate::provider_jobs::stop_workflow::message(reason);
+                    return Err(json!({"code":code,"message":message}).to_string());
                 }
                 if tool == "t3_submit_output" {
                     return crate::provider_jobs::submit_output(&dir, &principal, &args).map_err(|e| e.to_string());
@@ -402,7 +658,11 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
                 )
                 .map_err(|e| e.to_string())?;
                 let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
-                crate::project_cli::list_page(&tx, cursor, limit).map_err(|e| e.to_string())
+                let mut page = crate::project_cli::list_page(&tx, cursor, limit).map_err(|e| e.to_string())?;
+                for listed in page["projects"].as_array_mut().into_iter().flatten() {
+                    *listed = project::with_saved_settings(&dir, listed.take());
+                }
+                Ok(page)
             })
             .await;
             match result {
@@ -1353,7 +1613,7 @@ mod workflow_tests {
         let authority = Arc::new(
             Authority::new(dir.path(), "test".into(), "http://127.0.0.1".into()).unwrap(),
         );
-        let response = handle(authority, operator(), request).await;
+        let response = handle(authority, operator(), json!({}), request).await;
         let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
         let response: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(response["result"]["structuredContent"]["run"]["status"], "cancelled", "{response}");

@@ -38,6 +38,7 @@ mod worktree;
 
 pub(crate) use search::client as client_thread_search;
 
+use crate::serve::issues::mcp as issue_tools;
 const TOOLS: &[(&str, &str)] = &[
     ("t3_project_list", "List projects. Pages can shift."),
     ("t3_project_read", "Read one project: workspace and saved scripts."),
@@ -93,6 +94,7 @@ const TOOLS: &[(&str, &str)] = &[
 ];
 fn tool_schema(name: &str) -> Value {
     if pull_requests::serves(name) {return pull_requests::schema(name)}
+    if issue_tools::serves(name) {return issue_tools::schema(name)}
     if preview_tabs::serves(name) {return preview_tabs::schema(name)}
     if matches!(name,"schedule_task"|"list_scheduled_tasks"|"delete_scheduled_task"|"run_scheduled_task_now") {return crate::serve::scheduled_tasks::mcp::schema(name)}
     let integer = json!({"type":"integer"});
@@ -543,7 +545,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
         "ping" => json!({}),
         "tools/list" => {
             let links_on = crate::environment_cli::enabled(dir);
-            json!({"tools":TOOLS.iter().chain(pull_requests::TOOLS).chain(preview_tabs::TOOLS).filter(|(name,_)|
+            json!({"tools":TOOLS.iter().chain(issue_tools::TOOLS).chain(pull_requests::TOOLS).chain(preview_tabs::TOOLS).filter(|(name,_)|
                 (!(matches!(*name, "t3_submit_output" | "t3_worktree_status" | "html_render" | "html_preview" | "send_to_user" | "create_threads" | "delegate_task" | "task_status" | "task_cancel") || preview_tabs::serves(name))
                     || principal.thread_id.is_some())
                     && (links_on || !links::TOOLS.contains(name))
@@ -563,7 +565,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
             let tool = params["name"].as_str().unwrap_or("").to_owned();
             // Node hides these from a client outside a thread, so it cannot find them, and does
             // not register a thread's own status for such a client.
-            if (!TOOLS.iter().any(|(name, _)| *name == tool) && !pull_requests::serves(&tool)
+            if (!TOOLS.iter().any(|(name, _)| *name == tool) && !pull_requests::serves(&tool) && !issue_tools::serves(&tool)
                 && !(preview_tabs::serves(&tool) && principal.thread_id.is_some()))
                 || (links::TOOLS.contains(&tool.as_str()) && !crate::environment_cli::enabled(dir))
                 || (matches!(tool.as_str(), "t3_worktree_status" | "send_to_user" | "create_threads" | "delegate_task" | "task_status" | "task_cancel") && principal.thread_id.is_none())
@@ -579,7 +581,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
             // This tool's refusals carry their own code.
             let plain = pull_requests::serves(&tool);
             let preview = tool == "html_preview";
-            let coded = plain || preview
+            let coded = plain || preview || issue_tools::serves(&tool)
                 || preview_tabs::serves(&tool)
                 || matches!(
                     tool.as_str(),
@@ -740,6 +742,15 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                         return Err(READ_ONLY_ATTACHMENT.into());
                     }
                     return pull_requests::call(&dir, &principal, &tool, &args);
+                }
+                if issue_tools::serves(&tool) {
+                    if !issue_tools::reads(&tool) && !principal.scopes.iter().any(|s| s == "orchestration:operate") {
+                        return Err(READ_ONLY_ATTACHMENT.into());
+                    }
+                    return issue_tools::call(&dir, principal.thread_id.as_deref(), &tool, &args, &|tag, payload| {
+                        crate::serve::issues::rpc::handle(&dir, tag, payload)
+                    })
+                    .map_err(|error| error.to_string());
                 }
                 if matches!(tool.as_str(), "link_issue" | "unlink_issue") {
                     if !principal.scopes.iter().any(|s| s == "orchestration:operate") {

@@ -387,6 +387,37 @@ fn chocolatey_installs_advise_choco_upgrade_without_running_it() {
     assert_eq!(moved.map(|updater| updater.lock_key), Some(MANUAL.to_owned()));
 }
 
+#[cfg(unix)]
+#[test]
+fn macports_installs_advise_port_upgrade_when_port_owns_them() {
+    // (launcher outside the prefix's bin, npm-shaped target, `port provides` script, expected command)
+    let fixtures = [
+        (true, false, "for file in \"$@\"; do [ \"$file\" = provides ] || echo \"$file is provided by: claude-code\"; done", Some(Some("sudo port upgrade claude-code"))),
+        (false, true, "exit 1", Some(None)),
+        (false, true, "for file in \"$@\"; do [ \"$file\" = provides ] || echo \"$file is not provided by a MacPorts port.\"; done", None),
+    ];
+    for (alias, npm, script, expected) in fixtures {
+        let root = tempfile::tempdir().unwrap();
+        let prefix = fs::canonicalize(root.path()).unwrap();
+        fs::create_dir_all(prefix.join("bin")).unwrap();
+        fake_tool(&prefix.join("bin"), "port", "", script);
+        let real = if npm { prefix.join("lib/node_modules/@anthropic-ai/claude-code/cli.js") } else { prefix.join("share/claude-code/claude") };
+        let resolved = if alias { prefix.join(".local/bin/claude") } else { prefix.join("bin/claude") };
+        for file in [&real, &resolved] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "").unwrap();
+        }
+        let updater = resolve("claudeAgent", &resolved, &real, &[("PATH".into(), String::new())]);
+        match expected {
+            Some(command) => {
+                assert!(updater.as_ref().is_none_or(|updater| !updater.runs()), "{script}");
+                assert_eq!(updater.map(|updater| updater.command()).as_deref(), command, "{script}");
+            }
+            None => assert_eq!(updater.unwrap().lock_key, format!("npm-global:{}", normalize(&prefix.display().to_string()))),
+        }
+    }
+}
+
 #[test]
 fn a_hung_probe_is_no_answer() {
     let dir = tempfile::tempdir().unwrap();

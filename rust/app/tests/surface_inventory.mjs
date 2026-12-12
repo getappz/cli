@@ -218,6 +218,7 @@ export function inventory() {
         "rust/app/src/mcp_server.rs",
         "rust/app/src/mcp_server/preview_tabs.rs",
         "rust/app/src/serve/preview.rs",
+        "rust/app/src/serve/issues/mcp.rs",
         "rust/app/src/serve/attachments/delivery.rs",
       ],
       [/\(\s*"([a-z][a-z0-9_]+)",\s*"/g, /"name"\s*:\s*"([a-z][a-z0-9_]+)"/g],
@@ -295,6 +296,9 @@ export function inventory() {
       "server.checkOtlpEndpoint": ["server-checks"],
     },
     mcp: {
+      // review_guide_parity.mjs
+      write_pull_request_guides: ["write while guides are off", "write nothing", "read only write"],
+      read_pull_request_guide: ["read a repository with no project"],
       t3_thread_search: [
         "thread title search",
         "thread message search",

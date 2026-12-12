@@ -552,7 +552,16 @@ pub(crate) fn remove(dir: &Path, host: &super::Host, name: &str) -> Value {
     if !problems.is_empty() {
         return refusal(problems);
     }
-    if let Err(error) = fs::remove_file(target.directory.join(name)) {
+    let file = target.directory.join(name);
+    if let Err(error) = fs::remove_file(&file) {
+        // Node's `FileSystem.remove` text, which it gets from an `lstat` first.
+        let error = match error.kind() {
+            std::io::ErrorKind::NotFound => format!(
+                "NotFound: FileSystem.remove ({0}): ENOENT: no such file or directory, lstat '{0}'",
+                file.display()
+            ),
+            _ => error.to_string(),
+        };
         return refusal(vec![Problem::new(format!(
             "Could not delete {name}: {error}"
         ))]);

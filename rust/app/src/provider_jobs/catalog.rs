@@ -191,6 +191,37 @@ fn claude_entries(now_ms: i64) -> Vec<ClaudeModel> {
     models
 }
 
+/// The capabilities and effort map Node's `scopeClaudeModelCatalog` holds for a slug or alias,
+/// with the instance's `customModels`; `None` for a model it does not describe.
+pub(crate) fn claude_model_options(custom: &Value, model: &str) -> Option<(Value, Value)> {
+    let custom: Vec<&Value> = custom.as_array().into_iter().flatten().collect();
+    let slug = |raw: &Value| raw.as_str().or_else(|| raw["slug"].as_str()).map(|slug| slug.trim().to_owned());
+    let models = claude_models(chrono::Utc::now().timestamp_millis());
+    let built_in = models.iter().find(|entry| entry["slug"] == model);
+    if built_in.is_none()
+        && let Some(raw) = custom
+            .iter()
+            .find(|raw| raw["capabilities"].is_object() && slug(raw).as_deref() == Some(model))
+    {
+        return Some((with_ultracode_toggle(raw["capabilities"].clone()), Value::Null));
+    }
+    // A custom slug takes its name back from a built-in model's aliases.
+    let taken = |alias: &str| custom.iter().any(|raw| slug(raw).is_some_and(|slug| slug.eq_ignore_ascii_case(alias)));
+    let entry = built_in.or_else(|| {
+        models.iter().find(|entry| {
+            entry["aliases"].as_array().into_iter().flatten().filter_map(Value::as_str)
+                .any(|alias| alias.eq_ignore_ascii_case(model) && !taken(alias))
+        })
+    })?;
+    let manifest: Value = serde_json::from_str(MODEL_MANIFEST).unwrap_or(Value::Null);
+    let catalog = &manifest["providers"]["claudeAgent"];
+    let profile = catalog["models"].as_array().into_iter().flatten()
+        .find(|item| item["slug"] == entry["slug"])
+        .and_then(|item| item["profile"].as_str())
+        .map_or(&Value::Null, |name| &catalog["profiles"][name]);
+    Some((entry["capabilities"].clone(), profile["adapter"]["claudeCode"]["effortMap"].clone()))
+}
+
 /// Node's `withUltracodeToggle`: the manifest's Ultracode effort level becomes its own toggle.
 /// Ultracode ran at Extra High, so a model offering it keeps that level, made the default when
 /// Ultracode was.

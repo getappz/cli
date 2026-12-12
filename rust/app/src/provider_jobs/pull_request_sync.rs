@@ -351,6 +351,39 @@ fn link_layers(
     }
 }
 
+fn layer_numbers(stack: &Value) -> Vec<Option<u64>> {
+    stack["layers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|layer| layer["number"].as_u64())
+        .collect()
+}
+
+/// New upper layers leave older members' fields unchanged, so members holding another layer list
+/// for the same stack are flagged for a stack read. `read` holds this sweep's answers, which
+/// replace what was saved.
+fn flag_stale_siblings(
+    state: &mut State,
+    groups: &HashMap<Key, Vec<Entry>>,
+    read: &HashMap<Key, Value>,
+    key: &Key,
+    fetched: &Value,
+) {
+    for (sibling, entries) in groups {
+        if sibling == key || sibling.host != key.host || sibling.repository != key.repository {
+            continue;
+        }
+        let stale = entries.iter().any(|entry| {
+            let stack = read.get(sibling).unwrap_or(&entry.link["stack"]);
+            stack["id"] == fetched["id"] && layer_numbers(stack) != layer_numbers(fetched)
+        });
+        if stale {
+            state.retry_stacks.insert(sibling.clone());
+        }
+    }
+}
+
 /// `scope_all` is the minute sweep; otherwise only requested pull requests are read.
 fn sweep(dir: &Path, state: &mut State, host: &impl Host, scope_all: bool, now: i64) -> Result<()> {
     let pending: HashSet<Key> = REQUESTED
@@ -390,6 +423,7 @@ fn sweep(dir: &Path, state: &mut State, host: &impl Host, scope_all: bool, now: 
         .unwrap_or_default()
         .to_rfc3339_opts(SecondsFormat::Millis, true);
     let mut linked = HashSet::new();
+    let mut stacks_read = HashMap::new();
     for (name, keys) in by_host {
         for batch in keys.chunks(BATCH) {
             let owned: Vec<Key> = batch.iter().map(|key| (*key).clone()).collect();
@@ -445,6 +479,10 @@ fn sweep(dir: &Path, state: &mut State, host: &impl Host, scope_all: bool, now: 
                                 stack["kind"] = "native".into();
                             }
                             state.retry_stacks.remove(key);
+                            stacks_read.insert(key.clone(), stack.clone());
+                            if !stack.is_null() {
+                                flag_stale_siblings(state, &groups, &stacks_read, key, &stack);
+                            }
                             fetched = Some(stack);
                         }
                         Err(error) => {
@@ -704,6 +742,39 @@ mod tests {
             .as_array()
             .unwrap()
             .clone()
+    }
+
+    #[test]
+    fn a_grown_stack_flags_the_members_that_hold_the_old_layers() {
+        let key = |number| Key {
+            host: "github.com".into(),
+            repository: "o/r".into(),
+            number,
+        };
+        let stack = |layers: &[u64]| json!({"id":"9","layers":layers.iter().map(|n| json!({"number":n})).collect::<Vec<_>>()});
+        let entry = |stack: Value| {
+            vec![Entry {
+                thread_id: "thread".into(),
+                project_id: "project".into(),
+                settled: false,
+                linked: Vec::new(),
+                link: json!({ "stack": stack }),
+            }]
+        };
+        let groups = HashMap::from([
+            (key(1), entry(stack(&[1]))),
+            (key(2), entry(stack(&[1, 2]))),
+            (key(3), entry(Value::Null)),
+        ]);
+        let mut state = State::default();
+        flag_stale_siblings(
+            &mut state,
+            &groups,
+            &HashMap::new(),
+            &key(2),
+            &stack(&[1, 2]),
+        );
+        assert_eq!(state.retry_stacks, HashSet::from([key(1)]));
     }
 
     #[test]

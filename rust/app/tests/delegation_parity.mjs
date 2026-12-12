@@ -85,6 +85,17 @@ async function cases({ agent, db }) {
     () => "The parent was not woken: " + JSON.stringify(row(taskId(started))),
   );
   const [wake] = wakes();
+  await waitFor(
+    () => row(taskId(started)).completionDelivery?.state === "delivered",
+    () => "The wake was not delivered: " + JSON.stringify(row(taskId(started))),
+  );
+  const parentRuns = db
+    .prepare(
+      "SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id='parent' ORDER BY ordinal",
+    )
+    .all();
+  // The parent's turn is still open, so the result joins it instead of queueing behind it.
+  seen.steered = { runs: parentRuns.length, joined: wake.runId === parentRuns[0].run_id };
   seen.wake = wake.text
     .replaceAll(taskId(started), "<task>")
     .replaceAll(row(taskId(started)).childThreadId, "<child>");
@@ -139,6 +150,19 @@ async function cases({ agent, db }) {
       (await agent.call("task_status", { taskId: taskId(held) })).structuredContent?.status ===
       "running",
     () => "The held task did not start",
+  );
+  // Running starts before the provider does, and a cancel in that gap reports differently.
+  await waitFor(
+    () =>
+      db
+        .prepare(
+          `SELECT 1 FROM orchestration_v2_projection_provider_turns t
+             JOIN orchestration_v2_projection_run_attempts a ON a.attempt_id=t.run_attempt_id
+             JOIN orchestration_v2_projection_runs r ON r.run_id=a.run_id
+            WHERE r.thread_id=? AND t.status='running'`,
+        )
+        .get(row(taskId(held)).childThreadId),
+    () => "The held task's provider turn did not start",
   );
   seen.running = outcome(await agent.call("task_status", { taskId: taskId(held) }));
   seen.cancel = outcome(await agent.call("task_cancel", { taskId: taskId(held) }));
@@ -254,6 +278,7 @@ for (const [name, native] of [
       outcomes.set(name, seen);
       if (selected || process.env.DUMP) console.log("SEEN " + JSON.stringify(seen));
       NodeAssert.deepEqual(seen.listed, [true, true, true]);
+      NodeAssert.deepEqual(seen.steered, { runs: 1, joined: true });
       NodeAssert.equal(seen.settled.status, "completed");
       NodeAssert.equal(seen.settled.summary, "the report");
       NodeAssert.equal(seen.waited.summary, "the report");

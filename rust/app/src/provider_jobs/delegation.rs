@@ -309,6 +309,14 @@ fn accept(tx: &Transaction, parent: &str, mut run: Value, at: &str) -> Result<bo
     let Some(sent) = delivery_run(tx, &delivery)? else {
         return Ok(false);
     };
+    // A wake steered into a running turn is not received until the provider takes it.
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM native_provider_steers WHERE message_id=?1)",
+        [text_of(&delivery, "messageId")],
+        |row| row.get(0),
+    )? {
+        return Ok(false);
+    }
     let started = sent["startedAt"].is_string();
     if !started
         && !matches!(
@@ -340,7 +348,8 @@ fn accept(tx: &Transaction, parent: &str, mut run: Value, at: &str) -> Result<bo
     Ok(true)
 }
 
-/// Queues one message on the parent for every finished task of one of its runs that is owed a wake.
+/// Sends the parent one message for every finished task of one of its runs that is owed a wake:
+/// steered into a running turn when all of them wake `always`, queued otherwise.
 fn wake(tx: &Transaction, dir: &Path, parent: &str, run_id: &str, at: &str) -> Result<bool> {
     let Some(mut run) = run_record(tx, run_id)? else {
         return Ok(false);
@@ -400,19 +409,27 @@ fn wake(tx: &Transaction, dir: &Path, parent: &str, run_id: &str, at: &str) -> R
     let busy: bool = tx.query_row(
         &format!("SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND status IN {LIVE})"),
         [parent], |row| row.get(0))?;
-    let status = if busy || worker::is_load_gated() {
-        "queued"
+    // Queued behind a long turn the results would not be seen until it ends.
+    let target = if tasks.iter().all(|task| task["completionWake"] == "always") {
+        control::active_codex(tx, parent)?.map(|(running, _)| running)
     } else {
-        "preparing"
+        None
     };
-    let rid = id();
-    tx.execute(
-        "INSERT OR IGNORE INTO native_provider_threads(thread_id) VALUES (?1)",
-        [parent],
-    )?;
-    projection::create_run(
-        tx, parent, &rid, &mid, &selection, &driver, status, false, None, at,
-    )?;
+    let rid = target.clone().unwrap_or_else(id);
+    if target.is_none() {
+        let status = if busy || worker::is_load_gated() {
+            "queued"
+        } else {
+            "preparing"
+        };
+        tx.execute(
+            "INSERT OR IGNORE INTO native_provider_threads(thread_id) VALUES (?1)",
+            [parent],
+        )?;
+        projection::create_run(
+            tx, parent, &rid, &mid, &selection, &driver, status, false, None, at,
+        )?;
+    }
     projection::message(
         tx,
         parent,
@@ -439,11 +456,15 @@ fn wake(tx: &Transaction, dir: &Path, parent: &str, run_id: &str, at: &str) -> R
         &serde_json::from_str(&message)?,
         at,
     )?;
-    tx.execute(
-        "INSERT INTO native_provider_jobs(run_id,thread_id,project_id,selection,mode,prompt,state) VALUES (?1,?2,?3,?4,?5,?6,'queued')",
-        params![rid, parent, text_of(&record, "projectId"), selection.to_string(), text_of(&record, "runtimeMode"),
-            context::provider_text(&body, &[])],
-    )?;
+    let prompt = context::provider_text(&body, &[]);
+    if target.is_some() {
+        control::enqueue_steer(tx, parent, &rid, &mid, &prompt, at)?;
+    } else {
+        tx.execute(
+            "INSERT INTO native_provider_jobs(run_id,thread_id,project_id,selection,mode,prompt,state) VALUES (?1,?2,?3,?4,?5,?6,'queued')",
+            params![rid, parent, text_of(&record, "projectId"), selection.to_string(), text_of(&record, "runtimeMode"), prompt],
+        )?;
+    }
     for task in &mut tasks {
         delivery_state(tx, task, "claimed", at)?;
     }

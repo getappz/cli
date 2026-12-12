@@ -300,6 +300,14 @@ async function scenario(client) {
   git(project, "commit", "-qm", "third");
   const refreshed = await client.call("vcs.refreshStatus", { cwd: project });
   answers.push({ step: "refresh answer", status: tidy(refreshed.value) });
+  // Each server digests its own snapshot, so only when the value changes is compared.
+  const digest = async () =>
+    (await client.call("vcs.refreshStatus", { cwd: project })).value.refsDigest;
+  const before = await digest();
+  NodeAssert.match(before, /^[0-9a-f]{32}$/);
+  const unchanged = (await digest()) === before;
+  git(project, "branch", "digest-probe");
+  answers.push({ step: "refs digest", unchanged, moved: (await digest()) !== before });
   await record("committed totals", () => held(status).local?.hasWorkingTreeChanges === false);
   git(project, "switch", "-q", "main");
 

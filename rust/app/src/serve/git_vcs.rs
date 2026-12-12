@@ -1,6 +1,7 @@
 use super::git_branch;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
@@ -236,7 +237,14 @@ pub(super) fn handle(
     match tag {
         "vcs.init" => vcs_init(cwd, cwd_str),
         "vcs.refreshBranch" => Ok(Value::Null),
-        "vcs.refreshStatus" => vcs_refresh_status(cwd, true),
+        "vcs.refreshStatus" => vcs_refresh_status(cwd, true).map(|mut status| {
+            if let Some(digest) = refs_digest(cwd) {
+                // A client that reloads for a new digest must not get the older list.
+                ref_cache.invalidate();
+                status["refsDigest"] = digest.into();
+            }
+            status
+        }),
         "vcs.listRefs" => vcs_list_refs(cwd, payload, ref_cache),
         "vcs.createRef" => vcs_create_ref(cwd, cwd_str, payload),
         "vcs.switchRef" => vcs_switch_ref(cwd, cwd_str, payload),
@@ -269,6 +277,28 @@ fn vcs_init(cwd: &Path, cwd_str: &str) -> std::result::Result<Value, Value> {
         return Err(git_error("vcs.init", "git init", cwd_str, &stderr, Some(code)));
     }
     Ok(Value::Null)
+}
+
+/// Changes when the refs, `HEAD`, the shallow boundary or a worktree does, so a client can tell
+/// whether its branch list still holds. `None` when they cannot all be read.
+fn refs_digest(cwd: &Path) -> Option<String> {
+    let read = |args: &[&str]| git_cmd(cwd, args).ok().filter(|(code, _, _)| *code == 0);
+    let (_, refs, _) = read(&["show-ref", "--head"])?;
+    // Exit 1 is a detached head.
+    let (code, head, _) = git_cmd(cwd, &["symbolic-ref", "--quiet", "HEAD"]).ok()?;
+    if code > 1 {
+        return None;
+    }
+    let (_, common, _) = read(&["rev-parse", "--git-common-dir"])?;
+    let shallow = match fs::read_to_string(cwd.join(common.trim()).join("shallow")) {
+        Ok(shallow) => shallow,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return None,
+    };
+    let (_, worktrees, _) = read(&["worktree", "list", "--porcelain"])?;
+    let snapshot = [refs, head, shallow, worktrees].join("\0");
+    let digest = Sha256::digest(snapshot.as_bytes());
+    Some(digest.iter().take(16).map(|byte| format!("{byte:02x}")).collect())
 }
 
 /// `with_changes` adds the branch's totals since its base, which costs more Git processes.

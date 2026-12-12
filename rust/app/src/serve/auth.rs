@@ -673,6 +673,31 @@ impl Authority {
     pub(crate) fn close_idle_terminals(&self, thread: &str) {
         self.terminals.close_on_settle(thread);
     }
+    pub(crate) fn preview_tabs(&self, thread: &str) -> Value {
+        self.previews
+            .call("preview.list", &json!({"threadId":thread}))
+            .unwrap_or_default()
+    }
+    pub(crate) fn close_preview_tab(&self, thread: &str, tab: &str) {
+        self.previews.close(thread, Some(tab));
+    }
+    /// The thread's `enableAgentBrowserAccess`; its project's override wins.
+    pub(crate) fn agent_browser_access(&self, thread: &str) -> std::result::Result<bool, String> {
+        let settings = super::rpc_config::effective_saved_settings(self.dir());
+        let project: Option<String> = db(&self.path)
+            .map_err(|e| e.to_string())?
+            .query_row(
+                "SELECT project_id FROM orchestration_v2_projection_threads WHERE thread_id=?1",
+                [thread],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let key = "enableAgentBrowserAccess";
+        let overridden = project
+            .and_then(|project| settings["projectSettingsOverrides"][project][key].as_bool());
+        Ok(overridden.or_else(|| settings[key].as_bool()).unwrap_or(true))
+    }
     pub fn redeem(
         &self,
         code: &str,
@@ -867,6 +892,10 @@ impl Authority {
         }
         Ok(scopes)
     }
+    /// `vcs.listRefs`, sharing the cache the browser's calls use.
+    pub(crate) fn list_refs(&self, payload: &Value) -> std::result::Result<Value, Value> {
+        super::git_vcs::handle("vcs.listRefs", payload, &self.git_refs)
+    }
     pub fn mutate_project(
         &self,
         token: &str,
@@ -888,6 +917,9 @@ impl Authority {
         let id = payload["projectId"].as_str().unwrap_or_default();
         super::save_project_settings(self.dir(), id, settings)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if payload["type"] == "project.delete" {
+            super::project_clones::discard(self.dir(), id);
+        }
         Ok(project)
     }
     pub fn authorize_read(&self, token: &str) -> std::result::Result<(), StatusCode> {

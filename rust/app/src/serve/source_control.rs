@@ -93,6 +93,12 @@ fn lookup_github_repo(dir: &Path, host: &str, repo: &str) -> Result<Value, Value
     }
 }
 
+/// The clone URLs of a GitHub repository named as `owner/name` or by URL.
+pub(super) fn lookup(dir: &Path, repository: &str) -> Option<Value> {
+    let (host, name) = normalize_repo(repository)?;
+    lookup_github_repo(dir, host.as_deref().unwrap_or("github.com"), &name).ok()
+}
+
 pub(crate) fn handle(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Value> {
     match tag {
         "sourceControl.lookupRepository" => {
@@ -105,15 +111,8 @@ pub(crate) fn handle(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Va
         }
         "sourceControl.cloneRepository" => clone_repository(dir, payload),
         "sourceControl.publishRepository" => publish_repository(dir, payload),
-        "sourceControl.appAccess" => {
-            let host = payload["host"].as_str().unwrap_or("github.com");
-            let status = if super::pull_requests::github_token(dir, host).is_ok() {
-                "covered"
-            } else {
-                "signed-out"
-            };
-            Ok(json!({ "status": status }))
-        }
+        // The forge app sign-in is not offered, so it never reaches a repository.
+        "sourceControl.appAccess" => Ok(json!({ "status": "signed-out" })),
         "sourceControl.starred" => {
             let host = payload["host"].as_str().unwrap_or("github.com");
             let repo = payload["repository"].as_str().unwrap_or("");
@@ -146,18 +145,41 @@ pub(crate) fn handle(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Va
             .is_ok();
             Ok(json!(ok))
         }
-        "sourceControl.signInStart" | "sourceControl.signInWait" => {
-            let provider = payload["provider"].as_str().unwrap_or("github");
-            let host = payload["host"].as_str().unwrap_or("github.com");
-            Err(sign_in_error(
-                provider,
-                host,
-                "unsupported",
-                "Use `gh auth login` or set GH_TOKEN in the environment.",
-            ))
+        "sourceControl.signInStart" | "sourceControl.signInWait" | "sourceControl.signInCancel" => {
+            sign_in(tag, payload)
         }
-        "sourceControl.signInCancel" => Ok(Value::Null),
         _ => Err(repo_error("github", tag, "Unsupported source control operation")),
+    }
+}
+
+/// Node signs in to GitHub through its own app, which a server offers only when it is given
+/// the app's client ID. Rust has no such setting, so no sign-in is ever in progress.
+fn sign_in(tag: &str, payload: &Value) -> Result<Value, Value> {
+    let provider = payload["provider"].as_str().unwrap_or_default().trim();
+    let host = payload["host"].as_str().unwrap_or_default().trim();
+    if provider != "github" {
+        return Err(sign_in_error(
+            provider,
+            host,
+            "unsupported",
+            &format!("This server cannot sign in to {provider}. Use a token or the host's CLI."),
+        ));
+    }
+    let host = host.to_ascii_lowercase();
+    match tag {
+        "sourceControl.signInStart" => Err(sign_in_error(
+            provider,
+            &host,
+            "unsupported",
+            "This server is not set up to sign in with T3 Code for GitHub.",
+        )),
+        "sourceControl.signInWait" => Err(sign_in_error(
+            provider,
+            &host,
+            "not-started",
+            "No sign-in is in progress. Start again.",
+        )),
+        _ => Ok(Value::Null),
     }
 }
 
@@ -191,7 +213,7 @@ fn clone_repository(dir: &Path, payload: &Value) -> Result<Value, Value> {
     }
     let (code, _, stderr) = super::git_vcs::git_cmd(
         dest_path.parent().filter(|p| p.is_dir()).unwrap_or_else(|| Path::new(".")),
-        &["clone", &remote_url, dest],
+        &["clone", "--", &remote_url, dest],
     )
     .map_err(|e| repo_error(provider, "cloneRepository", &e))?;
     if code != 0 {

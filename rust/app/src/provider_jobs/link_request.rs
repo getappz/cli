@@ -316,7 +316,7 @@ fn queue_wake(
     };
     let mut claimed = ClaimedAttachments::default();
     let scopes = ["orchestration:operate".to_owned()];
-    submit_tx(tx, dir, "t3_thread_send", &args, &scopes, "full-access", Some(&browser), &mut claimed, None, &|| true)?;
+    submit_tx(tx, dir, "t3_thread_send", &args, &scopes, "full-access", Some(&browser), &mut claimed, None, None, &|| true)?;
     let raw: String = tx.query_row(
         "SELECT payload_json FROM orchestration_v2_projection_messages WHERE message_id=?1",
         [message],

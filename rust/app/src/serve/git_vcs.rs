@@ -1,4 +1,4 @@
-use super::git_branch;
+use super::{git_branch, git_pr};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -166,7 +166,7 @@ fn current_branch(cwd: &Path) -> Option<String> {
     }
 }
 
-fn default_branch(cwd: &Path) -> Option<String> {
+pub(super) fn default_branch(cwd: &Path) -> Option<String> {
     if let Ok((0, out, _)) = git_cmd(cwd, &["symbolic-ref", "refs/remotes/origin/HEAD", "--short"]) {
         let trimmed = out.trim().strip_prefix("origin/").unwrap_or(out.trim());
         if !trimmed.is_empty() {
@@ -238,6 +238,7 @@ pub(super) fn handle(
         "vcs.init" => vcs_init(cwd, cwd_str),
         "vcs.refreshBranch" => Ok(Value::Null),
         "vcs.refreshStatus" => vcs_refresh_status(cwd, true).map(|mut status| {
+            git_pr::apply(cwd, &mut status, default_branch(cwd), true);
             if let Some(digest) = refs_digest(cwd) {
                 // A client that reloads for a new digest must not get the older list.
                 ref_cache.invalidate();

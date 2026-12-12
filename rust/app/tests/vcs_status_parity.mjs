@@ -28,6 +28,9 @@ const workspace = NodePath.join(
   "t3-vcs-parity-" + process.pid,
 );
 const project = NodePath.join(workspace, "project");
+// Opt-in live read: T3_LIVE_PR=owner/repo:branch with GH_TOKEN, a branch a pull request came from.
+const [liveRepository, liveBranch] = process.env.T3_LIVE_PR?.split(":") ?? [];
+const liveToken = liveRepository ? process.env.GH_TOKEN : undefined;
 const plain = NodePath.join(workspace, "plain");
 
 function git(cwd, ...args) {
@@ -72,6 +75,7 @@ async function withServer(native, run) {
     T3CODE_DEV_AUTH_TOKEN: devCredential,
     RUST_ANYTHING_FALLBACK_LOG: NodePath.join(home, "fallback.log"),
     CI: "1",
+    ...(liveToken ? { GH_TOKEN: liveToken } : {}),
   });
   const argv = ["serve", "--host", "127.0.0.1", "--port", String(port), "--base-dir", home];
   argv.push("--no-browser", "--dev-url", "http://127.0.0.1:1");
@@ -210,7 +214,7 @@ async function settled(stream, done, label) {
 }
 
 // Fields Node adds that Rust does not report yet.
-const extra = ["pr", "refsRevision", "refsDigest"];
+const extra = ["refsRevision", "refsDigest"];
 
 function tidy(half) {
   if (half === null) return null;
@@ -321,6 +325,18 @@ async function scenario(client) {
   // Known difference: Node holds the remote half at null until its next remote read,
   // Rust answers with the detached head's at once.
   delete answers.at(-1).status.remote;
+
+  if (liveRepository) {
+    git(project, "remote", "set-url", "origin", `https://github.com/${liveRepository}.git`);
+    git(project, "switch", "-qc", liveBranch, "main");
+    // As if pushed: a branch no remote has is never looked up.
+    git(project, "update-ref", `refs/remotes/origin/${liveBranch}`, "HEAD");
+    git(project, "branch", `--set-upstream-to=origin/${liveBranch}`);
+    const live = await client.call("vcs.refreshStatus", { cwd: project });
+    NodeAssert.ok(live.value.pr, "no pull request: " + JSON.stringify(live));
+    answers.push({ step: "live pull request", pr: live.value.pr });
+    await record("live stream", () => held(status).remote?.pr?.number === live.value.pr.number);
+  }
 
   return answers;
 }

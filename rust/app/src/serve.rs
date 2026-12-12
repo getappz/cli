@@ -40,6 +40,7 @@ pub(crate) mod diagnostics;
 pub(crate) mod editors;
 mod gc;
 mod git_branch;
+mod git_pr;
 pub(crate) mod git_vcs;
 mod keybindings;
 mod lifecycle;

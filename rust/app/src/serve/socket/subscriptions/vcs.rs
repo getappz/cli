@@ -80,6 +80,10 @@ fn read_branch(cwd: &Path) -> Value {
 /// Splits one status read into the stream's local and remote halves.
 fn read_status(cwd: &Path, with_changes: bool) -> Result<(Value, Value), Value> {
     let mut local = git_vcs::vcs_refresh_status(cwd, with_changes)?;
+    if with_changes {
+        let default = git_vcs::default_branch(cwd);
+        crate::serve::git_pr::apply(cwd, &mut local, default, false);
+    }
     let mut remote = serde_json::Map::new();
     if let Some(status) = local.as_object_mut() {
         for key in [

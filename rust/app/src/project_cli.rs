@@ -166,7 +166,7 @@ fn row(tx: &Connection, id: Option<&str>, root: &Path) -> Result<Option<Row>> {
     }
 }
 /// What two spellings of one Windows folder share. `None` for any other kind of path.
-fn windows_key(path: &str) -> Option<String> {
+pub(crate) fn windows_key(path: &str) -> Option<String> {
     let bytes = path.as_bytes();
     let drive = bytes.len() >= 2
         && bytes[0].is_ascii_alphabetic()

@@ -1242,7 +1242,7 @@ mod tests {
                 Event::Started(session) => json!({"started":session}),
                 Event::AssistantText(text) | Event::AssistantOutput { text, .. } => json!({"text":text}),
                 Event::Item(item) => {
-                    json!({"item":item["type"],"status":item["status"],"command":item["command"]})
+                    json!({"item":item["item_type"],"status":item["status"],"command":item["fields"]["input"]})
                 }
             });
             Ok(())
@@ -1254,7 +1254,7 @@ mod tests {
             [
                 json!({"started":"ag-session"}),
                 json!({"text":"agy response"}),
-                json!({"item":"command_execution","status":"in_progress","command":"echo hi"}),
+                json!({"item":"command_execution","status":"pending","command":"echo hi"}),
                 json!({"item":"command_execution","status":"completed","command":"echo hi"}),
                 json!({"text":"agy done"}),
             ]

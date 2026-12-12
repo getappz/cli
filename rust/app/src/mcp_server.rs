@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc, time::Duration};
 mod html_render;
 pub(crate) mod access;
+mod forward;
 pub(crate) mod link_origin;
 mod pull_requests;
 mod queue;
@@ -288,7 +289,9 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
                     tool.as_str(),
                     "t3_thread_send_attachments" | "t3_thread_organize" | "html_render" | "t3_theme_read"
                         | "t3_theme_set" | "t3_thread_launch" | "t3_thread_send"
-                );
+                )
+                // A forwarded call's refusal keeps the code the linked environment gave it.
+                || args.get("environmentId").is_some_and(|v| !v.is_null());
             let result = tokio::task::spawn_blocking(move || {
                 if !crate::environment_cli::allowed_tool(&principal,&tool,&args) {
                     return Err("Access denied.".into());
@@ -299,8 +302,16 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
                 if matches!(tool.as_str(),"schedule_task"|"list_scheduled_tasks"|"delete_scheduled_task"|"run_scheduled_task_now") {
                     return crate::serve::scheduled_tasks::mcp::route(authority.dir(),&principal,&tool,&args);
                 }
-                if args.get("environmentId").is_some_and(|v| !v.is_null()) {
-                    return Err("Linked environment routing is unavailable.".into());
+                if let Some(target) = forward::target(authority.dir(), &args)? {
+                    if !forward::FORWARDED.contains(&tool.as_str()) {
+                        return Err("Linked environment routing is unavailable.".into());
+                    }
+                    return forward::call(authority.dir(), &principal, &tool, &target, &args);
+                }
+                // Naming this environment is the same as naming none.
+                let mut args = args;
+                if let Some(fields) = args.as_object_mut() {
+                    fields.remove("environmentId");
                 }
                 if matches!(tool.as_str(), "t3_attachment_prepare_upload" | "t3_attachment_discard") {
                     if !principal.scopes.iter().any(|s| s == "orchestration:operate") {

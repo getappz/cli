@@ -11,6 +11,7 @@ mod claude;
 pub(crate) use claude::has_managed_mcp_config;
 mod codex;
 mod codex_models;
+mod cursor;
 mod fx;
 mod kiro;
 pub(crate) mod semver;
@@ -75,6 +76,7 @@ enum Probed {
     Kiro(KiroStatus),
     Fx(FxStatus),
     Antigravity(AntigravityStatus),
+    Cursor(cursor::Status),
     /// The entry's fields, or nothing when the agent could not be launched.
     AcpRegistry(Option<Value>),
     ConfigurationError(String),
@@ -262,7 +264,7 @@ pub(crate) fn refresh(dir: &Path, selected: Option<&str>) {
                     i.provider,
                     Provider::Codex | Provider::Claude | Provider::Kiro | Provider::Fx | Provider::Antigravity
                         | Provider::LocalAcp
-                )
+                ) || (i.provider == Provider::Cursor && crate::provider_run::cursor::worker_available())
             })
             .map(|instance| {
                 let environment = if instance.provider == Provider::LocalAcp {
@@ -388,6 +390,9 @@ fn probe_instance(
         let config = &instance.settings["config"];
         return Ok(Probed::AcpRegistry(acp_registry::probe(dir, &instance.id, config)));
     }
+    if instance.provider == Provider::Cursor {
+        return Ok(Probed::Cursor(cursor::probe(dir, &instance.id, environment)));
+    }
     if instance.provider == Provider::Antigravity {
         let config = provider_configuration::antigravity_config(
             dir,
@@ -499,6 +504,17 @@ pub(crate) fn overlay(dir: &Path, providers: &mut [Value]) {
                     continue;
                 };
                 apply(entry, fields);
+            }
+            (Some("cursor"), Probed::Cursor(status)) => {
+                let models = status.models(&crate::provider_jobs::custom_models(dir, id));
+                let Some(entry) = provider.as_object_mut() else {
+                    continue;
+                };
+                apply(entry, status.fields());
+                entry.insert("checkedAt".into(), checked_at.clone().into());
+                if let Some(models) = models {
+                    entry.insert("models".into(), models.into());
+                }
             }
             (Some("fx"), Probed::Fx(status)) => {
                 let models = status.models(&crate::provider_jobs::custom_models(dir, id));

@@ -416,8 +416,9 @@ fn from_settings(dir: &Path, settings: &Value, claude: &[Value], checked_at: &st
             Provider::Cursor => {
                 let installed = provider_run::cursor::worker_available();
                 json!({"installed":installed,"version":null,"auth":{"status":"unknown"},
-                    "status":if !enabled {"disabled"} else if installed {"ready"} else {"error"},
-                    "message":if installed {None} else {Some("Grok Build SDK worker is unavailable. Use the CLI archive or check T3CODE_CURSOR_SDK_WORKER.")},
+                    // `provider_status` replaces this once the catalog answers.
+                    "status":if !enabled {"disabled"} else if installed {"warning"} else {"error"},
+                    "message":if !enabled {None} else if installed {Some("Checking Cursor SDK availability...")} else {Some("Grok Build SDK worker is unavailable. Use the CLI archive or check T3CODE_CURSOR_SDK_WORKER.")},
                     "checkedAt":checked_at})
             }
             Provider::LocalAcp | Provider::OpenCode | Provider::Pi | Provider::Muse => {

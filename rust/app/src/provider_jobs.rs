@@ -23,6 +23,7 @@ pub(crate) mod catalog;
 mod control;
 pub(crate) mod interactive;
 mod checkpoint;
+pub(crate) mod checkpoint_diff;
 mod citations;
 mod context;
 mod edit;
@@ -773,6 +774,17 @@ fn select_model(dir: &Path, input: &Value, authorized: impl Fn() -> bool) -> Res
     let mut selection = json!({});
     update_follow_up_model(&mut selection, &input["modelSelection"])?;
     let (provider, _) = driver(&settings(dir)?, selection["instanceId"].as_str().unwrap())?;
+    // Node refuses to move a thread to another instance under a turn.
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs r
+         JOIN orchestration_v2_projection_threads t ON t.thread_id=r.thread_id
+         WHERE r.thread_id=?1 AND t.provider_instance_id<>?2
+           AND r.status IN ('preparing','starting','running','waiting'))",
+        params![thread, selection["instanceId"].as_str()],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err(format!("Thread {thread} has an active turn. Wait for it to finish, then retry the provider selection change.").into());
+    }
     projection::select_model(&tx, thread, &selection, provider, &now())?;
     let result = command_result(&tx, thread)?;
     save_receipt(&tx, &key, input, &result)?;

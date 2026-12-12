@@ -350,7 +350,8 @@ fn local_sql(columns: &str, filter: &str, tail: &str) -> String {
            OR (?2 IS NOT NULL AND (
              (i.run_id IS NULL AND ?4)
              OR (r.ordinal<=?3 AND CASE WHEN fork.fork_run_ids_json IS NOT NULL THEN
-               r.run_id IN (SELECT value FROM json_each(fork.fork_run_ids_json))
+               r.run_id IN (SELECT value FROM json_each(
+               (SELECT fork_run_ids_json FROM orchestration_v2_projection_threads WHERE thread_id=?2)))
                ELSE NOT coalesce(r.status='rolled_back'
                  AND julianday(r.completed_at)<julianday(fork.created_at),0) END)
            ))

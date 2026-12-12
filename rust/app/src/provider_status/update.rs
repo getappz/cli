@@ -229,7 +229,9 @@ pub(crate) fn resolve_instance(instance: &crate::provider_jobs::Instance, enviro
 pub(crate) fn latest(dir: &Path, driver: &str, updater: Option<&Updater>, environment: &[(String, String)], fresh: bool) -> Option<String> {
     let package = version::package(driver)?;
     let Some(updater) = updater else {
-        return version::latest(dir, package, environment, version::REGISTRY);
+        // `withConfiguredNpmVersionLookup` finds and runs npm with the server's environment.
+        let host: Vec<(String, String)> = env::vars().collect();
+        return version::latest(dir, package, &host, version::REGISTRY);
     };
     let (key, lookup): (String, Box<dyn FnOnce() -> Option<String> + '_>) = match (&updater.npm_prefix, driver) {
         (Some(prefix), _) => (

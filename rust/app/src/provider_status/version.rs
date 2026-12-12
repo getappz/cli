@@ -102,6 +102,7 @@ pub(super) fn registry_latest(registry: &str, package: &str) -> Option<String> {
 
 /// `resolveLatestProviderVersion` for a manual install: npm owns registry, scoped auth and proxy
 /// configuration when it is on PATH, and its failure does not retry the public registry.
+/// `environment` is the server's, not the instance's, as in Node.
 pub(super) fn latest(
     dir: &Path,
     package: &str,

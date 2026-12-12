@@ -146,7 +146,7 @@ function open(state) {
   return db;
 }
 
-async function credential(state, access, thread) {
+async function credential(state, access, thread, linked = false) {
   const sid = NodeCrypto.randomUUID();
   // Rust takes only the exact scopes of an access level.
   const scopes = access === "read-only" ? [read] : [read, operate];
@@ -179,6 +179,7 @@ async function credential(state, access, thread) {
     rtc: access === "read-only" ? undefined : access,
     // A limited access level below full needs the OAuth grant marker.
     ...(access === "approval-required" ? { mcp: 1 } : {}),
+    ...(linked ? { plk: 1 } : {}),
     iat,
     exp,
   };
@@ -2136,6 +2137,79 @@ NodeTest.test("rust create_threads", { skip: selected === "node" }, () =>
         ["full-access", "main"],
       ],
     );
+  }),
+);
+
+NodeTest.test("rust t3_thread_import", { skip: selected === "node" }, () =>
+  withServer(NodePath.resolve(binary), async ({ state, request }) => {
+    await NodeFSP.writeFile(
+      NodePath.join(state, "settings.json"),
+      JSON.stringify({
+        linkedEnvironmentsEnabled: true,
+        providerInstances: {
+          codex: { driver: "opencode", enabled: true, config: { serverUrl: "http://127.0.0.1:1" } },
+        },
+      }),
+    );
+    seedThread(state, "parent");
+    const link = await client(request, await credential(state, "full-access", undefined, true));
+    const local = await client(request, await credential(state, "full-access"));
+    const listed = async (who) =>
+      (await who.tools()).some(({ name }) => name === "t3_thread_import");
+    NodeAssert.deepEqual([await listed(link), await listed(local)], [true, false]);
+
+    const args = {
+      source: { environmentId: "there", threadId: "origin", handoffId: "move-1" },
+      projectId: "organize-project",
+      title: "Moved",
+      modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+      messages: [
+        { role: "user", text: "Hello", createdAt: "2026-01-01T00:00:00.000Z" },
+        { role: "assistant", text: "Hi", createdAt: "2026-01-01T00:00:01.000Z" },
+      ],
+      continuationPrompt: "Carry on",
+    };
+    const call = (input) => link.call(input, "t3_thread_import");
+    const first = await call(args);
+    NodeAssert.notEqual(first.isError, true, JSON.stringify(first));
+    const imported = first.structuredContent;
+    NodeAssert.match(imported.threadId, /^thread:import:[0-9a-f]{32}$/);
+    NodeAssert.equal(imported.created, true);
+    NodeAssert.equal(typeof imported.runId, "string", JSON.stringify(imported));
+    NodeAssert.deepEqual((await call(args)).structuredContent, { ...imported, created: false });
+    NodeAssert.match(
+      JSON.stringify(await call({ ...args, projectId: "absent" })),
+      /The project was not found/,
+    );
+
+    using db = open(state);
+    const rows = (sql) => db.prepare(sql).all(imported.threadId);
+    NodeAssert.deepEqual(
+      rows(`SELECT type,run_id IS NULL AS past FROM orchestration_v2_projection_turn_items
+        WHERE thread_id=? AND type IN ('user_message','assistant_message') ORDER BY ordinal`).map(
+        (row) => [row.type, row.past],
+      ),
+      [
+        ["user_message", 1],
+        ["assistant_message", 1],
+        ["user_message", 0],
+      ],
+    );
+    const [thread] = rows(`SELECT payload_json FROM orchestration_v2_projection_threads
+      WHERE thread_id=?`).map((row) => JSON.parse(row.payload_json));
+    NodeAssert.deepEqual(
+      [thread.historyOrigin, typeof thread.linkOrigin?.sessionId],
+      ["v1_import", "string"],
+    );
+    const [message] = db
+      .prepare("SELECT payload_json FROM orchestration_v2_projection_messages WHERE message_id=?")
+      .all(imported.threadId + ":continue")
+      .map((row) => JSON.parse(row.payload_json));
+    NodeAssert.deepEqual(message.linkedSender, {
+      environmentId: "there",
+      threadId: "origin",
+      title: "Moved",
+    });
   }),
 );
 

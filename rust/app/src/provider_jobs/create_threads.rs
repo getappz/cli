@@ -199,14 +199,19 @@ fn resolve_target(
     }
 }
 
-fn snapshot(dir: &Path) -> Vec<Value> {
+pub(super) fn snapshot(dir: &Path) -> Vec<Value> {
     let mut providers = catalog(dir, &now());
     crate::provider_status::overlay(dir, &mut providers);
     providers
 }
 
+/// Node's `refuseAgentModePick`: an option that sets the agent's own mode is full-access only.
+pub(super) fn agent_mode_pick(provider: &Value, options: &Value, runtime: &str) -> Outcome<()> {
+    target::agent_mode_pick(provider, options, runtime)
+}
+
 /// The child's runtime mode: never broader than its parent's.
-fn runtime_mode(
+pub(super) fn runtime_mode(
     parent: &str,
     requested: Option<&str>,
     supported: &[String],

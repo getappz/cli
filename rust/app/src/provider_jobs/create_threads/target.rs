@@ -282,6 +282,34 @@ fn by_driver(
 
 /// The model selection for `request`, and the runtime modes its provider offers. `caller` is the
 /// calling thread's record.
+pub(super) fn agent_mode_pick(provider: &Value, options: &Value, runtime: &str) -> Outcome<()> {
+    if runtime == "full-access" {
+        return Ok(());
+    }
+    let sets_mode = |option: &Value| {
+        option["id"] == SESSION_MODE_OPTION
+            || list(&provider["models"])
+                .iter()
+                .filter_map(descriptors)
+                .flatten()
+                .any(|d| d["id"] == option["id"] && d["role"] == "mode")
+    };
+    match selections(options)?
+        .iter()
+        .flatten()
+        .find(|option| sets_mode(option))
+    {
+        Some(option) => Err((
+            "runtime_mode_escalation_denied",
+            format!(
+                "Option {} sets the agent's own mode, which T3 cannot hold to {runtime}. Only a full-access caller may set it; leave it out.",
+                text(&option["id"])
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
 pub(super) fn resolve(
     caller: &Value,
     providers: &[Value],

@@ -75,9 +75,39 @@
     "status": "partially-implemented",
     "nodeSource": "apps/server/src/mcp/toolkits/orchestrator/handlers.ts",
     "rustSource": "rust/app/src/provider_jobs/create_threads.rs",
-    "evidence": "A Rust fixture covers creation, replay, inherited checkout and the parent timeline record. There is no paired comparison: Node keeps agent MCP sessions in memory. Linked environment targets, provider health constraints beyond disabled and unauthenticated, and a model-options catalog check are unavailable in Rust.",
+    "evidence": "create_threads_parity.mjs pairs creation, replay, partial failure, refusals, stored threads and the parent timeline record against Node through a fixture Codex (Windows run; only codex, pi, opencode and muse instances). Rust also queues the new turns on a loaded host, and answers an empty or oversized list with a coded error where Node's schema rejects it. Linked environment targets, provider health constraints beyond disabled and unauthenticated, and a model-options catalog check are unavailable in Rust.",
     "nodeDispatch": "Orchestrator toolkit create_threads -> OrchestratorMcpService",
     "rustDispatch": "mcp_server::handle -> provider_jobs::create_threads"
+  },
+  {
+    "surface": "mcp",
+    "name": "delegate_task",
+    "status": "partially-implemented",
+    "nodeSource": "apps/server/src/mcp/OrchestratorMcpService.ts",
+    "rustSource": "rust/app/src/provider_jobs/delegation.rs",
+    "evidence": "delegation_parity.mjs pairs async and wait delegation, the parent wake, the settled task, node, timeline item and result transfer against Node through a fixture Codex (Windows run). Rust refuses isolation \"worktree\" and linked-environment targets, ignores `role`, does not wait for a child's provider background work, restart continuations or follow-up runs as Node does, queues a wake on a running parent rather than steering it, and Stop on the parent drops later wakes but leaves running delegates working.",
+    "nodeDispatch": "Orchestrator toolkit delegate_task -> OrchestratorMcpService",
+    "rustDispatch": "mcp_server::handle -> provider_jobs::delegate_task"
+  },
+  {
+    "surface": "mcp",
+    "name": "task_status",
+    "status": "partially-implemented",
+    "nodeSource": "apps/server/src/mcp/OrchestratorMcpService.ts",
+    "rustSource": "rust/app/src/provider_jobs/delegation.rs",
+    "evidence": "delegation_parity.mjs pairs completed, cancelled and unknown tasks against Node. Rust leaves latestTerminalSummary and executedModel null and does not read linked-environment tasks.",
+    "nodeDispatch": "Orchestrator toolkit task_status -> OrchestratorMcpService",
+    "rustDispatch": "mcp_server::handle -> provider_jobs::task_status"
+  },
+  {
+    "surface": "mcp",
+    "name": "task_cancel",
+    "status": "partially-implemented",
+    "nodeSource": "apps/server/src/mcp/OrchestratorMcpService.ts",
+    "rustSource": "rust/app/src/provider_jobs/delegation.rs",
+    "evidence": "delegation_parity.mjs pairs cancelling a running and a finished task against Node. Rust does not stop the child's PR watches, re-check the child's runtime mode before stopping it, or cancel linked-environment tasks.",
+    "nodeDispatch": "Orchestrator toolkit task_cancel -> OrchestratorMcpService",
+    "rustDispatch": "mcp_server::handle -> provider_jobs::task_cancel"
   },
   {
     "surface": "mcp",
@@ -85,7 +115,7 @@
     "status": "partially-implemented",
     "nodeSource": "apps/server/src/mcp/toolkits/project/handlers.ts",
     "rustSource": "rust/app/src/provider_jobs/thread_import.rs",
-    "evidence": "A Rust fixture covers linked-only listing, the imported history, the continuation run and a replay. There is no paired comparison. Rust refuses a `bundle`, and does not read workspace provider snapshots.",
+    "evidence": "A Rust fixture covers linked-only listing, the imported history, the continuation run and a replay. thread_import_parity.mjs pairs them against Node over a real link sign-in: derived thread ids, replay, retry over another link, access ceilings, refusals and stored threads, messages and history (Windows run). Rust answers a schema refusal with a coded error where Node's schema rejects it. Rust refuses a `bundle`, and does not read workspace provider snapshots.",
     "nodeDispatch": "Project toolkit t3_thread_import -> ThreadImportService",
     "rustDispatch": "mcp_server::handle -> provider_jobs::thread_import"
   },
@@ -333,7 +363,6 @@
     "evidence": "Runtime presence probe at 453ae7c3df: Node listed each tool and Rust listed none to an outside client, a linked client or an agent thread. Current Rust source still has no declaration for them. Presence only, with no behaviour or schema comparison.",
     "relatedNames": [
       "ci_rerun",
-      "delegate_task",
       "device_close",
       "device_list",
       "device_open",
@@ -357,8 +386,6 @@
       "t3_pending_request",
       "t3_thread_handoff",
       "t3_worktree_handoff",
-      "task_cancel",
-      "task_status",
       "unlink_pull_request",
       "unlink_pull_requests",
       "unwatch_pull_request",

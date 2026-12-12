@@ -4,7 +4,7 @@ use std::time::Instant;
 
 type AttachmentResult<T> = std::result::Result<T, String>;
 
-pub(super) fn thread_segment(thread: &str) -> AttachmentResult<String> {
+pub(crate) fn thread_segment(thread: &str) -> AttachmentResult<String> {
     let mut segment = String::new();
     for ch in thread.trim().to_lowercase().chars() {
         if ch.is_ascii_alphanumeric() || ch == '_' {

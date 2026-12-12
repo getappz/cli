@@ -411,7 +411,6 @@
       "pullRequests.listStats",
       "pullRequests.reviewGuide",
       "pullRequests.routing",
-      "pullRequests.stack",
       "pullRequests.subscribeLinkedThreadRefreshes",
       "pullRequests.subscribeRefreshes",
       "pullRequests.threadComments",

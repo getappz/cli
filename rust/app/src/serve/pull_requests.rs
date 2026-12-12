@@ -9,6 +9,7 @@ use std::{
 };
 
 mod breakdown;
+mod stack;
 
 const TOKEN_TTL: Duration = Duration::from_secs(300);
 const READ_CACHE_TTL: Duration = Duration::from_secs(15);
@@ -737,7 +738,7 @@ fn dispatch(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Value> {
         }
         "pullRequests.reportState" => Ok(Value::Null),
         "pullRequests.changeBreakdown" => breakdown::change_breakdown(dir, payload),
-        "pullRequests.stack" => Ok(Value::Null),
+        "pullRequests.stack" => stack::stack(dir, payload),
         "pullRequests.filesViewed" => files_viewed(dir, payload),
         "pullRequests.setFilesViewed" => set_files_viewed(dir, payload),
         "pullRequests.reviewGuide" => Ok(Value::Null),

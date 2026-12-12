@@ -20,6 +20,8 @@ pub(crate) const IMAGE_ID: &str = concat!(
 );
 const BIN: &str = if cfg!(windows) { "appz-code.exe" } else { "appz-code" };
 const LAUNCHER: &str = if cfg!(windows) { "appz-code.cmd" } else { "appz-code" };
+/// The web app the server reads from beside its executable.
+const CLIENT: &str = "client";
 fn metadata(p: &Path) -> Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(p) {
         Ok(m) => Ok(Some(m)),
@@ -75,6 +77,19 @@ fn real_image(path: &Path, version: &str) -> Result<bool> {
     };
     let id = format!("T3CODE-STANDALONE-RUST/1/v{version}/END");
     Ok(prefix && regex::bytes::Regex::new(&regex::escape(&id))?.is_match(&bytes))
+}
+fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    fs::create_dir(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
 }
 struct Layout {
     base: PathBuf,
@@ -254,6 +269,13 @@ impl Layout {
             fs::copy(env::current_exe()?, temp.path())?;
             release::persist_durably(temp.into_temp_path(), &target)?;
         }
+        let source = fs::canonicalize(env::current_exe()?)?.with_file_name(CLIENT);
+        let client = target.with_file_name(CLIENT);
+        if source.is_dir() && metadata(&client)?.is_none() {
+            let staged = tempfile::tempdir_in(target.parent().unwrap())?;
+            copy_tree(&source, &staged.path().join(CLIENT))?;
+            fs::rename(staged.path().join(CLIENT), &client)?;
+        }
         Ok(target)
     }
     fn install(&self) -> Result<()> {
@@ -320,6 +342,11 @@ impl Layout {
         }
         for (p, v) in images {
             if real_image(&p, &v)? {
+                let client = p.with_file_name(CLIENT);
+                check_dir(&client)?;
+                if client.is_dir() {
+                    fs::remove_dir_all(&client)?;
+                }
                 remove_image(&p)?;
                 let _ = fs::remove_dir(p.parent().unwrap());
             }

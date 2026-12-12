@@ -106,14 +106,14 @@ fn newest(channel: &str, mirror: Option<&str>, token: Option<&str>) -> Result<St
     }
     for page in 1..=10 {
         let u = Url::parse(&format!(
-            "https://api.github.com/repos/pingdotgg/t3code/releases?per_page=100&page={page}"
+            "https://api.github.com/repos/getappz/cli/releases?per_page=100&page={page}"
         ))?;
         let records: Vec<Value> = serde_json::from_str(&text(&u, token)?)?;
         for r in &records {
             if r["draft"] == true && token.is_none() {
                 continue;
             }
-            if let Some(v) = r["tag_name"].as_str().and_then(|s| s.strip_prefix('v'))
+            if let Some(v) = r["tag_name"].as_str().and_then(|s| s.strip_prefix(TAG))
                 && checked_version(v).is_ok()
                 && track(v) == channel
             {
@@ -127,6 +127,8 @@ fn newest(channel: &str, mirror: Option<&str>, token: Option<&str>) -> Result<St
     Err(format!("No {channel} release was found.").into())
 }
 const MAX: u64 = 512 * 1024 * 1024;
+// The repository also releases the appz CLI under plain `v` tags.
+const TAG: &str = "appz-code-v";
 pub(super) fn download(
     layout: &Layout,
     v: &str,
@@ -156,13 +158,13 @@ pub(super) fn download(
     } else {
         "linux"
     };
-    let stem = format!("t3-{v}-{os}-{arch}");
+    let stem = format!("appz-code-{v}-{os}-{arch}");
     let file = format!("{stem}.{}", if cfg!(windows) { "zip" } else { "tar.gz" });
-    let tag = format!("v{v}");
+    let tag = format!("{TAG}{v}");
     let mut assets = std::collections::HashMap::new();
     if token.is_some() {
         let api = Url::parse(&format!(
-            "https://api.github.com/repos/pingdotgg/t3code/releases/tags/{tag}"
+            "https://api.github.com/repos/getappz/cli/releases/tags/{tag}"
         ))?;
         let release: Value = serde_json::from_str(&text(&api, token)?)?;
         for a in release["assets"]
@@ -173,7 +175,7 @@ pub(super) fn download(
                 assets.insert(
                     name.to_owned(),
                     Url::parse(&format!(
-                        "https://api.github.com/repos/pingdotgg/t3code/releases/assets/{id}"
+                        "https://api.github.com/repos/getappz/cli/releases/assets/{id}"
                     ))?,
                 );
             }
@@ -219,7 +221,7 @@ pub(super) fn download(
     let mut staged = tempfile::Builder::new()
         .suffix(env::consts::EXE_SUFFIX)
         .tempfile_in(dir)?;
-    // Only the named executable is streamed. Archive entries cannot create files or symlinks.
+    // The executable is streamed, so no archive entry chooses where it lands.
     let tar = if cfg!(windows) {
         env::var_os("SystemRoot")
             .map(PathBuf::from)
@@ -228,10 +230,13 @@ pub(super) fn download(
     } else {
         PathBuf::from("/usr/bin/tar")
     };
-    let mut extract = Command::new(tar);
-    #[cfg(target_os = "linux")]
-    extract.arg("--use-compress-program=/usr/bin/gzip");
-    let mut child = extract
+    let extract = || {
+        let mut command = Command::new(&tar);
+        #[cfg(target_os = "linux")]
+        command.arg("--use-compress-program=/usr/bin/gzip");
+        command
+    };
+    let mut child = extract()
         .arg("-xOf")
         .arg(archive.path())
         .arg(format!("{stem}/{BIN}"))
@@ -270,6 +275,23 @@ pub(super) fn download(
         // The Windows loader needs the staging file's writable handle closed.
         let staged = staged.into_temp_path();
         preflight(&staged, database, v)?;
+        // The web app sits beside the executable. tar keeps entries inside the staging
+        // folder, and the archive has passed its checksum.
+        let client = dir.join(CLIENT);
+        if metadata(&client)?.is_none() {
+            let unpacked = tempfile::tempdir_in(dir)?;
+            let status = extract()
+                .arg("-xf")
+                .arg(archive.path())
+                .arg("-C")
+                .arg(unpacked.path())
+                .arg(format!("{stem}/{CLIENT}"))
+                .status()?;
+            if !status.success() {
+                return Err("The release does not contain the web app.".into());
+            }
+            fs::rename(unpacked.path().join(&stem).join(CLIENT), &client)?;
+        }
         persist_durably(staged, &target)?;
     }
     Ok(target)
@@ -308,7 +330,7 @@ fn check_update_policy(policy: Option<&Value>, channel: &str) -> Result<()> {
     }
     Ok(())
 }
-const RELEASE_BASE: &str = "https://github.com/pingdotgg/t3code/releases/download";
+const RELEASE_BASE: &str = "https://github.com/getappz/cli/releases/download";
 
 pub(super) fn stage_source(
     database: &Path,

@@ -36,9 +36,9 @@ main() {
     *) fail "unsupported processor: $(uname -m)" ;;
   esac
   archive="appz-code-$version-$os-$arch.tar.gz"
-  target="$app_home/app/$version"
+  app="$app_home/runtime/standalone/$version"
 
-  if [ ! -x "$target/appz-code" ]; then
+  if [ ! -f "$app/client/index.html" ]; then
     staging="$(mktemp -d)"
     trap 'rm -rf "$staging"' EXIT
     echo "Downloading appz-code $version..."
@@ -55,15 +55,12 @@ main() {
     [ -n "$expected" ] && [ "$actual" = "$expected" ] ||
       fail "checksum mismatch for $archive; nothing was installed"
     tar -xzf "$staging/$archive" -C "$staging"
-    mkdir -p "$app_home/app"
-    rm -rf "$target"
-    mv "$staging/appz-code-$version-$os-$arch" "$target"
+    app="$staging/appz-code-$version-$os-$arch"
   fi
 
-  # A script rather than a link: macOS would report the link, and the client sits beside the binary.
-  mkdir -p "$bin_dir"
-  printf '#!/bin/sh\nexec "%s/appz-code" "$@"\n' "$target" >"$bin_dir/appz-code"
-  chmod +x "$bin_dir/appz-code"
+  # The app places itself and its command, so `appz-code update` and `uninstall` know them.
+  T3CODE_INSTALL_BIN_DIR="$bin_dir" "$app/appz-code" install >/dev/null ||
+    fail "appz-code $version could not be installed"
 
   case ":$PATH:" in
     *":$bin_dir:"*) ;;

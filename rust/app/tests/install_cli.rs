@@ -154,9 +154,10 @@ fn release_archive(f: &Fixture, v: &str, ready: bool) -> (String, Vec<u8>) {
     } else {
         "linux"
     };
-    let stem = format!("t3-{v}-{os}-{arch}");
+    let stem = format!("appz-code-{v}-{os}-{arch}");
     let dir = f.root.path().join(&stem);
-    fs::create_dir(&dir).unwrap();
+    fs::create_dir_all(dir.join("client")).unwrap();
+    fs::write(dir.join("client/index.html"), v).unwrap();
     let src = f.root.path().join("peer.rs");
     fs::write(&src,format!(r##"fn main() {{std::hint::black_box("T3CODE-STANDALONE-RUST/1/v{v}/END");let args:Vec<_>=std::env::args().collect();if args.get(1).map(String::as_str)==Some("__service-preflight"){{println!("{{}}",r#"{{"status":"{}","version":"{v}","reason":"synthetic preflight block"}}"#);}}else{{println!("{v}");}}}}"##,if ready{"ready"}else{"blocked"})).unwrap();
     success(
@@ -186,6 +187,35 @@ fn release_archive(f: &Fixture, v: &str, ready: bool) -> (String, Vec<u8>) {
     (file, fs::read(&archive).unwrap())
 }
 #[test]
+fn install_takes_the_web_app_along_and_uninstall_removes_it() {
+    let f = Fixture::new();
+    let package = f.root.path().join("package");
+    fs::create_dir_all(package.join("client/assets")).unwrap();
+    fs::write(package.join("client/index.html"), "page").unwrap();
+    fs::write(package.join("client/assets/app.js"), "script").unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_appz-code"), package.join(BIN)).unwrap();
+    let donor = f.cmd();
+    let mut c = Command::new(package.join(BIN));
+    for (key, value) in donor.get_envs() {
+        match value {
+            Some(value) => c.env(key, value),
+            None => c.env_remove(key),
+        };
+    }
+    success(c.arg("install").output().unwrap());
+    let client = f.image(VERSION).with_file_name("client");
+    assert_eq!(
+        fs::read_to_string(client.join("index.html")).unwrap(),
+        "page"
+    );
+    assert_eq!(
+        fs::read_to_string(client.join("assets/app.js")).unwrap(),
+        "script"
+    );
+    success(f.run(&["uninstall", "--yes"]));
+    assert!(!client.exists());
+}
+#[test]
 fn update_checks_archive_and_database_before_switching_launchers() {
     let f = Fixture::new();
     success(f.run(&["install"]));
@@ -208,10 +238,10 @@ fn update_checks_archive_and_database_before_switching_launchers() {
         };
         let (url, task) = mirror(HashMap::from([
             (
-                format!("/v{v}/SHA256SUMS"),
+                format!("/appz-code-v{v}/SHA256SUMS"),
                 format!("{hash}  {file}\n").into_bytes(),
             ),
-            (format!("/v{v}/{file}"), archive),
+            (format!("/appz-code-v{v}/{file}"), archive),
         ]));
         let o = f
             .cmd()
@@ -223,6 +253,8 @@ fn update_checks_archive_and_database_before_switching_launchers() {
         if ready {
             success(o);
             assert!(f.image(v).is_file());
+            let page = f.image(v).with_file_name("client").join("index.html");
+            assert_eq!(fs::read_to_string(page).unwrap(), v, "the update left the web app behind");
             if cfg!(windows) {
                 assert!(fs::read_to_string(f.bin.join(LINK)).unwrap().contains(v))
             } else {
@@ -348,10 +380,10 @@ esac
     let hash = format!("{:x}", Sha256::digest(&archive));
     let (url, task) = mirror(HashMap::from([
         (
-            format!("/v{v}/SHA256SUMS"),
+            format!("/appz-code-v{v}/SHA256SUMS"),
             format!("{hash}  {file}\n").into_bytes(),
         ),
-        (format!("/v{v}/{file}"), archive),
+        (format!("/appz-code-v{v}/{file}"), archive),
     ]));
     let o = f
         .cmd()

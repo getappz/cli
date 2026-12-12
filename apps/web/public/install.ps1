@@ -20,11 +20,12 @@
 
   # Windows on Arm runs the x64 build.
   $archive = "appz-code-$version-win32-x64.zip"
-  $target = Join-Path $appHome "app\$version"
-  if (-not (Test-Path (Join-Path $target "appz-code.exe"))) {
-    $staging = Join-Path ([IO.Path]::GetTempPath()) ("appz-code-" + [IO.Path]::GetRandomFileName())
-    New-Item -ItemType Directory -Force $staging | Out-Null
-    try {
+  $app = Join-Path $appHome "runtime\standalone\$version"
+  $staging = Join-Path ([IO.Path]::GetTempPath()) ("appz-code-" + [IO.Path]::GetRandomFileName())
+  $callerBinDir = $env:T3CODE_INSTALL_BIN_DIR
+  try {
+    if (-not (Test-Path (Join-Path $app "client\index.html"))) {
+      New-Item -ItemType Directory -Force $staging | Out-Null
       Write-Host "Downloading appz-code $version..."
       $from = "$base/appz-code-v$version"
       Invoke-WebRequest "$from/SHA256SUMS" -OutFile (Join-Path $staging "SHA256SUMS")
@@ -35,16 +36,16 @@
       $actual = (Get-FileHash -Algorithm SHA256 (Join-Path $staging $archive)).Hash
       if (-not $expected -or $actual -ne $expected) { throw "Checksum mismatch for $archive; nothing was installed." }
       Expand-Archive (Join-Path $staging $archive) -DestinationPath $staging
-      New-Item -ItemType Directory -Force (Split-Path $target) | Out-Null
-      if (Test-Path $target) { Remove-Item -Recurse -Force $target }
-      Move-Item (Join-Path $staging ($archive -replace "\.zip$")) $target
-    } finally {
-      Remove-Item -Recurse -Force $staging -ErrorAction SilentlyContinue
+      $app = Join-Path $staging ($archive -replace "\.zip$")
     }
+    # The app places itself and its command, so `appz-code update` and `uninstall` know them.
+    $env:T3CODE_INSTALL_BIN_DIR = $binDir
+    & (Join-Path $app "appz-code.exe") install | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "appz-code $version could not be installed." }
+  } finally {
+    $env:T3CODE_INSTALL_BIN_DIR = $callerBinDir
+    Remove-Item -Recurse -Force $staging -ErrorAction SilentlyContinue
   }
-
-  New-Item -ItemType Directory -Force $binDir | Out-Null
-  Set-Content (Join-Path $binDir "appz-code.cmd") "@`"$target\appz-code.exe`" %*" -Encoding oem
 
   if (-not $env:APPZ_CODE_NO_PATH) {
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")

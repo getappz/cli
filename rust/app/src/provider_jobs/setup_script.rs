@@ -136,7 +136,11 @@ fn start(dir: &Path, setup: Setup) {
         && let Some(run) = run
     {
         finish(&dir, &run, Some("Setup script exited with no exit code."));
-        worktree_setup::finish(&thread, "failed", Some("Setup script exited with no exit code."));
+        worktree_setup::finish(
+            &thread,
+            "failed",
+            Some("Setup script exited with no exit code."),
+        );
     }
 }
 
@@ -149,7 +153,12 @@ fn report(setup: &Setup, outcome: Option<Option<Option<i32>>>, failure: Option<&
         let code = outcome.flatten().flatten();
         let code = code.map_or_else(|| "no exit code".to_owned(), |code| code.to_string());
         let status = if failure.is_none() { "done" } else { "failed" };
-        worktree_setup::stage(thread, "setup-script", status, Some(&format!("exited with {code}")));
+        worktree_setup::stage(
+            thread,
+            "setup-script",
+            status,
+            Some(&format!("exited with {code}")),
+        );
     }
     if setup.holds {
         if let Some(failure) = failure {

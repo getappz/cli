@@ -18,7 +18,9 @@ static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static SETUPS: Mutex<Option<HashMap<String, Tracked>>> = Mutex::new(None);
 
 fn setups() -> MutexGuard<'static, Option<HashMap<String, Tracked>>> {
-    SETUPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    SETUPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn now() -> String {
@@ -44,9 +46,13 @@ pub(crate) fn begin(thread: &str, branch: Option<&str>, base_ref: Option<&str>, 
         "branch":branch,"baseRef":base_ref,"worktreePath":null,"setupScript":null,
         "stages":stages,"error":null,"sequence":sequence,"attemptId":sequence.to_string(),
     });
-    setups()
-        .get_or_insert_default()
-        .insert(thread.to_owned(), Tracked { snapshot, ended: None });
+    setups().get_or_insert_default().insert(
+        thread.to_owned(),
+        Tracked {
+            snapshot,
+            ended: None,
+        },
+    );
 }
 
 /// Changes a setup that is still running; one that ended is left as it ended.
@@ -141,7 +147,11 @@ pub(crate) fn get(thread: &str) -> Value {
     let Some(setups) = setups.as_mut() else {
         return Value::Null;
     };
-    setups.retain(|_, tracked| tracked.ended.is_none_or(|ended| ended.elapsed() < RETENTION));
+    setups.retain(|_, tracked| {
+        tracked
+            .ended
+            .is_none_or(|ended| ended.elapsed() < RETENTION)
+    });
     setups
         .get(thread)
         .map_or(Value::Null, |tracked| tracked.snapshot.clone())

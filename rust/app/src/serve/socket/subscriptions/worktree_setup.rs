@@ -1,7 +1,9 @@
 //! `subscribeWorktreeSetup`: the thread's snapshot, or null, and each one after it.
 //! A slow client gets the newest one, as Node's one-slot mailbox does.
 
-use super::super::{Arc, READ_SCOPE, RpcId, Value, WebSocket, auth, json, reply_frame, scope_denied};
+use super::super::{
+    Arc, READ_SCOPE, RpcId, Value, WebSocket, auth, json, reply_frame, scope_denied,
+};
 use std::collections::BTreeMap;
 
 pub(super) struct Watch {

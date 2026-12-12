@@ -254,7 +254,6 @@
       "issues.comments",
       "issues.create",
       "issues.detail",
-      "issues.linkedThreads",
       "issues.list",
       "issues.react",
       "issues.setState",

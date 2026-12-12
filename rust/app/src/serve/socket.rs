@@ -2102,6 +2102,26 @@ async fn process(
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "issues.linkedThreads" {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, READ_SCOPE) {
+                            return scope_denied(&request_id, READ_SCOPE);
+                        }
+                        match crate::provider_jobs::issue_links::linked_threads(a.dir(), &payload) {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(_) => failure(
+                                &request_id,
+                                json!({"_tag":"IssueOperationError","operation":"linkedThreads",
+                                    "detail":"Could not load linked threads."}),
+                            ),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
                 } else if let Some(tag) = input["tag"]
                     .as_str()
                     .filter(|t| t.starts_with("sourceControl."))

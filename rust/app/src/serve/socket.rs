@@ -1639,6 +1639,7 @@ async fn process(
                             | "pullRequests.setReaction"
                             | "pullRequests.requestReviewers"
                             | "pullRequests.setLabels"
+                            | "pullRequests.generateReviewGuide"
                     );
                     tokio::task::spawn_blocking(move || {
                         let scope = if needs_operate {

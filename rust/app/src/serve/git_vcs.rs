@@ -26,6 +26,16 @@ pub(super) fn git_cmd_input(
     args: &[&str],
     input: Option<&[u8]>,
 ) -> std::result::Result<(i32, String, String), String> {
+    git_cmd_within(cwd, args, input, GIT_CMD_TIMEOUT)
+}
+
+/// `git` with its own deadline, for a fetch or checkout that may run for minutes.
+pub(super) fn git_cmd_within(
+    cwd: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+    timeout: Duration,
+) -> std::result::Result<(i32, String, String), String> {
     // A file, so that a large input cannot deadlock against the output pipes.
     let input = match input {
         None => Stdio::null(),
@@ -72,7 +82,7 @@ pub(super) fn git_cmd_input(
     };
     let out_thread = read_pipe(stdout_pipe);
     let err_thread = read_err(stderr_pipe);
-    let deadline = Instant::now() + GIT_CMD_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,

@@ -7,6 +7,7 @@
 mod acp_registry;
 mod antigravity;
 mod claude;
+pub(crate) use claude::has_managed_mcp_config;
 mod codex;
 mod codex_models;
 mod fx;

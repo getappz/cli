@@ -52,6 +52,7 @@ pub(crate) mod pull_request_list;
 pub(crate) mod pull_request_options;
 pub(crate) mod pull_request_merge;
 pub(crate) mod pull_request_read;
+pub(crate) mod pull_request_review_guide;
 pub(crate) mod pull_request_respond;
 pub(crate) mod pull_request_review;
 pub(crate) mod pull_request_update;

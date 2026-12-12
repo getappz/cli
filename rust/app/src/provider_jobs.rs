@@ -33,6 +33,7 @@ mod merge_back;
 pub(crate) mod organize;
 mod projection;
 pub(crate) mod pull_request_links;
+pub(crate) mod review_guide;
 mod run_output;
 pub(crate) use run_output::submit_output;
 pub(crate) mod approvals;

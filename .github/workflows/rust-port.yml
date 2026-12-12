@@ -10,6 +10,8 @@ on:
       - ".github/workflows/rust-port.yml"
       # Read by a Rust test that checks its copy of the T3 tool names.
       - "packages/shared/src/t3McpToolPresentation.ts"
+      # Compiled into the Rust server.
+      - "packages/issue-tracker-linear/src/server/LinearApi.graphql"
   push:
     branches: [migration/t3-cli-rust]
     paths: *paths

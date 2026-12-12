@@ -18,8 +18,7 @@ struct Project {
 /// A GraphQL query on one host; the error is the wire error it becomes.
 type Query<'a> = dyn Fn(&str, &str, Value) -> Result<Value, Value> + Sync + 'a;
 
-fn projects(dir: &Path, input: &Value) -> rusqlite::Result<Vec<Project>> {
-    let db = rusqlite::Connection::open(dir.join("statev2.sqlite"))?;
+fn projects(db: &rusqlite::Connection, input: &Value) -> rusqlite::Result<Vec<Project>> {
     let mut statement = db.prepare(
         "SELECT project_id,title,workspace_root FROM projection_projects
          WHERE deleted_at IS NULL ORDER BY created_at,project_id",
@@ -51,10 +50,13 @@ fn projects(dir: &Path, input: &Value) -> rusqlite::Result<Vec<Project>> {
 }
 
 pub(super) fn handle(dir: &Path, input: &Value) -> Result<Value, Value> {
-    let projects = projects(dir, input).map_err(|_| {
-        json!({"_tag":"IssueOperationError","operation":"listProjects",
-            "detail":"The project list could not be read."})
-    })?;
+    let projects = crate::serve::shell::open(dir)
+        .ok()
+        .and_then(|db| projects(&db, input).ok())
+        .ok_or_else(|| {
+            json!({"_tag":"IssueOperationError","operation":"listProjects",
+                "detail":"The project list could not be read."})
+        })?;
     Ok(list(&projects, input, &|host, query, variables| {
         pull_requests::github_token(dir, host)
             .and_then(|token| pull_requests::github_graphql(host, &token, query, variables))

@@ -1,7 +1,7 @@
 //! Node's `issue/IssueService.ts` for GitHub: which repositories a project's issues come from,
 //! which project reads a given issue, and the reads on it. No other tracker is served here.
 use crate::forge_urls::{self, Forge};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 use std::path::Path;
 
@@ -171,11 +171,16 @@ pub(crate) fn resolve(db: &Connection, args: &Value, project_id: &str) -> Result
                 .to_owned(),
         )
     })?;
-    let binding = projects(db)
+    let binding = db
+        .query_row(
+            "SELECT workspace_root FROM projection_projects
+             WHERE project_id=?1 AND deleted_at IS NULL",
+            [project_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
         .map_err(failed)?
-        .into_iter()
-        .find(|(id, _)| id == project_id)
-        .and_then(|(_, bindings)| bindings.into_iter().next())
+        .and_then(|root| project_bindings(&root).into_iter().next())
         .ok_or_else(|| {
             (
                 "IssueProjectNotFoundError",

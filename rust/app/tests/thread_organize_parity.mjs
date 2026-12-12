@@ -2049,6 +2049,81 @@ for (const [name, native] of [
   );
 }
 
+// Rust only: Node keeps agent MCP sessions in memory, so a fixture cannot bind one to a thread.
+NodeTest.test("rust create_threads", { skip: selected === "node" }, () =>
+  withServer(NodePath.resolve(binary), async ({ state, request }) => {
+    // The prompted thread must not reach a real provider.
+    await NodeFSP.writeFile(
+      NodePath.join(state, "settings.json"),
+      JSON.stringify({
+        providerInstances: {
+          codex: { driver: "codex", config: { binaryPath: NodePath.join(state, "no-codex") } },
+        },
+      }),
+    );
+    seedThread(state, "parent", { branch: "main" });
+    seedRun(state, "parent", "running", "parent");
+    const agent = await credential(state, "full-access", "parent");
+    {
+      using db = open(state);
+      db.exec(`UPDATE orchestration_v2_projection_runs
+        SET payload_json=json_set(payload_json,'$.rootNodeId','parent-root') WHERE run_id='parent'`);
+      db.exec(`UPDATE native_provider_jobs SET selection='{"instanceId":"codex","model":"gpt-5.4"}'
+        WHERE run_id='parent'`);
+    }
+    const caller = await client(request, agent);
+    const outside = await client(request, await credential(state, "full-access"));
+    const listed = async (who) => (await who.tools()).some(({ name }) => name === "create_threads");
+    NodeAssert.deepEqual([await listed(caller), await listed(outside)], [true, false]);
+
+    const create = (args) => caller.call(args, "create_threads");
+    const args = {
+      clientRequestId: "one",
+      threads: [{}, { title: "Named", runtimeMode: "approval-required" }, { prompt: "Go\nmore" }],
+    };
+    const first = await create(args);
+    NodeAssert.notEqual(first.isError, true, JSON.stringify(first));
+    const threads = first.structuredContent.threads;
+    NodeAssert.deepEqual(
+      threads.map(({ title, createdBy, creationSource, model }) => [
+        title,
+        createdBy,
+        creationSource,
+        model,
+      ]),
+      ["parent thread 1", "Named", "Go"].map((title) => [title, "agent", "mcp", "gpt-5.4"]),
+    );
+    NodeAssert.deepEqual([threads[0].runId, threads[0].status], [null, "idle"]);
+    NodeAssert.equal(typeof threads[2].runId, "string");
+    const replay = await create(args);
+    NodeAssert.deepEqual(
+      replay.structuredContent.threads.map(({ threadId, runId }) => [threadId, runId]),
+      threads.map(({ threadId, runId }) => [threadId, runId]),
+    );
+    const unknown = await create({ threads: [{ target: { providerInstanceId: "absent" } }] });
+    NodeAssert.equal(unknown.isError, true);
+    NodeAssert.match(JSON.stringify(unknown), /provider_unavailable/);
+
+    using db = open(state);
+    const rows = (sql) => db.prepare(sql).all();
+    NodeAssert.equal(
+      rows(`SELECT 1 FROM orchestration_v2_projection_turn_items
+        WHERE thread_id='parent' AND type='thread_created'`).length,
+      3,
+    );
+    NodeAssert.deepEqual(
+      rows(`SELECT runtime_mode,json_extract(payload_json,'$.branch') AS branch
+        FROM orchestration_v2_projection_threads WHERE thread_id LIKE 'thread:mcp:%'
+        ORDER BY thread_id`).map((row) => [row.runtime_mode, row.branch]),
+      [
+        ["full-access", "main"],
+        ["approval-required", "main"],
+        ["full-access", "main"],
+      ],
+    );
+  }),
+);
+
 NodeTest.test("Node and Rust decided alike", { skip: selected !== undefined }, () => {
   const node = outcomes.get("node");
   const rust = outcomes.get("rust");

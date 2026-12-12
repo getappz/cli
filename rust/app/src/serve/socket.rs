@@ -679,6 +679,25 @@ async fn process(
                     });
                     continue;
                 }
+                // A launch can spend a while fetching and checking out: the socket keeps reading
+                // frames and sending `subscribeWorktreeSetup` snapshots meanwhile.
+                if input["tag"] == "orchestration.launchThread" && pending.is_none() {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.clone();
+                    let payload = input["payload"].clone();
+                    let task = tokio::task::spawn_blocking(move || {
+                        Some(launch_thread(&a, &session, &request_id, &payload))
+                    });
+                    pending = Some(Pending {
+                        id: id.clone(),
+                        canceled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                        framed: true,
+                        task,
+                        span: std::mem::take(&mut rpc),
+                    });
+                    continue;
+                }
                 if let Some(tag @ ("peerLinks.threadHistoryPage" | "peerLinks.threadItem")) = input["tag"].as_str()
                     && pending.is_none()
                 {

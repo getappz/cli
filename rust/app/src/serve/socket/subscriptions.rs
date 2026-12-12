@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 mod desktop;
 mod relay;
 mod vcs;
+mod worktree_setup;
 pub(in crate::serve) use vcs::changed as repository_changed;
 
 #[derive(Clone, Copy)]
@@ -62,6 +63,7 @@ pub(super) struct Subscriptions {
     active: BTreeMap<RpcId, Subscription>,
     desktop: BTreeMap<RpcId, desktop::Subscription>,
     vcs: BTreeMap<RpcId, vcs::Watch>,
+    setups: BTreeMap<RpcId, worktree_setup::Watch>,
     relays: relay::Relays,
     finds: BTreeMap<RpcId, Find>,
     lifecycle: tokio::sync::watch::Receiver<Arc<Value>>,
@@ -77,6 +79,7 @@ impl Subscriptions {
             active: BTreeMap::new(),
             desktop: BTreeMap::new(),
             vcs: BTreeMap::new(),
+            setups: BTreeMap::new(),
             relays: relay::Relays::new(),
             finds: BTreeMap::new(),
             lifecycle: lifecycle.subscribe(),
@@ -88,6 +91,7 @@ impl Subscriptions {
         self.active.contains_key(id)
             || self.desktop.contains_key(id)
             || self.vcs.contains_key(id)
+            || self.setups.contains_key(id)
             || self.relays.contains(id)
             || self.finds.contains_key(id)
     }
@@ -183,6 +187,13 @@ impl Subscriptions {
             self.vcs.insert(id.clone(), watch);
             return true;
         }
+        if input["tag"] == "subscribeWorktreeSetup" {
+            let Some(watch) = worktree_setup::Watch::new(input) else {
+                return false;
+            };
+            self.setups.insert(id.clone(), watch);
+            return true;
+        }
         let changes = match input["payload"].get("changes") {
             None => false,
             Some(Value::Bool(changes)) => *changes,
@@ -219,7 +230,7 @@ impl Subscriptions {
                     after_sequence,
                 }
             }
-            Some("pullRequests.subscribeRefreshes" | "pullRequests.subscribeLinkedThreadRefreshes" | "subscribeWorktreeSetup") => Kind::Idle,
+            Some("pullRequests.subscribeRefreshes" | "pullRequests.subscribeLinkedThreadRefreshes") => Kind::Idle,
             _ => Kind::Runs { changes },
         };
         let thread_encoding = thread_detail::Encoding {
@@ -258,6 +269,9 @@ impl Subscriptions {
         if let Some(watch) = self.vcs.get_mut(id) {
             watch.ack();
         }
+        if let Some(watch) = self.setups.get_mut(id) {
+            watch.ack();
+        }
     }
 
     pub(super) fn has_threads(&self) -> bool {
@@ -275,6 +289,7 @@ impl Subscriptions {
     pub(super) fn needs_refresh(&self) -> bool {
         self.active.values().any(|stream| stream.dirty && !stream.waiting_for_ack)
             || self.vcs.values().any(vcs::Watch::is_new)
+            || self.setups.values().any(worktree_setup::Watch::is_new)
     }
 
     fn mark_lifecycle_dirty(&mut self) {
@@ -287,6 +302,7 @@ impl Subscriptions {
         if self.active.remove(id).is_none()
             && self.desktop.remove(id).is_none()
             && self.vcs.remove(id).is_none()
+            && self.setups.remove(id).is_none()
             && !self.relays.interrupt(id)
             && self.finds.remove(id).is_none()
         {
@@ -309,6 +325,9 @@ impl Subscriptions {
             return false;
         }
         if !vcs::update(&mut self.vcs, authority, sid, socket).await {
+            return false;
+        }
+        if !worktree_setup::update(&mut self.setups, authority, sid, socket).await {
             return false;
         }
         if self.active.is_empty() {
@@ -627,7 +646,7 @@ mod tests {
         ];
         for (idx, tag) in tags.iter().enumerate() {
             let id = RpcId::Text(format!("req-{idx}"));
-            let input = json!({ "tag": tag, "payload": { "cwd": "." } });
+            let input = json!({ "tag": tag, "payload": { "cwd": ".", "threadId": "thread" } });
             assert!(subs.start(&id, &input), "failed to start {tag}");
         }
         let thread_id = RpcId::Text("req-thread".to_owned());
@@ -636,7 +655,7 @@ mod tests {
             "payload": { "threadId": "thread-1", "afterSequence": null }
         });
         assert!(subs.start(&thread_id, &thread_input));
-        assert_eq!(subs.active.len() + subs.vcs.len(), 12);
+        assert_eq!(subs.active.len() + subs.vcs.len() + subs.setups.len(), 12);
     }
 
     #[tokio::test]

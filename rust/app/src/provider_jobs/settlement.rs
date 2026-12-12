@@ -108,6 +108,7 @@ pub(crate) fn dispatch(
                 }
             }
         }
+        super::link_request::close_pending(&tx, thread_id, &at)?;
         "thread.settled"
     } else {
         if input["reason"] != "user" {

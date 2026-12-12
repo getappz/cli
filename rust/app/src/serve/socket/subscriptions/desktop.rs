@@ -16,9 +16,11 @@ enum Kind {
     Handoff(Arc<crate::codex_managed::signin::Handoff>),
     ProviderInstall(String),
     Clones,
+    DatabaseStorage,
     Device,
     Discovery(Vec<url::Url>),
     Preview,
+    StorageCleanupReport,
     Terminal,
     TerminalOutput(&'static str),
 }
@@ -48,7 +50,9 @@ impl Kind {
             Self::ProviderInstall(instance) => Some(
                 super::super::provider_install::watch(authority, instance)?,
             ),
-            Self::Clones => Some(json!([])),
+            Self::Clones => Some(json!(crate::serve::project_clones::list(authority.dir()))),
+            // A failed inspection keeps the last value, as Node's does.
+            Self::DatabaseStorage => crate::serve::database_storage::status(authority.dir()).ok(),
             Self::Device => Some(json!({
                 "hostStatus":"disabled", "hostStatuses":{}, "hosts":[], "devices":[],
                 "sessions":[], "onboardingCompleted":false, "agentAccessEnabled":false,
@@ -58,6 +62,7 @@ impl Kind {
                 let owners = authority.terminals.owners();
                 Some(json!(discover(urls, &owners)))
             }
+            Self::StorageCleanupReport => Some(crate::serve::storage_cleanup::latest()),
             Self::Terminal => Some(json!({
                 "type":"snapshot", "terminals":authority.terminals.summaries(), "managerId":authority.terminals.id
             })),
@@ -88,6 +93,7 @@ impl Subscription {
                 super::super::provider_install::instance_id(input["payload"].get("instanceId")?)?.to_owned(),
             ),
             "subscribeProjectClones" => Kind::Clones,
+            "server.getDatabaseStorage" => Kind::DatabaseStorage,
             "subscribeDeviceState" => Kind::Device,
             "subscribeDiscoveredLocalServers" => {
                 let urls = match payload.get("configuredUrls") {
@@ -104,6 +110,7 @@ impl Subscription {
             }
             "subscribePreviewEvents" => Kind::Preview,
             "subscribeTerminalMetadata" => Kind::Terminal,
+            "server.getStorageCleanupReport" => Kind::StorageCleanupReport,
             _ => return None,
         };
         // Subscribed here, so no change between this request and the next frame is missed.
@@ -258,7 +265,7 @@ pub(super) async fn update(
     let now = Instant::now();
     for (id, stream) in streams.iter_mut() {
         let ready = !stream.waiting_for_ack && now >= stream.next_scan;
-        if ready && matches!(stream.kind, Kind::Discovery(_)) {
+        if ready && matches!(stream.kind, Kind::Discovery(_) | Kind::DatabaseStorage) {
             stream.next_scan = now + Duration::from_secs(5);
         }
         requests.push((
@@ -269,8 +276,11 @@ pub(super) async fn update(
                     || matches!(
                         stream.kind,
                         Kind::Auth
+                            | Kind::Clones
+                            | Kind::DatabaseStorage
                             | Kind::Discovery(_)
                             | Kind::Terminal
+                            | Kind::StorageCleanupReport
                             | Kind::ProviderAuth(_)
                             | Kind::Handoff(_)
                             | Kind::ProviderInstall(_)

@@ -1545,11 +1545,12 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     let denied: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(denied["exit"]["_tag"], "Failure");
     assert!(provider.accept().is_err());
-    for tag in ["server.updateServer", "server.updateServerWithProgress"] {
+    for tag in ["server.updateServer", "server.updateServerWithProgress", "server.commitDesktopUpdate"] {
         ws.send(update_request("update-denied", tag, version, true)).unwrap();
         let denied: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
         assert_eq!(denied["requestId"], "update-denied");
-        assert_eq!(denied["exit"]["cause"][0]["error"]["requiredScope"], "environment:maintain");
+        assert_eq!(denied["exit"]["cause"][0]["error"]["requiredScope"], "orchestration:operate");
+        assert_eq!(denied["exit"]["cause"][0]["error"]["requiredPermission"], "environment:maintain");
     }
     db.execute(
         "UPDATE auth_sessions SET scopes='[\"settings:write\"]' WHERE session_id=?1",
@@ -2095,4 +2096,88 @@ fn runs_automations_when_their_hook_url_is_called() {
     // Nothing the reader asked for changed the token: the URL it would have rotated still works.
     let (status, ..) = call(&fresh, Some(&sign("s3cret", body)), body);
     assert_eq!(status, 202);
+}
+
+/// Settings' Reclaim stops a service-managed server, and the next start repairs the database.
+#[test]
+fn reclaims_database_space_across_a_restart() {
+    use tungstenite::connect;
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("home");
+    let state = base.join("userdata");
+    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = reservation.local_addr().unwrap().port();
+    drop(reservation);
+    let serve = || {
+        let _ = fs::remove_file(state.join("server-runtime.json"));
+        let server = Server(
+            Command::new(env!("CARGO_BIN_EXE_appz-code"))
+                .args(["serve", "--port", &port.to_string(), "--base-dir"])
+                .arg(&base)
+                .args(["--host", "127.0.0.1", "--no-browser"])
+                .env("PATH", "")
+                .env("T3CODE_HOME", &base)
+                .env("HOME", &base)
+                .env("USERPROFILE", &base)
+                .env("T3CODE_NATIVE_SERVICE_LAUNCHER", "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let end = Instant::now() + Duration::from_secs(60);
+        while !state.join("server-runtime.json").exists() {
+            assert!(Instant::now() < end, "server failed to publish readiness");
+            thread::sleep(Duration::from_millis(30));
+        }
+        server
+    };
+    let socket = || -> Socket {
+        let issued = Command::new(env!("CARGO_BIN_EXE_appz-code"))
+            .args(["auth", "session", "issue", "--token-only", "--base-dir"])
+            .arg(&base)
+            .args(["--scope", "orchestration:read", "--scope", "environment:maintain"])
+            .env("PATH", "")
+            .env("HOME", &base)
+            .env("USERPROFILE", &base)
+            .output()
+            .unwrap();
+        assert!(issued.status.success(), "{}", String::from_utf8_lossy(&issued.stderr));
+        let token = std::str::from_utf8(&issued.stdout).unwrap().trim().to_owned();
+        let (status, _, ticket) = auth_request(port, "/api/auth/websocket-ticket/rpc", "POST", &format!("Authorization: Bearer {token}\r\n"), "");
+        assert_eq!(status, 200, "{ticket}");
+        let url = format!("ws://127.0.0.1:{port}/ws?orchestrationProtocol=2&wsTicket={}", ticket["ticket"].as_str().unwrap());
+        let (ws, _) = connect(url).unwrap();
+        if let tungstenite::stream::MaybeTlsStream::Plain(stream) = ws.get_ref() {
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        }
+        ws
+    };
+    let storage = |ws: &mut Socket| {
+        rpc(ws, "storage", "server.getDatabaseStorage", serde_json::json!({}))["values"][0].clone()
+    };
+
+    // A database from before incremental auto_vacuum.
+    drop(serve());
+    let db = rusqlite::Connection::open(state.join("statev2.sqlite")).unwrap();
+    db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA auto_vacuum=NONE; VACUUM; PRAGMA journal_mode=WAL").unwrap();
+    drop(db);
+
+    let mut server = serve();
+    let mut ws = socket();
+    let before = storage(&mut ws);
+    assert_eq!((before["incrementalVacuumEnabled"].as_bool(), before["canReclaim"].as_bool()), (Some(false), Some(true)), "{before}");
+    let reply = rpc(&mut ws, "reclaim", "server.reclaimDatabaseSpace", serde_json::json!({}));
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let end = Instant::now() + Duration::from_secs(20);
+    while server.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end, "the server did not stop for the repair");
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    let _server = serve();
+    let after = storage(&mut socket());
+    assert_eq!(after["incrementalVacuumEnabled"], true, "{after}");
+    assert!(after["reclaimFailure"].is_null(), "{after}");
+    assert!(!state.join("reclaim-requested").exists());
 }

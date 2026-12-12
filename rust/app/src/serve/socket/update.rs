@@ -43,6 +43,13 @@ impl Update {
         {
             return Err(scope_denied(id, MAINTAIN));
         }
+        // Only a desktop-managed Node server commits app updates; this server is never one.
+        if request["tag"] == "server.commitDesktopUpdate" {
+            return Err(rejected(
+                id,
+                "This server cannot commit a desktop app update.",
+            ));
+        }
         let input: Input = serde_json::from_value(request["payload"].clone())
             .map_err(|_| rejected(id, "Invalid server update request."))?;
         let state_dir = authority.dir().to_owned();

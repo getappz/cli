@@ -1,11 +1,13 @@
 import * as NodeAssert from "node:assert/strict";
 import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodeEvents from "node:events";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
 import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeURL from "node:url";
 
@@ -28,6 +30,7 @@ NodeAssert.ok(
     "access-denied",
     "script-denied",
     "reset-file",
+    "storage-cleanup",
     "labs",
     "settings-panels",
     "background-activity",
@@ -35,7 +38,9 @@ NodeAssert.ok(
     "model-preferences",
     "text-generators",
     "offered-source-control-providers",
+    "database-storage",
     "keybindings",
+    "triage",
   ].includes(scenario),
 );
 const repo = NodeURL.fileURLToPath(new URL("../../../", import.meta.url));
@@ -80,6 +85,39 @@ process.exitCode = reply[0];
   const key = Object.keys(env).find((name) => name.toUpperCase() === "PATH") ?? "PATH";
   env[key] = `${bin}${NodePath.delimiter}${env[key] ?? ""}`;
 }
+// A local repository stands in for GitHub, with fixed dates so both servers see one commit.
+async function redirectSource(env) {
+  const source = NodePath.join(base, "upstream");
+  const identity = {
+    ...process.env,
+    GIT_AUTHOR_NAME: "Fixture",
+    GIT_AUTHOR_EMAIL: "fixture@example.test",
+    GIT_AUTHOR_DATE: "2000-01-01T00:00:00Z",
+    GIT_COMMITTER_NAME: "Fixture",
+    GIT_COMMITTER_EMAIL: "fixture@example.test",
+    GIT_COMMITTER_DATE: "2000-01-01T00:00:00Z",
+  };
+  const run = (...command) =>
+    NodeChildProcess.execFileSync("git", command, {
+      cwd: source,
+      env: identity,
+      windowsHide: true,
+    });
+  const { version } = JSON.parse(
+    await NodeFSP.readFile(NodePath.join(repo, "apps/server/package.json"), "utf8"),
+  );
+  await NodeFSP.mkdir(source);
+  run("init", "--quiet", "--initial-branch=main");
+  run("commit", "--quiet", "--allow-empty", "--no-gpg-sign", "-m", "Release");
+  run("tag", "--no-sign", "-a", `v${version}`, "-m", "Release");
+  run("config", "uploadpack.allowAnySHA1InWant", "true");
+  run("config", "uploadpack.allowFilter", "true");
+  Object.assign(env, {
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: `url.${NodeURL.pathToFileURL(source).href}.insteadOf`,
+    GIT_CONFIG_VALUE_0: "https://github.com/pingdotgg/t3code",
+  });
+}
 try {
   const portReservation = NodeNet.createServer().listen(0, "127.0.0.1");
   await NodeEvents.once(portReservation, "listening");
@@ -95,8 +133,11 @@ try {
     T3CODE_NATIVE_SERVICE_LAUNCHER: "1",
   };
   delete env.VITE_DEV_SERVER_URL;
+  // As run by hand: nothing would start the server again after a reclaim stopped it.
+  if (scenario === "database-storage") delete env.T3CODE_NATIVE_SERVICE_LAUNCHER;
   await NodeFSP.mkdir(NodePath.join(base, "userdata"));
   if (scenario === "server-checks") await installFakeNpm(env);
+  if (scenario === "triage") await redirectSource(env);
   if (scenario === "corrupt-file") await NodeFSP.writeFile(settingsPath, "[]\n");
   const flags = [
     "serve",
@@ -151,6 +192,9 @@ try {
   ) {
     pair.push("--scope", "providers:manage");
   }
+  if (scenario === "database-storage") pair.push("--scope", "environment:maintain");
+  if (scenario === "triage") pair.push("--scope", "orchestration:operate");
+  if (scenario === "server-checks") pair.push("--scope", "environment:maintain");
   const pairing = NodeChildProcess.execFileSync(
     binary ?? process.execPath,
     binary ? pair : [original, ...pair],
@@ -201,11 +245,45 @@ try {
     throw new Error(`${tag} did not reply`);
   }
 
+  // The first value a stream settles on; Node emits null until its first inspection.
+  async function firstValue(tag) {
+    const id = String(++request);
+    const messages = NodeEvents.on(socket, "message", { signal: AbortSignal.timeout(15_000) });
+    socket.send(JSON.stringify({ _tag: "Request", id, tag, headers: [], payload: {} }));
+    for await (const [event] of messages) {
+      const frame = JSON.parse(event.data);
+      if (frame._tag === "Ping") socket.send(JSON.stringify({ _tag: "Pong" }));
+      if (frame.requestId !== id) continue;
+      NodeAssert.equal(frame._tag, "Chunk", event.data);
+      socket.send(JSON.stringify({ _tag: "Ack", requestId: id }));
+      const value = frame.values.find((value) => value !== null);
+      if (value !== undefined) return value;
+    }
+    throw new Error(`${tag} sent no value`);
+  }
+
   const read = (keys) => rpc("server.getSettings", {}, keys);
   const update = (patch, keys = Object.keys(patch)) =>
     rpc("server.updateSettings", { patch }, keys);
   let result;
-  if (scenario === "defaults") {
+  if (scenario === "database-storage") {
+    const environment = await fetch(`${origin}/.well-known/t3/environment`);
+    NodeAssert.equal((await environment.json()).capabilities.databaseStorage, true);
+    // Sizes and the launcher differ by server, so compare their shape.
+    const status = await firstValue("server.getDatabaseStorage");
+    NodeAssert.ok(status.databaseBytes > status.reclaimableBytes, JSON.stringify(status));
+    NodeAssert.match(status.compactCommand, / doctor "?--base-dir"? /);
+    const {
+      databaseBytes: _bytes,
+      reclaimableBytes: _free,
+      compactCommand: _command,
+      ...rest
+    } = status;
+    const refused = await rpc("server.reclaimDatabaseSpace", {});
+    const { reason, ...error } = refused.cause[0].error;
+    NodeAssert.match(reason, /^Stop .+ on this machine, then run: .+ doctor /);
+    result = { keys: Object.keys(status).sort(), ...rest, refused: error };
+  } else if (scenario === "defaults") {
     result = await read();
   } else if (scenario === "config-settings") {
     const config = await rpc("server.getConfig", {}, ["settings"]);
@@ -329,6 +407,147 @@ try {
     await update({ ghqCloneLayout: true });
     await update({ ghqCloneLayout: false });
     result = JSON.parse(await NodeFSP.readFile(settingsPath, "utf8"));
+  } else if (scenario === "storage-cleanup") {
+    // The report stream's value once it satisfies `done`.
+    const reportWhen = async (done) => {
+      const id = String(++request);
+      const tag = "server.getStorageCleanupReport";
+      const messages = NodeEvents.on(socket, "message", { signal: AbortSignal.timeout(30_000) });
+      socket.send(JSON.stringify({ _tag: "Request", id, tag, headers: [], payload: {} }));
+      for await (const [event] of messages) {
+        const frame = JSON.parse(event.data);
+        if (frame._tag === "Ping") socket.send(JSON.stringify({ _tag: "Pong" }));
+        if (frame.requestId !== id) continue;
+        NodeAssert.equal(frame._tag, "Chunk", event.data);
+        socket.send(JSON.stringify({ _tag: "Ack", requestId: id }));
+        const value = frame.values.find(done);
+        if (value === undefined) continue;
+        socket.send(JSON.stringify({ _tag: "Interrupt", requestId: id }));
+        return value;
+      }
+      throw new Error(`${tag} sent no value`);
+    };
+    const timeless = ({ startedAt, finishedAt, ...report }) => {
+      NodeAssert.ok(Date.parse(startedAt) <= Date.parse(finishedAt));
+      return report;
+    };
+    const rules = { browserArtifactsAfterDays: 7, logsAfterDays: 7 };
+    await update({ storageCleanup: rules }, []);
+    // Changing a rule sweeps by itself; waiting for it keeps the manual run alone with the files.
+    const swept = await reportWhen((report) => report?.entries.length === 2);
+    const state = NodePath.join(base, "userdata");
+    const expired = new Date(Date.now() - 30 * 86_400_000);
+    const files = [
+      ["browser-artifacts/old.webm", expired],
+      ["browser-artifacts/new.webm", new Date()],
+      ["browser-artifacts/nested/old.webm", expired],
+      ["logs/fixture.log", expired],
+      ["logs/fixture.log.1", expired],
+      ["logs/fixture.ndjson.2", new Date()],
+      ["logs/provider/events.fixture.log.3", expired],
+    ];
+    for (const [name, modified] of files) {
+      const file = NodePath.join(state, name);
+      await NodeFSP.mkdir(NodePath.dirname(file), { recursive: true });
+      await NodeFSP.writeFile(file, "1234");
+      await NodeFSP.utimes(file, modified, modified);
+    }
+    // A deleted thread's checkpoint refs leave the repository; a live thread's stay.
+    const repository = NodePath.join(base, "repository");
+    const git = (...args) =>
+      NodeChildProcess.execFileSync("git", args, { cwd: repository, encoding: "utf8" });
+    NodeChildProcess.execFileSync("git", ["init", "-q", repository]);
+    const identity = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"];
+    git(...identity, "commit", "-q", "--allow-empty", "-m", "base");
+    const ref = (name) => Buffer.from(name).toString("base64url");
+    const scopeKey = NodeCrypto.createHash("sha256").update("scope:gone").digest("hex");
+    for (const name of [
+      `refs/t3/checkpoints/${ref("gone")}/turn/1`,
+      `refs/t3/orchestration-v2/checkpoints/${ref(scopeKey.slice(0, 32))}/ordinal/1`,
+      `refs/t3/checkpoints/${ref("live")}/turn/1`,
+    ])
+      git("update-ref", name, "HEAD");
+    const database = new NodeSqlite.DatabaseSync(NodePath.join(state, "statev2.sqlite"), {
+      timeout: 5000,
+    });
+    const insert = (table, values) => {
+      for (const column of database.prepare(`PRAGMA table_info(${table})`).all()) {
+        if (column.name in values || !column.notnull || column.dflt_value !== null) continue;
+        values[column.name] = /INT/i.test(column.type)
+          ? 0
+          : column.name.endsWith("_json")
+            ? "{}"
+            : "2026-01-01T00:00:00.000Z";
+      }
+      const names = Object.keys(values);
+      database
+        .prepare(`INSERT INTO ${table} (${names}) VALUES (${names.map(() => "?")})`)
+        .run(...Object.values(values));
+    };
+    const project_id = "fixture-project";
+    insert("projection_projects", { project_id, workspace_root: repository });
+    for (const [thread_id, deleted_at] of [
+      ["gone", "2026-01-01T00:00:00.000Z"],
+      ["live", null],
+    ])
+      insert("orchestration_v2_projection_threads", { thread_id, project_id, deleted_at });
+    insert("orchestration_v2_projection_checkpoint_scopes", {
+      scope_id: "scope:gone",
+      thread_id: "gone",
+    });
+    database.close();
+    const run = await rpc("server.runStorageCleanup", {});
+    NodeAssert.equal(run._tag, "Success", JSON.stringify(run));
+    const latest = await reportWhen((report) => report?.trigger === "manual");
+    NodeAssert.deepEqual(latest, run.value);
+    const remaining = [];
+    for (const [name] of files) {
+      const stat = await NodeFSP.stat(NodePath.join(state, name)).catch(() => null);
+      if (stat) remaining.push(name);
+    }
+    const refs = git("for-each-ref", "--format=%(refname)", "refs/t3").trim().split("\n");
+    NodeAssert.deepEqual(refs, [`refs/t3/checkpoints/${ref("live")}/turn/1`]);
+    result = { automatic: timeless(swept), manual: timeless(run.value), remaining, refs };
+  } else if (scenario === "triage") {
+    const client = {
+      label: "Parity",
+      appVersion: "1.2.3",
+      os: "TestOS",
+      browser: "TestBrowser",
+      webDeployment: "hosted",
+    };
+    const triageDir = NodePath.join(base, "userdata", "triage");
+    const prepare = async () => {
+      const before = await NodeFSP.readdir(triageDir).catch(() => []);
+      const exit = await rpc("server.prepareTriage", { client });
+      NodeAssert.equal(exit._tag, "Success", JSON.stringify(exit));
+      const [session] = (await NodeFSP.readdir(triageDir)).filter((name) => !before.includes(name));
+      const read = (name) => NodeFSP.readFile(NodePath.join(triageDir, session, name), "utf8");
+      // What differs by run or by runtime: times, the pid and the line naming the runtime.
+      const timeless = (text) =>
+        text
+          .replaceAll(session, "<SESSION>")
+          .replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z/g, "<AT>")
+          .replace(/pid \d+/g, "pid <PID>")
+          .replace(/^- (Node: .*|Runtime: .*)$/m, "- <RUNTIME>")
+          .replaceAll(JSON.stringify(encodeURI(base)).slice(1, -1), "<ENCODED_BASE>")
+          .replaceAll(encodeURI(base), "<ENCODED_BASE>");
+      return {
+        prompt: timeless(exit.value.prompt),
+        context: timeless(await read("context.md")),
+        // The body is each server's own copy of the playbook, and the Rust one is newer.
+        playbook: timeless(await read("triage-playbook.md")).split("\n---\n")[0],
+      };
+    };
+    const first = await prepare();
+    const sourceDir = NodePath.join(base, "source");
+    const deadline = Date.now() + 30_000;
+    while ((await NodeFSP.readdir(sourceDir)).length === 0) {
+      NodeAssert.ok(Date.now() < deadline, "the source clone did not appear");
+      await NodeTimersPromises.setTimeout(100);
+    }
+    const second = await prepare();
+    result = { first, second, cloned: await NodeFSP.readdir(sourceDir) };
   } else if (scenario === "project-preferences") {
     const keys = [
       "enableAgentBrowserAccess",
@@ -513,6 +732,7 @@ try {
       scheme: await check("traces", "ftp://127.0.0.1/"),
       signal: await check("events", `${modelOrigin}/ok`),
       requests,
+      commitDesktop: await outcome("server.commitDesktopUpdate", { requestId: "request-1" }),
     };
   } else if (scenario === "labs" || scenario === "settings-panels") {
     const patch =

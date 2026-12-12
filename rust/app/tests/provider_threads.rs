@@ -2081,7 +2081,8 @@ fn settling_runs_the_saved_project_script_in_the_worktree_without_node() {
         format!(r#"test -f worktree-marker && test -f "$T3CODE_PROJECT_ROOT/project-marker" && test "$PWD" -ef "$T3CODE_WORKTREE_PATH" && echo {message}"#)
     };
     let wait_for_script = |message: &str, expected_count: usize| {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        // A cold PowerShell on a loaded runner can sit on its CLIXML progress header for over 15s.
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let output: Vec<_> = fs::read_dir(&logs).into_iter().flatten().map(|entry| {
                 fs::read_to_string(entry.unwrap().path()).unwrap()

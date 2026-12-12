@@ -301,6 +301,45 @@ const stopMediaStream = (stream: MediaStream | null): void => {
   for (const track of stream?.getTracks() ?? []) track.stop();
 };
 
+async function capturePreviewFrames(
+  capture: () => Promise<ArrayBuffer>,
+  frameRate: number,
+): Promise<MediaStream> {
+  const canvas = document.createElement("canvas");
+  const context = canvas.getContext("2d", { alpha: false });
+  if (!context) throw new Error("Preview recording cannot create a canvas.");
+  const readImage = async () =>
+    createImageBitmap(new Blob([await capture()], { type: "image/jpeg" }));
+  const draw = async () => {
+    const image = await readImage();
+    try {
+      context.drawImage(image, 0, 0, canvas.width, canvas.height);
+    } finally {
+      image.close();
+    }
+  };
+  const first = await readImage();
+  try {
+    canvas.width = first.width;
+    canvas.height = first.height;
+    context.drawImage(first, 0, 0);
+  } finally {
+    first.close();
+  }
+  const stream = canvas.captureStream(frameRate);
+  const track = stream.getVideoTracks()[0];
+  if (!track) throw new Error("Preview recording cannot create a video track.");
+  const next = () => {
+    if (track.readyState !== "live") return;
+    void draw().then(
+      () => window.setTimeout(next, 1000 / frameRate),
+      () => track.stop(),
+    );
+  };
+  window.setTimeout(next, 1000 / frameRate);
+  return stream;
+}
+
 interface PendingTabMediaCapture {
   readonly start: () => void;
 }
@@ -577,6 +616,26 @@ export async function startBrowserRecording(
       }
       startingLifecycle.grantStarted = true;
       await throwIfStartupCancelled();
+      const captureFrame = bridge.recording.captureFrame;
+      if (captureFrame) {
+        let stream: MediaStream;
+        try {
+          stream = await capturePreviewFrames(() => captureFrame(tabId), frameRate);
+        } catch (cause) {
+          if (!isRecordingStarting(recording))
+            throw recordingStartupCancelledError(recording, cause);
+          clearActiveRecording(recording);
+          throw new BrowserRecordingOperationError({
+            operation: "capture-media-stream",
+            tabId,
+            cause,
+          });
+        }
+        if (activeRecordings.get(tabId) !== recording) stopMediaStream(stream);
+        await throwIfStartupCancelled();
+        recording.stream = stream;
+        return stream;
+      }
       const capture = prepareTabMediaCapture(tabId, frameRate);
       try {
         await bridge.recording.startScreencast(tabId);

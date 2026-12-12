@@ -22,6 +22,7 @@ mod environment;
 mod links;
 mod mcp_servers;
 pub(crate) mod link_origin;
+mod preview_tabs;
 mod pull_requests;
 mod queue;
 mod search;
@@ -71,6 +72,7 @@ const TOOLS: &[(&str, &str)] = &[
 ];
 fn tool_schema(name: &str) -> Value {
     if pull_requests::serves(name) {return pull_requests::schema(name)}
+    if preview_tabs::serves(name) {return preview_tabs::schema(name)}
     if matches!(name,"schedule_task"|"list_scheduled_tasks"|"delete_scheduled_task"|"run_scheduled_task_now") {return crate::serve::scheduled_tasks::mcp::schema(name)}
     let integer = json!({"type":"integer"});
     let string = json!({"type":"string"});
@@ -399,8 +401,8 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
         "ping" => json!({}),
         "tools/list" => {
             let links_on = crate::environment_cli::enabled(dir);
-            json!({"tools":TOOLS.iter().chain(pull_requests::TOOLS).filter(|(name,_)|
-                (!matches!(*name, "t3_submit_output" | "t3_worktree_status" | "html_render")
+            json!({"tools":TOOLS.iter().chain(pull_requests::TOOLS).chain(preview_tabs::TOOLS).filter(|(name,_)|
+                (!(matches!(*name, "t3_submit_output" | "t3_worktree_status" | "html_render") || preview_tabs::serves(name))
                     || principal.thread_id.is_some())
                     && (links_on || !links::TOOLS.contains(name))
                     && crate::environment_cli::allowed_tool(&principal,name,&json!({}))
@@ -408,8 +410,10 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
         }
         "tools/call" => {
             let tool = params["name"].as_str().unwrap_or("").to_owned();
-            // Node does not register a thread's own status for a client outside a thread.
-            if (!TOOLS.iter().any(|(name, _)| *name == tool) && !pull_requests::serves(&tool))
+            // Node hides these from a client outside a thread, so it cannot find them, and does
+            // not register a thread's own status for such a client.
+            if (!TOOLS.iter().any(|(name, _)| *name == tool) && !pull_requests::serves(&tool)
+                && !(preview_tabs::serves(&tool) && principal.thread_id.is_some()))
                 || (links::TOOLS.contains(&tool.as_str()) && !crate::environment_cli::enabled(dir))
                 || (tool == "t3_worktree_status" && principal.thread_id.is_none())
             {
@@ -423,6 +427,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
             // This tool's refusals carry their own code.
             let plain = pull_requests::serves(&tool);
             let coded = plain
+                || preview_tabs::serves(&tool)
                 || matches!(
                     tool.as_str(),
                     "t3_thread_send_attachments"
@@ -501,6 +506,9 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                 if tool == "html_render" {
                     return html_render::call(&dir, &principal, &args)
                         .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
+                if preview_tabs::serves(&tool) {
+                    return preview_tabs::call(&authority, &principal, &tool, &args);
                 }
                 if pull_requests::serves(&tool) {
                     if !pull_requests::reads(&tool) && !principal.scopes.iter().any(|s| s == "orchestration:operate") {

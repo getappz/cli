@@ -352,7 +352,6 @@
       "read_issue",
       "read_pull_request_guide",
       "request_secret",
-      "send_to_user",
       "set_issue_state",
       "t3_pending_request",
       "t3_thread_handoff",

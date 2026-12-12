@@ -1334,6 +1334,11 @@ for (const [name, native] of [
       NodeAssert.equal(seen["configure set model"].result.ok, "sequence");
       NodeAssert.equal(seen["configure switch busy"].result.code, "invalid_request");
 
+      seen["send outside a thread"] = {
+        listed: (await full.tools()).some((listed) => listed.name === "send_to_user"),
+        result: outcome(await full.call({ message: "hi" }, "send_to_user")),
+      };
+
       if (!native) return;
       // Node binds a thread caller through its provider registry, so only Rust is driven here.
       const agent = await client(request, await credential(state, "full-access", "other"));
@@ -1342,6 +1347,18 @@ for (const [name, native] of [
         db.prepare("UPDATE native_provider_jobs SET selection=? WHERE run_id='other'").run(
           JSON.stringify({ instanceId: "codex", model: "gpt-5.4" }),
         );
+      }
+      const listed = (await agent.tools()).find((entry) => entry.name === "send_to_user");
+      NodeAssert.deepEqual(listed._meta, { "anthropic/alwaysLoad": true });
+      NodeAssert.deepEqual(listed.inputSchema.required, ["message"]);
+      const message = "**Draft**\n\n```sh\nls\n```";
+      const sent = await agent.call({ message }, "send_to_user");
+      NodeAssert.deepEqual(sent.structuredContent, {
+        sentMessage: message,
+        message: "Shown to the user. Don't repeat it.",
+      });
+      for (const bad of [{}, { message: "" }, { message: "x".repeat(4001) }]) {
+        NodeAssert.ok((await agent.call(bad, "send_to_user")).rpcError, JSON.stringify(bad));
       }
       const own = await agent.call({}, "t3_thread_configure");
       NodeAssert.equal(own.structuredContent.threadId, "other", JSON.stringify(own));
@@ -1365,6 +1382,8 @@ for (const [name, native] of [
       }
       const gone = await agent.call({ modelSelection: codex }, "t3_thread_configure");
       NodeAssert.equal(outcome(gone).code, "parent_not_active");
+      const unsent = await agent.call({ message: "late" }, "send_to_user");
+      NodeAssert.equal(outcome(unsent).code, "parent_not_active");
     }),
   );
 }

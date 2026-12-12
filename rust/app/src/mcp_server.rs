@@ -57,6 +57,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("t3_thread_configure", "Read a thread's provider, model, and modes, or set its provider, model, and options with `modelSelection`. Omit `threadId` for this thread. Permission modes stay. Values from `orchestrator_capabilities`."),
     ("t3_thread_update", "Rename a thread (`action:'rename'` with `title`) or regenerate its title. Omit `threadId` for this thread. Workspace and branch cannot change here."),
     ("t3_submit_output", "Submit JSON matching the output schema requested for your current run."),
+    ("send_to_user", "Show the user a Markdown message in this thread, exactly as written, before your turn ends. Use it for content the user must read in full mid-turn, such as a draft, a code block, or what a question you are about to ask refers to. Don't repeat it in your reply."),
     ("html_preview", "Check HTML before html_render. Returns PNG, contentHeight, and console output. Self-contained: inline <style> and <script>. Local images as absolute paths are inlined. Remote URLs load as-is. Theme and layout rules are in html_render."),
     ("html_render", "Show a finished HTML page (chart, diagram, mockup) inline in this thread, above your final reply. Do not announce or restate the page. Frame fits height to 20000px. On mobile, content past the given height scrolls. Frame width is reply width (728px desktop, about 360px phones), on the thread background. Leave html, body, and the outer element with no background color, no outer card, border, banner title, or side padding. This wins over any rule that sets a page background. T3 adds an overridable 8px html gutter for selection rings and shadows. Use fluid widths within it. A box that needs its own background gets 16px padding and var(--radius) corners. Give charts fixed pixel heights. Let content set the height. Do not use vh units or height:100% on html or body. Both are rejected or loop. Use theme CSS variables on :root, not fixed colors: --background, --foreground, --muted, --card, --popover, --secondary, --border, --ring, --primary, --accent, --destructive, --warning, --success, --info, --code-background (most have a matching -foreground; accent, destructive, and warning also have -surface), --chart-1 to --chart-6, --radius, --font-sans, --font-mono. The base sheet sets background, text, and font."),
     ("t3_attachment_prepare_upload", "Get an upload URL. POST the file's exact bytes to `uploadUrl` (else this server's `relativeUrl`), then send via `t3_thread_send_attachments` with the returned `attachmentId`."),
@@ -305,6 +306,10 @@ fn tool_schema(name: &str) -> Value {
             },"required":["name","appearance"]});
             props["appearance"] = json!({"type":"string","enum":["light","dark","system"]});
         }
+        "send_to_user" => {
+            props["message"] = json!({"type":"string","minLength":1,"maxLength":4000,"description":"Markdown, shown verbatim."});
+            required.push("message");
+        }
         "t3_submit_output" => {
             props["json"] = string.clone();
             required.push("json");
@@ -435,11 +440,18 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
         "tools/list" => {
             let links_on = crate::environment_cli::enabled(dir);
             json!({"tools":TOOLS.iter().chain(pull_requests::TOOLS).chain(preview_tabs::TOOLS).filter(|(name,_)|
-                (!(matches!(*name, "t3_submit_output" | "t3_worktree_status" | "html_render" | "html_preview") || preview_tabs::serves(name))
+                (!(matches!(*name, "t3_submit_output" | "t3_worktree_status" | "html_render" | "html_preview" | "send_to_user") || preview_tabs::serves(name))
                     || principal.thread_id.is_some())
                     && (links_on || !links::TOOLS.contains(name))
                     && crate::environment_cli::allowed_tool(&principal,name,&json!({}))
-            ).map(|(name,description)|json!({"name":name,"description":description,"inputSchema":tool_schema(name)})).collect::<Vec<_>>()})
+            ).map(|(name,description)|{
+                let mut tool = json!({"name":name,"description":description,"inputSchema":tool_schema(name)});
+                // Claude Code defers MCP tools behind ToolSearch; this one loads from the first request.
+                if *name == "send_to_user" {
+                    tool["_meta"] = json!({"anthropic/alwaysLoad":true});
+                }
+                tool
+            }).collect::<Vec<_>>()})
         }
         "tools/call" => {
             let tool = params["name"].as_str().unwrap_or("").to_owned();
@@ -448,7 +460,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
             if (!TOOLS.iter().any(|(name, _)| *name == tool) && !pull_requests::serves(&tool)
                 && !(preview_tabs::serves(&tool) && principal.thread_id.is_some()))
                 || (links::TOOLS.contains(&tool.as_str()) && !crate::environment_cli::enabled(dir))
-                || (tool == "t3_worktree_status" && principal.thread_id.is_none())
+                || (matches!(tool.as_str(), "t3_worktree_status" | "send_to_user") && principal.thread_id.is_none())
             {
                 return rpc_error(
                     id,
@@ -489,6 +501,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                         | "t3_workflow_stop"
                         | "t3_thread_configure"
                         | "t3_thread_update"
+                        | "send_to_user"
                 )
                 // A forwarded call's refusal keeps the code the linked environment gave it.
                 || args.get("environmentId").is_some_and(|v| !v.is_null());
@@ -544,6 +557,10 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                     let server = authority.clone();
                     let close = move |thread: &str| server.close_idle_terminals(thread);
                     return crate::provider_jobs::organize::mcp_call(&dir, &args, &principal, plan, close)
+                        .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
+                if tool == "send_to_user" {
+                    return configure::send_to_user(&dir, &principal, &args)
                         .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
                 }
                 if tool == "t3_thread_configure" {

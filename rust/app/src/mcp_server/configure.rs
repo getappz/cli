@@ -1,5 +1,5 @@
-//! Node's `t3_thread_configure` (read a thread's model and modes, or switch its model) and
-//! `t3_thread_update` (rename a thread).
+//! Node's `t3_thread_configure` (read a thread's model and modes, or switch its model),
+//! `t3_thread_update` (rename a thread) and `send_to_user`.
 use super::{
     access::{Failure, unavailable},
     link_origin,
@@ -282,6 +282,35 @@ pub(super) fn update(dir: &Path, principal: &McpPrincipal, args: &Value) -> Resu
         "linkedPullRequest": thread["linkedPullRequest"],
         "updatedAt": thread["updatedAt"],
     }))
+}
+
+/// `send_to_user`. Nothing is stored here: clients show the message from the provider's tool call.
+pub(super) fn send_to_user(
+    dir: &Path,
+    principal: &McpPrincipal,
+    args: &Value,
+) -> Result<Value, Failure> {
+    let message = args["message"]
+        .as_str()
+        .filter(|text| (1..=4000).contains(&text.encode_utf16().count()))
+        .ok_or(("invalid_params", "Invalid message".to_owned()))?;
+    if !principal
+        .scopes
+        .iter()
+        .any(|s| s == "orchestration:operate")
+    {
+        return Err(("capability_denied", super::READ_ONLY_ATTACHMENT.into()));
+    }
+    let db =
+        Connection::open_with_flags(dir.join("statev2.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|_| unavailable())?;
+    let id = principal.thread_id.as_deref().unwrap_or_default();
+    let caller = load(&db, id)?.ok_or((
+        "thread_not_found",
+        "The calling thread was not found.".to_owned(),
+    ))?;
+    owns_run(&db, principal, &caller)?;
+    Ok(json!({"sentMessage": message, "message": "Shown to the user. Don't repeat it."}))
 }
 
 pub(super) fn call(dir: &Path, principal: &McpPrincipal, args: &Value) -> Result<Value, Failure> {

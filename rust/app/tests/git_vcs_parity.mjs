@@ -9,7 +9,7 @@ import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeURL from "node:url";
 
 const args = process.argv.slice(2);
-const scenarios = ["vcs-init-refs", "vcs-status-review", "vcs-worktree"];
+const scenarios = ["vcs-init-refs", "vcs-status-review", "vcs-worktree", "git-stacked-commit"];
 if (args[0] === "--compare") {
   NodeAssert.default.ok(args[1], "pass the path to the Rust t3 binary");
   const selected = args.slice(2).length ? args.slice(2) : scenarios;
@@ -149,13 +149,17 @@ try {
   await NodeEvents.once(socket, "open", { signal: AbortSignal.timeout(5_000) });
 
   let request = 0;
-  async function rpc(tag, payload) {
+  async function rpc(tag, payload, chunks = []) {
     const id = String(++request);
     const replies = NodeEvents.on(socket, "message", { signal: AbortSignal.timeout(25_000) });
     socket.send(JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] }));
     for await (const [event] of replies) {
       const frame = JSON.parse(event.data);
       if (frame._tag === "Exit" && frame.requestId === id) return frame.exit;
+      if (frame._tag === "Chunk" && frame.requestId === id) {
+        chunks.push(...frame.values);
+        socket.send(JSON.stringify({ _tag: "Ack", requestId: id }));
+      }
       if (frame._tag === "Ping") socket.send(JSON.stringify({ _tag: "Pong" }));
     }
     throw new Error(`WebSocket closed before ${tag} replied`);
@@ -264,6 +268,40 @@ try {
       oldContents: contents.value.oldContents,
       newContents: contents.value.newContents,
     };
+  } else if (scenario === "git-stacked-commit") {
+    const git = (...args) =>
+      NodeChildProcess.execFileSync("git", args, {
+        cwd: repoDir,
+        encoding: "utf8",
+        windowsHide: true,
+      });
+    const run = async (extra) => {
+      const events = [];
+      const exit = await rpc(
+        "git.runStackedAction",
+        { actionId: "action-1", cwd: repoDir, action: "commit", ...extra },
+        events,
+      );
+      return { exit: exit._tag, error: exit.cause?.[0]?.error, events };
+    };
+    await NodeFSP.writeFile(NodePath.join(repoDir, "README.md"), "hello\nworld\n");
+    await NodeFSP.writeFile(NodePath.join(repoDir, "new.txt"), "new\n");
+    const commitMessage = "feat: add world\n\nWith a body.";
+    const created = await run({ commitMessage });
+    NodeAssert.default.equal(created.exit, "Success", JSON.stringify(created));
+    const empty = await run({ commitMessage });
+    const moved = await run({ commitMessage, expectedBranch: "elsewhere" });
+    NodeAssert.default.equal(moved.exit, "Failure", JSON.stringify(moved));
+    const sha = git("rev-parse", "HEAD").trim();
+    // Commit ids and each server's own temporary directory differ between the two runs.
+    const stable = (value) =>
+      JSON.parse(
+        JSON.stringify(value)
+          .replaceAll(JSON.stringify(repoDir).slice(1, -1), "<repo>")
+          .replaceAll(sha, "<sha>")
+          .replaceAll(sha.slice(0, 7), "<short>"),
+      );
+    output = stable({ created, empty, moved, log: git("log", "-1", "--format=%B") });
   } else if (scenario === "vcs-worktree") {
     const wt = await rpc("vcs.createWorktree", {
       cwd: repoDir,

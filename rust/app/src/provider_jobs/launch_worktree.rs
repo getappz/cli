@@ -1,4 +1,5 @@
 use super::*;
+use crate::worktree_setup;
 use std::process::{Command, Stdio};
 use std::io::{Read, Seek};
 use crate::serve::layout_commands::Asked;
@@ -218,6 +219,7 @@ fn base_commit(
     strategy: &Value,
     scheduled: bool,
     authorized: &dyn Fn() -> bool,
+    fetching: &dyn Fn(),
 ) -> Result<(String, Option<String>)> {
     let base = strategy["baseRef"]
         .as_str()
@@ -266,6 +268,7 @@ fn base_commit(
                 || tracking.is_some()
                 || revision(root, &format!("refs/remotes/{remote}/{branch}")).is_ok()
             {
+                fetching();
                 if let Some(fetched) = fetch_base(root, remote, branch, authorized)? {
                     return Ok(fetched);
                 }
@@ -319,12 +322,14 @@ pub(super) struct Checkout {
     branch: String,
     submodules: Option<String>,
     worktrees: Vec<Worktree>,
+    thread: String,
 }
 
 impl Checkout {
     pub(super) fn create(
         tx: &Transaction,
         dir: &Path,
+        thread: &str,
         project: &str,
         root: &Path,
         strategy: &Value,
@@ -357,21 +362,36 @@ impl Checkout {
             branch,
             submodules,
             worktrees: Vec::new(),
+            thread: thread.to_owned(),
         };
-        if let Some(plan) = task_folder::Plan::read(tx, project, &root, strategy)? {
-            plan.provision(tx, project, strategy, scheduled, authorized, &mut checkout)?;
-        } else {
-            let root =
-                checkpoint::root(&root)?.ok_or("Project workspace must be a Git checkout root")?;
-            checkout.add(
-                &root,
-                checkout.path.clone(),
-                strategy,
-                scheduled,
-                authorized,
-            )?;
-        }
+        worktree_setup::begin(
+            thread,
+            strategy["branch"].as_str(),
+            strategy["baseRef"].as_str(),
+            &["fetch", "checkout", "submodules", "setup-script", "agent"],
+        );
+        checkout
+            .fill(tx, project, &root, strategy, scheduled, authorized)
+            .inspect_err(|error| worktree_setup::finish(thread, "failed", Some(&error.to_string())))?;
+        worktree_setup::settle(thread, "submodules");
+        worktree_setup::prepared(thread, &checkout.branch, &checkout.path.to_string_lossy());
         Ok(checkout)
+    }
+
+    fn fill(
+        &mut self,
+        tx: &Transaction,
+        project: &str,
+        root: &Path,
+        strategy: &Value,
+        scheduled: bool,
+        authorized: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        if let Some(plan) = task_folder::Plan::read(tx, project, root, strategy)? {
+            return plan.provision(tx, project, strategy, scheduled, authorized, self);
+        }
+        let root = checkpoint::root(root)?.ok_or("Project workspace must be a Git checkout root")?;
+        self.add(&root, self.path.clone(), strategy, scheduled, authorized)
     }
 
     fn add(
@@ -382,8 +402,11 @@ impl Checkout {
         scheduled: bool,
         authorized: &dyn Fn() -> bool,
     ) -> Result<()> {
+        let fetching = || worktree_setup::stage(&self.thread, "fetch", "running", None);
         let (commit, remote_base) =
-            Worktree::resolve(root, &self.branch, strategy, scheduled, authorized)?;
+            Worktree::resolve(root, &self.branch, strategy, scheduled, authorized, &fetching)?;
+        worktree_setup::settle(&self.thread, "fetch");
+        worktree_setup::stage(&self.thread, "checkout", "running", None);
         self.worktrees.push(Worktree {
             root: root.to_owned(),
             path,
@@ -392,6 +415,7 @@ impl Checkout {
             added: false,
         });
         self.worktrees.last_mut().unwrap().provision(
+            &self.thread,
             remote_base.as_deref(),
             self.submodules.as_deref(),
             authorized,
@@ -412,6 +436,7 @@ impl Drop for Checkout {
         if self.container.is_none() {
             return;
         }
+        worktree_setup::finish(&self.thread, "failed", None);
         let mut clean = true;
         for checkout in self.worktrees.iter().rev() {
             clean &= checkout.cleanup();
@@ -440,6 +465,7 @@ impl Worktree {
         strategy: &Value,
         scheduled: bool,
         authorized: &dyn Fn() -> bool,
+        fetching: &dyn Fn(),
     ) -> Result<(String, Option<String>)> {
         git_project_value(root, &["check-ref-format", "--branch", branch])
             .ok()
@@ -448,11 +474,12 @@ impl Worktree {
         if revision(root, &format!("refs/heads/{branch}")).is_ok() {
             return Err(format!("Worktree branch {branch:?} already exists").into());
         }
-        base_commit(root, strategy, scheduled, authorized)
+        base_commit(root, strategy, scheduled, authorized, fetching)
     }
 
     fn provision(
         &mut self,
+        thread: &str,
         remote_base: Option<&str>,
         submodules: Option<&str>,
         authorized: &dyn Fn() -> bool,
@@ -494,11 +521,17 @@ impl Worktree {
             ],
         )
         .map_err(|_| "Could not record the thread worktree base")?;
-        self.update_submodules(submodules, authorized)
+        worktree_setup::settle(thread, "checkout");
+        self.update_submodules(thread, submodules, authorized)
     }
 
     /// `worktree add` leaves submodules empty, so they are filled the way the Node server does.
-    fn update_submodules(&self, setting: Option<&str>, authorized: &dyn Fn() -> bool) -> Result<()> {
+    fn update_submodules(
+        &self,
+        thread: &str,
+        setting: Option<&str>,
+        authorized: &dyn Fn() -> bool,
+    ) -> Result<()> {
         const MODES: [&str; 3] = ["recursive", "top-level", "none"];
         // HEAD, not the working tree: sparse patterns can leave .gitmodules and t3.json out.
         let Ok(listed) = git_project_value(&self.path, &["ls-tree", "HEAD", "--", ".gitmodules"])
@@ -518,8 +551,15 @@ impl Worktree {
                 .unwrap_or_else(|| "recursive".into()),
         };
         if mode == "none" {
+            let source = if setting.is_some_and(|mode| MODES.contains(&mode)) {
+                "disabled in settings"
+            } else {
+                "disabled in t3.json"
+            };
+            worktree_setup::stage(thread, "submodules", "skipped", Some(source));
             return Ok(());
         }
+        worktree_setup::stage(thread, "submodules", "running", None);
         let mut command = checkpoint::git(&self.path);
         command.args(["-c", "core.hooksPath=/dev/null", "submodule", "update", "--init"]);
         if mode == "recursive" {

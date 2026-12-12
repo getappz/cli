@@ -1975,6 +1975,155 @@ async function firstItem({ origin, request, cookie }, tag, payload) {
   }
 }
 
+for (const [name, native] of [
+  ["node", null],
+  ["rust", NodePath.resolve(binary)],
+]) {
+  if (selected && name !== selected) continue;
+  NodeTest.test(name + " thread transfer", () =>
+    withServer(native, async ({ state, request }) => {
+      const seen = outcomes.get(name) ?? {};
+      outcomes.set(name, seen);
+      seedThread(state, "origin");
+      seedRun(state, "origin", "completed");
+      seedThread(state, "other");
+      const full = await client(request, await credential(state, "full-access"));
+      const reader = await client(request, await credential(state, "read-only"));
+      const transfer = (args, caller = full) => caller.call(args, "t3_thread_transfer");
+      const run = { type: "run", runId: "origin-run" };
+      for (const [label, args, caller] of [
+        ["status of nothing", { action: "status", threadId: "origin" }],
+        ["status of unknown", { action: "status", threadId: "absent" }],
+        ["no thread", { action: "status" }],
+        ["read-only fork", { action: "fork", threadId: "origin" }, reader],
+        ["read-only status", { action: "status", threadId: "origin" }, reader],
+        ["merge without target", { action: "merge_back", threadId: "origin" }],
+        [
+          "merge of a stranger",
+          { action: "merge_back", threadId: "other", targetThreadId: "origin" },
+        ],
+      ]) {
+        seen["transfer " + label] = outcome(await transfer(args, caller));
+      }
+      const forked = await transfer({
+        action: "fork",
+        threadId: "origin",
+        sourcePoint: run,
+        title: "\n  Side road  \nsecond line",
+      });
+      NodeAssert.notEqual(forked.isError, true, JSON.stringify(forked));
+      const child = forked.structuredContent.targetThreadId;
+      const links = async (threadId) => {
+        const result = await transfer({ action: "status", threadId });
+        return result.structuredContent.transfers.map((entry) => [
+          entry.sourceThreadId === child ? "child" : entry.sourceThreadId,
+          entry.targetThreadId === child ? "child" : entry.targetThreadId,
+          entry.status,
+        ]);
+      };
+      {
+        using db = open(state);
+        const row = db
+          .prepare(
+            "SELECT title,payload_json FROM orchestration_v2_projection_threads WHERE thread_id=?",
+          )
+          .get(child);
+        const payload = JSON.parse(row.payload_json);
+        seen["transfer forked thread"] = [
+          row.title,
+          payload.createdBy,
+          payload.creationSource,
+          payload.lineage.parentThreadId,
+          payload.lineage.relationshipToParent,
+        ];
+      }
+      seen["transfer after fork"] = await links("origin");
+      const back = { action: "merge_back", threadId: child, targetThreadId: "origin" };
+      seen["transfer merge with no run"] = outcome(await transfer(back));
+      seedRun(state, child, "completed", "child-run");
+      seen["transfer merge of latest without checkpoint"] = outcome(await transfer(back));
+      const childRun = { type: "run", runId: "child-run" };
+      seen["transfer merge"] = outcome(await transfer({ ...back, sourcePoint: childRun }));
+      seen["transfer after merge"] = await links("origin");
+    }),
+  );
+}
+
+// Rust only: Node keeps agent MCP sessions in memory, so a fixture cannot bind one to a thread.
+NodeTest.test("rust create_threads", { skip: selected === "node" }, () =>
+  withServer(NodePath.resolve(binary), async ({ state, request }) => {
+    // The prompted thread must not reach a real provider.
+    await NodeFSP.writeFile(
+      NodePath.join(state, "settings.json"),
+      JSON.stringify({
+        providerInstances: {
+          codex: { driver: "codex", config: { binaryPath: NodePath.join(state, "no-codex") } },
+        },
+      }),
+    );
+    seedThread(state, "parent", { branch: "main" });
+    seedRun(state, "parent", "running", "parent");
+    const agent = await credential(state, "full-access", "parent");
+    {
+      using db = open(state);
+      db.exec(`UPDATE orchestration_v2_projection_runs
+        SET payload_json=json_set(payload_json,'$.rootNodeId','parent-root') WHERE run_id='parent'`);
+      db.exec(`UPDATE native_provider_jobs SET selection='{"instanceId":"codex","model":"gpt-5.4"}'
+        WHERE run_id='parent'`);
+    }
+    const caller = await client(request, agent);
+    const outside = await client(request, await credential(state, "full-access"));
+    const listed = async (who) => (await who.tools()).some(({ name }) => name === "create_threads");
+    NodeAssert.deepEqual([await listed(caller), await listed(outside)], [true, false]);
+
+    const create = (args) => caller.call(args, "create_threads");
+    const args = {
+      clientRequestId: "one",
+      threads: [{}, { title: "Named", runtimeMode: "approval-required" }, { prompt: "Go\nmore" }],
+    };
+    const first = await create(args);
+    NodeAssert.notEqual(first.isError, true, JSON.stringify(first));
+    const threads = first.structuredContent.threads;
+    NodeAssert.deepEqual(
+      threads.map(({ title, createdBy, creationSource, model }) => [
+        title,
+        createdBy,
+        creationSource,
+        model,
+      ]),
+      ["parent thread 1", "Named", "Go"].map((title) => [title, "agent", "mcp", "gpt-5.4"]),
+    );
+    NodeAssert.deepEqual([threads[0].runId, threads[0].status], [null, "idle"]);
+    NodeAssert.equal(typeof threads[2].runId, "string");
+    const replay = await create(args);
+    NodeAssert.deepEqual(
+      replay.structuredContent.threads.map(({ threadId, runId }) => [threadId, runId]),
+      threads.map(({ threadId, runId }) => [threadId, runId]),
+    );
+    const unknown = await create({ threads: [{ target: { providerInstanceId: "absent" } }] });
+    NodeAssert.equal(unknown.isError, true);
+    NodeAssert.match(JSON.stringify(unknown), /provider_unavailable/);
+
+    using db = open(state);
+    const rows = (sql) => db.prepare(sql).all();
+    NodeAssert.equal(
+      rows(`SELECT 1 FROM orchestration_v2_projection_turn_items
+        WHERE thread_id='parent' AND type='thread_created'`).length,
+      3,
+    );
+    NodeAssert.deepEqual(
+      rows(`SELECT runtime_mode,json_extract(payload_json,'$.branch') AS branch
+        FROM orchestration_v2_projection_threads WHERE thread_id LIKE 'thread:mcp:%'
+        ORDER BY thread_id`).map((row) => [row.runtime_mode, row.branch]),
+      [
+        ["full-access", "main"],
+        ["approval-required", "main"],
+        ["full-access", "main"],
+      ],
+    );
+  }),
+);
+
 NodeTest.test("Node and Rust decided alike", { skip: selected !== undefined }, () => {
   const node = outcomes.get("node");
   const rust = outcomes.get("rust");

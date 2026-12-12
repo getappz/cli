@@ -445,6 +445,31 @@ fn workflow_read(authority: &auth::Authority, sid: &str, id: &RpcId, input: &Val
         }
     }
 }
+fn git_action(
+    authority: &auth::Authority,
+    session: &str,
+    id: &RpcId,
+    payload: &Value,
+    span: Span,
+    frames: &tokio::sync::mpsc::UnboundedSender<(RpcId, Value, bool)>,
+) {
+    let reply = if authority.has_scope(session, OPERATE_SCOPE) {
+        let result = super::git_stacked::run(payload, &mut |event| {
+            let frame = json!({"_tag":"Chunk","requestId":id,"values":[event]});
+            let _ = frames.send((id.clone(), frame, false));
+        });
+        authority.git_refs.invalidate();
+        subscriptions::repository_changed();
+        match result {
+            Ok(()) => exit(id, Some(Value::Null)),
+            Err(cause) => failure(id, cause),
+        }
+    } else {
+        scope_denied(id, OPERATE_SCOPE)
+    };
+    span.finish(observability::reply_exit(&reply));
+    let _ = frames.send((id.clone(), reply, true));
+}
 struct Pending {
     id: RpcId,
     canceled: Arc<std::sync::atomic::AtomicBool>,
@@ -482,6 +507,9 @@ async fn process(
     let mut streams = subscriptions::Subscriptions::new(lifecycle, http_sources);
     let (find_frames, mut find_results) = tokio::sync::mpsc::unbounded_channel();
     let mut commits = crate::provider_jobs::projection_commits();
+    // Frames of running git actions; the flag marks an action's last one.
+    let (action_frames, mut action_results) = tokio::sync::mpsc::unbounded_channel();
+    let mut actions = std::collections::BTreeSet::<RpcId>::new();
     let mut timer = tokio::time::interval(Duration::from_millis(500));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -544,6 +572,14 @@ async fn process(
                 }
                 continue;
             }
+            Some((id, frame, last))=action_results.recv()=> {
+                // An interrupted call's action runs on, unanswered.
+                let listening = if last { actions.remove(&id) } else { actions.contains(&id) };
+                if listening && socket.send(reply_frame(frame)).await.is_err() {
+                    break;
+                }
+                continue;
+            }
             message=socket.recv()=>message
         };
         let body = match message {
@@ -575,6 +611,12 @@ async fn process(
                     && p.id == id
                 {
                     p.canceled.store(true, std::sync::atomic::Ordering::Release);
+                }
+                if actions.remove(&id) {
+                    let reply = json!({"_tag":"Exit","requestId":id,"exit":{"_tag":"Failure","cause":[{"_tag":"Interrupt","fiberId":null}]}});
+                    if socket.send(reply_frame(reply)).await.is_err() {
+                        break;
+                    }
                 }
                 if updating.as_ref().is_some_and(|update| update.id == id) {
                     // Dropping the subscription leaves the accepted update running.
@@ -613,6 +655,7 @@ async fn process(
                 let id = &id;
                 if streams.contains(id)
                     || pending.as_ref().is_some_and(|p| &p.id == id)
+                    || actions.contains(id)
                     || updating.as_ref().is_some_and(|update| &update.id == id)
                 {
                     break;
@@ -673,6 +716,38 @@ async fn process(
                     pending = Some(Pending {
                         id: id.clone(),
                         canceled,
+                        framed: true,
+                        task,
+                        span: std::mem::take(&mut rpc),
+                    });
+                    continue;
+                }
+                if input["tag"] == "git.runStackedAction" {
+                    actions.insert(id.clone());
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.clone();
+                    let payload = input["payload"].clone();
+                    let frames = action_frames.clone();
+                    let span = std::mem::take(&mut rpc);
+                    tokio::task::spawn_blocking(move || {
+                        git_action(&a, &session, &request_id, &payload, span, &frames)
+                    });
+                    continue;
+                }
+                // A launch can spend a while fetching and checking out: the socket keeps reading
+                // frames and sending `subscribeWorktreeSetup` snapshots meanwhile.
+                if input["tag"] == "orchestration.launchThread" && pending.is_none() {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.clone();
+                    let payload = input["payload"].clone();
+                    let task = tokio::task::spawn_blocking(move || {
+                        Some(launch_thread(&a, &session, &request_id, &payload))
+                    });
+                    pending = Some(Pending {
+                        id: id.clone(),
+                        canceled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                         framed: true,
                         task,
                         span: std::mem::take(&mut rpc),
@@ -2037,7 +2112,6 @@ async fn process(
                             | "vcs.removeWorktree"
                             | "vcs.createRef"
                             | "vcs.switchRef"
-                            | "git.runStackedAction"
                             | "git.preparePullRequestThread"
                     );
                     tokio::task::spawn_blocking(move || {

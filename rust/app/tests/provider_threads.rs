@@ -679,6 +679,20 @@ export default T3.workflow("launch-options", {
     let skipped = Path::new(&thread_of(&skipped).0).to_path_buf();
     assert!(skipped.join("lib").is_dir());
     assert!(!skipped.join("lib/lib.txt").exists());
+    // The remote deleted the branch it tracked: the local branch is the base, as in Node.
+    git(&project, &["branch", "gone"]);
+    git(&project, &["push", "-u", "origin", "gone"]);
+    git(&upstream_clone, &["push", "origin", "--delete", "gone"]);
+    let gone = launch(
+        "remote-branch-gone",
+        json!({"type": "worktree", "baseRef": "gone", "startFromOrigin": true}),
+        "default",
+    );
+    assert_eq!(settle(&gone), "completed: ");
+    assert_eq!(
+        git(Path::new(&thread_of(&gone).0), &["rev-parse", "HEAD"]),
+        git(&project, &["rev-parse", "gone"]),
+    );
     let missing = launch(
         "missing-origin-base",
         json!({"type": "worktree", "baseRef": "no-such-branch", "startFromOrigin": true}),
@@ -688,7 +702,7 @@ export default T3.workflow("launch-options", {
     let turns: i64 = db
         .query_row("SELECT count(*) FROM native_provider_jobs", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(turns, 4);
+    assert_eq!(turns, 5);
 }
 
 #[test]

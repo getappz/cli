@@ -1,5 +1,6 @@
 use super::*;
 use std::process::{Command, Stdio};
+use std::io::{Read, Seek};
 use std::time::Instant;
 
 mod task_folder;
@@ -135,21 +136,37 @@ pub(super) fn existing(root: &Path, path: &Path) -> Result<()> {
 }
 
 fn checked_git(command: &mut Command, label: &str, authorized: &dyn Fn() -> bool) -> Result<()> {
+    match failed_git(command, label, authorized)? {
+        None => Ok(()),
+        Some((status, _)) => Err(format!("{label} ({status})").into()),
+    }
+}
+
+/// None when Git succeeded; otherwise its exit status and what it wrote to stderr.
+fn failed_git(
+    command: &mut Command,
+    label: &str,
+    authorized: &dyn Fn() -> bool,
+) -> Result<Option<(std::process::ExitStatus, String)>> {
+    let mut stderr = tempfile::tempfile()?;
     let mut child = provider_run::Tree::new(
         command
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GCM_INTERACTIVE", "Never")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null()),
+            .stderr(stderr.try_clone()?),
     )?;
     let deadline = Instant::now() + Duration::from_secs(45);
     loop {
         if let Some(status) = child.try_wait()? {
             if status.success() {
-                return Ok(());
+                return Ok(None);
             }
-            return Err(format!("{label} ({status})").into());
+            let mut text = String::new();
+            stderr.seek(std::io::SeekFrom::Start(0))?;
+            stderr.take(64 * 1024).read_to_string(&mut text)?;
+            return Ok(Some((status, text)));
         }
         if !authorized() {
             return Err("Missing orchestration permission".into());
@@ -166,10 +183,11 @@ fn fetch_base(
     remote: &str,
     branch: &str,
     authorized: &dyn Fn() -> bool,
-) -> Result<(String, Option<String>)> {
+) -> Result<Option<(String, Option<String>)>> {
     let remote_ref = format!("refs/remotes/{remote}/{branch}");
-    checked_git(
-        checkpoint::git(root).args([
+    let label = format!("Could not fetch worktree base {remote}/{branch}");
+    let failed = failed_git(
+        checkpoint::git(root).env("LC_ALL", "C").args([
             "-c",
             "core.hooksPath=/dev/null",
             "fetch",
@@ -180,10 +198,18 @@ fn fetch_base(
             remote,
             &format!("+refs/heads/{branch}:{remote_ref}"),
         ]),
-        &format!("Could not fetch worktree base {remote}/{branch}"),
+        &label,
         authorized,
     )?;
-    Ok((revision(root, &remote_ref)?, Some(remote_ref)))
+    if let Some((status, stderr)) = failed {
+        // As in Node: a remote that no longer has the branch leaves the local base to start from.
+        let missing = format!("fatal: couldn't find remote ref refs/heads/{branch}");
+        if stderr.lines().any(|line| line.trim_end() == missing) {
+            return Ok(None);
+        }
+        return Err(format!("{label} ({status})").into());
+    }
+    Ok(Some((revision(root, &remote_ref)?, Some(remote_ref))))
 }
 
 fn base_commit(
@@ -239,7 +265,9 @@ fn base_commit(
                 || tracking.is_some()
                 || revision(root, &format!("refs/remotes/{remote}/{branch}")).is_ok()
             {
-                return fetch_base(root, remote, branch, authorized);
+                if let Some(fetched) = fetch_base(root, remote, branch, authorized)? {
+                    return Ok(fetched);
+                }
             }
         }
     }

@@ -1,0 +1,2 @@
+# Apple fetches it without an extension; the .json file is served as application/json.
+/.well-known/apple-app-site-association /.well-known/apple-app-site-association.json 200

@@ -39,6 +39,7 @@ fn other_installers_and_unknown_paths_stay_manual() {
     for (driver, path) in [
         ("codex", "/home/u/.local/share/mise/installs/codex/0.9/bin/codex"),
         ("codex", "/home/u/.bun/install/global/node_modules/@openai/codex/bin/codex.js"),
+        ("codex", "/home/u/projects/pnpm/node_modules/@openai/codex/bin/codex.js"),
         ("codex", "/home/u/.volta/tools/image/packages/@openai/codex/lib/node_modules/@openai/codex/bin/codex.js"),
         ("codex", "/nix/store/abc-codex/bin/codex"),
         ("claudeAgent", "C:/Users/u/AppData/Local/Microsoft/WinGet/Links/claude.exe"),
@@ -160,6 +161,27 @@ fn claude_native_installs_ask_their_release_channel() {
     *TEST_RELEASES.lock().unwrap() = None;
     assert_eq!(found.as_deref(), Some("2.3.4"));
     assert_eq!(served.join().unwrap(), "GET /stable HTTP/1.1");
+}
+
+#[test]
+fn bun_and_pnpm_globals_update_through_their_package_manager() {
+    let bun = resolved("codex", "/home/u/.bun/bin/codex").unwrap();
+    assert_eq!((bun.executable.as_str(), bun.lock_key.as_str()), ("bun", "bun-global"));
+    assert_eq!(bun.args, ["i", "-g", "@openai/codex@latest"]);
+    let pnpm = resolved("codex", "/home/u/.local/share/pnpm/codex").unwrap();
+    assert_eq!((pnpm.executable.as_str(), pnpm.lock_key.as_str()), ("pnpm", "pnpm-global"));
+    assert_eq!(pnpm.args.last().unwrap(), "@openai/codex@latest");
+    // pnpm names the advertised release; bun and prereleases keep `@latest`.
+    assert_eq!(pinned(&pnpm, Some("1.2.3")).args.last().unwrap(), "@openai/codex@1.2.3");
+    assert_eq!(pinned(&pnpm, Some("1.2.3-beta.1")).args.last().unwrap(), "@openai/codex@latest");
+    assert_eq!(pinned(&bun, Some("1.2.3")).args, bun.args);
+}
+
+#[test]
+fn bun_outdated_reads_the_latest_column() {
+    let table = "| Package | Current | Update | Latest |\n|---|---|---|---|\n| @openai/codex | 0.1.0 | 0.1.0 | 0.2.0 * |\n";
+    assert_eq!(bun_outdated_latest(table, "@openai/codex").as_deref(), Some("0.2.0"));
+    assert_eq!(bun_outdated_latest(table, "other"), None);
 }
 
 #[test]

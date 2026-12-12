@@ -2,7 +2,7 @@ use super::{
     Completed, Event, Turn,
     acp::{
         Connection, Failure, Incoming,
-        turn::{State, prompt, select_values, unfinished_stop_message},
+        turn::{State, display_text, prompt, select_values, unfinished_stop_message},
     },
 };
 use serde_json::{Value, json};
@@ -230,54 +230,99 @@ impl Agent {
 }
 
 impl Agent {
-    /// `session/load` and the history the agent replays while loading, as Node's
-    /// `readThreadSnapshot` after `openSession`: `(role, text)` with `user`, `assistant` or
-    /// `reasoning`. Only text content is kept, as in a Rust turn.
+    /// Opens `session` as Node's `setupSession` does, with `session/load` when the agent
+    /// advertises it and `session/resume` otherwise, and returns what the agent replays
+    /// meanwhile, as Node's `readThreadSnapshot` after `openSession`: `(role, text)` with
+    /// `user`, `assistant` or `reasoning`. A resume replays nothing.
     pub(crate) fn load_history(
         &mut self,
         session: &str,
         cwd: &Path,
         active: &impl Fn() -> bool,
     ) -> Result<Vec<(&'static str, String)>, Failure> {
+        let method = if self.initialized["agentCapabilities"]["loadSession"] == true {
+            "session/load"
+        } else {
+            "session/resume"
+        };
         let Self { connection, deadline, url_auth, .. } = self;
         let deadline = *deadline;
         let waiting = || active() && Instant::now() < deadline;
-        let mut history: Vec<(&'static str, Option<String>, String)> = Vec::new();
+        let mut history = Replay::default();
         let params = json!({"sessionId":session,"cwd":cwd,"mcpServers":[]});
-        connection.request_while("session/load", params, deadline, active, |connection, incoming| {
+        connection.request_while(method, params, deadline, active, |connection, incoming| {
             if let Incoming::Notification { method, params } = &incoming
                 && method == "session/update"
                 && params["sessionId"] == session
             {
-                replayed(&mut history, &params["update"]);
+                history.replayed(&params["update"]);
             }
             answer(connection, incoming, url_auth.as_ref(), &waiting)
         })?;
-        Ok(history.into_iter().map(|(role, _, text)| (role, text)).collect())
+        Ok(history.messages.into_iter().map(|(role, _, text)| (role, text)).collect())
     }
 }
 
-/// Node's `appendLoadedHistory`: a chunk joins the last message unless its role or its
-/// `messageId` changes.
-fn replayed(history: &mut Vec<(&'static str, Option<String>, String)>, update: &Value) {
-    let role = match update["sessionUpdate"].as_str() {
-        Some("user_message_chunk") => "user",
-        Some("agent_message_chunk") => "assistant",
-        Some("agent_thought_chunk") => "reasoning",
-        _ => return,
-    };
-    let Some(text) = update["content"]["text"]
-        .as_str()
-        .filter(|text| update["content"]["type"] == "text" && !text.is_empty())
-    else {
-        return;
-    };
-    let message = update["messageId"].as_str().map(str::to_owned);
-    match history.last_mut() {
-        Some((last, id, buffer)) if *last == role && (message.is_none() || *id == message) => {
-            buffer.push_str(text);
+/// The messages an agent replays while loading a session: `(role, key, text)`.
+#[derive(Default)]
+struct Replay {
+    messages: Vec<(&'static str, String, String)>,
+    role: Option<&'static str>,
+    message: Option<String>,
+    index: usize,
+}
+
+/// Node's `acpIsMonitorChatter`.
+static MONITOR_CHATTER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r#"(?i)^\s*(?:<monitor-event\s|Monitor\s+["']?[0-9a-f-]{8,}["']?\s+ended)"#)
+        .unwrap()
+});
+
+impl Replay {
+    /// Node's loaded-history handling: chunks as display text, whole messages replacing theirs.
+    fn replayed(&mut self, update: &Value) {
+        let kind = update["sessionUpdate"].as_str().unwrap_or_default();
+        let role = match kind {
+            "user_message_chunk" | "user_message" => "user",
+            "agent_message_chunk" | "agent_message" => "assistant",
+            "agent_thought_chunk" | "agent_thought" => "reasoning",
+            _ => return,
+        };
+        let id = update["messageId"].as_str().filter(|id| !id.is_empty()).map(str::to_owned);
+        if kind.ends_with("_chunk") {
+            let text = display_text(&update["content"]);
+            if !MONITOR_CHATTER.is_match(&text) {
+                self.append(role, id, text, false);
+            }
+        } else if let Some(content) = update.get("content") {
+            let text: Vec<String> = content.as_array().into_iter().flatten().map(display_text).collect();
+            self.append(role, id, text.join("\n"), true);
         }
-        _ => history.push((role, message, text.to_owned())),
+    }
+
+    /// Node's `appendLoadedHistory`: a chunk joins its message, keyed by `messageId` or else by
+    /// position, and a new role or `messageId` starts the next one.
+    fn append(&mut self, role: &'static str, id: Option<String>, text: String, replace: bool) {
+        if text.is_empty() && !replace {
+            return;
+        }
+        let starts_new = self.role != Some(role) || (id.is_some() && self.message != id);
+        if starts_new {
+            self.index += 1;
+        }
+        let key = match &id {
+            Some(id) => format!("{role}:message:{id}"),
+            None => format!("{role}:{}", self.index),
+        };
+        match self.messages.iter_mut().find(|(_, existing, _)| *existing == key) {
+            Some((_, _, buffer)) if replace => *buffer = text,
+            Some((_, _, buffer)) => buffer.push_str(&text),
+            None => self.messages.push((role, key, text)),
+        }
+        self.role = Some(role);
+        if id.is_some() || starts_new {
+            self.message = id;
+        }
     }
 }
 
@@ -375,14 +420,17 @@ pub(super) fn run(
     let mcp_servers: Vec<_> = turn.mcp_servers()?.into_iter().map(|(name, server)| {
         json!({"name":name,"command":server["command"],"args":server["args"],"env":[]})
     }).collect();
+    let capabilities = &initialized["agentCapabilities"];
     let (method, params) = if let Some(id) = &turn.resume {
-        if initialized["agentCapabilities"]["loadSession"] != true {
+        // Node's `setupSession`: load when advertised, else resume.
+        let method = if capabilities["loadSession"] == true {
+            "session/load"
+        } else if !capabilities["sessionCapabilities"]["resume"].is_null() {
+            "session/resume"
+        } else {
             return Err("Local ACP agent cannot resume this conversation".into());
-        }
-        (
-            "session/load",
-            json!({"sessionId":id,"cwd":cwd,"mcpServers":mcp_servers}),
-        )
+        };
+        (method, json!({"sessionId":id,"cwd":cwd,"mcpServers":mcp_servers}))
     } else {
         ("session/new", json!({"cwd":cwd,"mcpServers":mcp_servers}))
     };
@@ -639,6 +687,30 @@ fn failure(method: &str, error: Failure) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replayed_history_keeps_non_text_content_and_whole_messages_as_node() {
+        let mut replay = Replay::default();
+        let chunk = |kind: &str, content: Value, id: Option<&str>| {
+            json!({"sessionUpdate":kind,"content":content,"messageId":id})
+        };
+        for update in [
+            chunk("user_message_chunk", json!({"type":"text","text":"See "}), None),
+            chunk("user_message_chunk", json!({"type":"image","mimeType":"image/png","data":"x"}), None),
+            chunk("agent_message_chunk", json!({"type":"text","text":"<monitor-event task_id=1>"}), None),
+            chunk("agent_message_chunk", json!({"type":"text","text":"Draft"}), Some("a1")),
+            chunk("agent_message", json!([{"type":"text","text":"Final"},
+                {"type":"resource_link","name":"spec","uri":"file:///s"}]), Some("a1")),
+            chunk("agent_thought", Value::Null, None),
+        ] {
+            replay.replayed(&update);
+        }
+        let messages: Vec<_> = replay.messages.iter().map(|(role, _, text)| (*role, text.as_str())).collect();
+        assert_eq!(
+            messages,
+            [("user", "See [ACP image (image/png)]"), ("assistant", "Final\nspec\nfile:///s"), ("reasoning", "")]
+        );
+    }
 
     #[test]
     #[ignore = "requires Node for the fake ACP subprocess"]

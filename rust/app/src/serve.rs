@@ -43,6 +43,7 @@ mod gc;
 mod git_branch;
 mod git_fetch;
 mod git_pr;
+mod git_stacked;
 pub(crate) mod git_vcs;
 mod keybindings;
 mod lifecycle;
@@ -67,6 +68,7 @@ pub(crate) mod pull_request_update;
 mod preview_sessions;
 mod pull_requests;
 pub(crate) use pull_requests::create as pull_request_create;
+pub(crate) use pull_requests::{snapshots as pull_request_snapshots, stack::stack as pull_request_stack};
 pub(crate) mod managed_projects;
 mod mcp_apps;
 pub(crate) mod project_clones;
@@ -78,6 +80,7 @@ pub(crate) mod provider_configuration;
 mod provider_secret_reference;
 pub(crate) mod scheduled_tasks;
 pub(crate) mod shell;
+mod share;
 mod storage_cleanup;
 mod socket;
 mod terminal;
@@ -98,6 +101,7 @@ struct Config {
     port: Option<u16>,
     browser: bool,
     dev_url: Option<url::Url>,
+    share: bool,
 }
 
 fn config(args: &[OsString], root: bool) -> Result<Config> {
@@ -116,6 +120,7 @@ fn config(args: &[OsString], root: bool) -> Result<Config> {
         .map(|value| boolean_literal(&value).ok_or("Invalid T3CODE_NO_BROWSER"))
         .transpose()?
         .unwrap_or_default();
+    let mut share = false;
     let mut args = args.iter().peekable();
     let mut cwd = None;
     let mut positional_only = false;
@@ -158,6 +163,7 @@ fn config(args: &[OsString], root: bool) -> Result<Config> {
                     _ => true,
                 };
             }
+            "--share" if inline.is_none() => share = true,
             "--mode" if value()? == "web" => {}
             _ => return Err(format!("Standalone serve does not support {raw}").into()),
         }
@@ -176,6 +182,7 @@ fn config(args: &[OsString], root: bool) -> Result<Config> {
         port,
         browser: root && !no_browser,
         dev_url,
+        share,
     })
 }
 
@@ -531,13 +538,14 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
         }
         let headers = request.headers();
         let local = same_origin(headers, &authority.origin) && !headers.contains_key("dpop");
-        if local && request.method() == Method::POST && path.starts_with(attachments::UPLOAD_PREFIX) {
+        // A signed link or a bearer token is the credential here, so any origin may use it.
+        if request.method() == Method::POST && path.starts_with(attachments::UPLOAD_PREFIX) {
             return attachments::receive(authority.clone(), request).await;
         }
-        if local && read && path.starts_with(attachments::VIEW_PREFIX) {
+        if read && path.starts_with(attachments::VIEW_PREFIX) {
             return attachments::view(authority.clone(), request).await;
         }
-        if local && read && path.starts_with(crate::project_coordination::references::PREFIX) {
+        if read && path.starts_with(crate::project_coordination::references::PREFIX) {
             return attachments::reference_view(authority.clone(), request).await;
         }
         if local && (request.method() == Method::GET && path == "/oauth/mcp/authorize"
@@ -609,8 +617,8 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
             }
             return response;
         }
-        if local
-            && request.method() == Method::POST
+        // These read a bearer token and no cookie.
+        if request.method() == Method::POST
             && (path == "/api/projects/mutate"
                 || path == "/api/design/turn"
                 || path == crate::design::PATH
@@ -718,7 +726,12 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
         let delivered_files = request.method() == Method::GET && path == "/api/delivered-files";
         let reachability = request.method() == Method::POST && path == "/api/connect/reachability";
         let dpop_token = dpop_authorization(headers);
-        if (local || dpop_token.is_some()) && (path.starts_with("/api/auth/") || shell_snapshot || thread_snapshot.is_some() || delivered_files || reachability) {
+        // A page sends a bearer token on purpose, so it counts from any origin. A cookie does not.
+        let other_origin_bearer = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("Bearer "));
+        if (local || dpop_token.is_some() || other_origin_bearer) && (path.starts_with("/api/auth/") || shell_snapshot || thread_snapshot.is_some() || delivered_files || reachability) {
             let authorization = headers.get(header::AUTHORIZATION);
             let token = headers
                 .get(header::COOKIE)
@@ -1072,6 +1085,9 @@ async fn connect_request(dir: &Path, descriptor: &Value, request: Request, mint:
 
 fn assets() -> Option<PathBuf> {
     let exe = env::current_exe().ok()?;
+    // macOS reports the launcher's link; the web app sits beside the real file.
+    #[cfg(unix)]
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
     [
         env::var_os("T3CODE_DESKTOP_CLIENT_DIR").filter(|path| !path.is_empty()).map(PathBuf::from),
         Some(exe.parent()?.join("client")),
@@ -1216,11 +1232,10 @@ async fn run(config: Config) -> Result<()> {
     let shared = Shared::default();
     let development = config.dev_url.map(development::Development::new).map(Arc::new);
     let app = Router::new().fallback(handle).with_state(shared.clone());
-    let app = if let Some(development) = &development {
-        app.layer(axum::middleware::from_fn_with_state(development.clone(), development::cors))
-    } else {
-        app
-    };
+    let app = app.layer(axum::middleware::from_fn_with_state(
+        development.clone(),
+        development::cors,
+    ));
     let staged = trial.is_some();
     let (allow_http, http_allowed) = tokio::sync::oneshot::channel::<tokio::sync::oneshot::Sender<()>>();
     let (stop_notice, mut stop_requested) = tokio::sync::oneshot::channel();
@@ -1291,6 +1306,10 @@ async fn run(config: Config) -> Result<()> {
     let managed_policy = crate::policy_cli::installed_policy()?;
     let local_execution = !remote;
     let local_pairing = local_execution && managed_policy.is_none();
+    // A tunnel makes the server public, so it needs the pairing that guards it.
+    if config.share && !local_pairing {
+        return Err("--share needs a loopback --host and no managed policy".into());
+    }
     if local_pairing {
         descriptor["capabilities"]["scheduledTaskThreadModes"] = true.into();
         descriptor["capabilities"]["leanCtxWorkspaces"] = true.into();
@@ -1433,6 +1452,12 @@ async fn run(config: Config) -> Result<()> {
     }
     let mut connector = None;
     let outcome = tokio::select! {
+        () = async {
+            if let Err(error) = share::run(dir.clone(), format!("http://{local_address}")).await {
+                eprintln!("Sharing stopped: {error}");
+            }
+            std::future::pending::<()>().await;
+        }, if config.share => Ok(()),
         result = server => result.map_err(|error| error.into()).and_then(|result| result.map_err(|error| error.into())),
         _ = &mut stop_requested => Ok(()),
         () = crate::project_coordination::schedule::run(&dir), if local_pairing => Ok(()),
@@ -1443,6 +1468,7 @@ async fn run(config: Config) -> Result<()> {
         () = terminal::Manager::reap(authority.as_ref()) => Ok(()),
         () = connect_activity::run(&dir, &id) => Ok(()),
         () = storage_cleanup::run(dir.clone()), if local_pairing => Ok(()),
+        () = crate::provider_jobs::pull_request_sync::run(dir.clone()), if local_execution => Ok(()),
         () = async {
             match crate::legacy_history::import_pending_transcripts(&dir).await {
                 Ok(0) => {}
@@ -1533,7 +1559,13 @@ pub fn start(args: &[OsString], root: bool) -> ExitCode {
     crate::provider_run::windows::keep_std_handles_private();
     let result = config(args, root).and_then(|config| {
         let runtime = tokio::runtime::Runtime::new()?;
-        let result = runtime.block_on(run_with_owner(config));
+        let shared = config.share.then(|| config.state_dir.clone());
+        let mut result = runtime.block_on(run_with_owner(config));
+        if let Some(dir) = shared
+            && result.as_ref().is_err_and(|error| error.is::<StateDirOwned>())
+        {
+            result = runtime.block_on(share::running(dir));
+        }
         // Dropping the runtime waits for every detached blocking task, such as startup provider
         // probes, which outlast the launcher's five-second stop grace. Node's exit does not wait.
         runtime.shutdown_timeout(Duration::from_secs(1));

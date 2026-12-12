@@ -103,22 +103,29 @@ pub(in crate::serve) async fn handle(authority: Arc<Authority>, request: Request
     } else {
         None
     };
-    let Some(proof) = headers.get("dpop") else {
-        return reject(None, false);
-    };
-    let Ok(proof) = proof.to_str() else {
-        return reject(Some("invalid_proof"), true);
-    };
-    let thumbprint = match verify_proof(proof, &Method::POST, url.as_ref(), None) {
-        Ok(proof) => proof.thumbprint,
-        Err(reason) => return reject(Some(reason), true),
+    // Without a proof this is an ordinary pairing link; with one it is a T3 Connect grant.
+    let thumbprint = match headers.get("dpop") {
+        None => None,
+        Some(proof) => {
+            let Ok(proof) = proof.to_str() else {
+                return reject(Some("invalid_proof"), true);
+            };
+            match verify_proof(proof, &Method::POST, url.as_ref(), None) {
+                Ok(proof) => Some(proof.thumbprint),
+                Err(reason) => return reject(Some(reason), true),
+            }
+        }
     };
     let user_agent = headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
     match tokio::task::spawn_blocking(move || {
-        exchange(&authority, form, scopes, thumbprint, user_agent).map_err(|_| ())
+        match thumbprint {
+            Some(thumbprint) => exchange(&authority, form, scopes, thumbprint, user_agent),
+            None => exchange_pairing(&authority, form, scopes, user_agent),
+        }
+        .map_err(|_| ())
     })
     .await
     {
@@ -280,6 +287,69 @@ pub(super) fn consume_proof(
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err("replay"),
         Err(_) => Err("replay_store"),
     }
+}
+
+/// A pairing link spent for a bearer session, under the same conditions as `redeem`.
+fn exchange_pairing(
+    authority: &Authority,
+    form: ExchangeForm,
+    requested: Option<Vec<String>>,
+    user_agent: Option<String>,
+) -> Result<Exchange> {
+    let credential: String = form
+        .subject_token
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect::<String>()
+        .to_ascii_uppercase();
+    let mut conn = db(&authority.path)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let now = millis();
+    let stamp = iso(now)?;
+    let grant = tx.query_row(
+        "SELECT id,scopes,subject,label FROM auth_pairing_links
+         WHERE credential=?1 AND method='one-time-token' AND subject IN ('one-time-token','administrative-bootstrap')
+         AND proof_key_thumbprint IS NULL AND requires_connect_approval=0
+         AND consumed_at IS NULL AND revoked_at IS NULL AND julianday(expires_at)>julianday(?2)",
+        params![credential, stamp],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?)),
+    ).optional()?;
+    let Some((id, allowed, subject, label)) = grant else {
+        return Ok(Exchange::Invalid);
+    };
+    let allowed: Vec<String> = serde_json::from_str(&allowed)?;
+    let scopes: Vec<_> = requested
+        .unwrap_or_else(|| allowed.clone())
+        .into_iter()
+        .filter(|scope| valid_scope(scope) && allowed.contains(scope))
+        .collect();
+    // Refused before the code is spent, so it can still be used with scopes it does grant.
+    if scopes.is_empty() {
+        return Ok(Exchange::ScopeNotGranted);
+    }
+    let sid = Uuid::new_v4().to_string();
+    let exp = now + BROWSER_SESSION_MS;
+    tx.execute(
+        "UPDATE auth_pairing_links SET consumed_at=?1 WHERE id=?2",
+        params![stamp, id],
+    )?;
+    tx.execute(
+        "INSERT INTO auth_sessions(session_id,subject,scopes,method,client_label,client_device_type,
+         client_os,client_user_agent,issued_at,expires_at) VALUES (?1,?2,?3,'bearer-access-token',?4,?5,?6,?7,?8,?9)",
+        params![sid, subject, serde_json::to_string(&scopes)?,
+            label.as_deref().or(form.client_label.as_deref().map(str::trim)),
+            form.client_device_type.as_deref().unwrap_or("unknown"),
+            form.client_os.as_deref().map(str::trim), user_agent, stamp, iso(exp)?],
+    )?;
+    let token = authority.sign(&json!({
+        "v":1,"kind":"session","sid":sid,"sub":subject,"scopes":scopes,
+        "method":"bearer-access-token","iat":now,"exp":exp,
+    }));
+    tx.commit()?;
+    Ok(Exchange::Issued(json!({
+        "access_token":token,"issued_token_type":ACCESS_TOKEN_TYPE,"token_type":"Bearer",
+        "expires_in":(exp-millis())/1000,"scope":scopes.join(" "),
+    })))
 }
 
 fn exchange(

@@ -1066,10 +1066,12 @@ impl Authority {
             self.active_dpop(id, Some(thumbprint)).map_err(|_| "invalid_credential")?;
             connect_exchange::consume_proof(self, proof, &Method::GET, url, thumbprint, token)?;
         } else {
-            if !local || proof.is_some() {
+            if proof.is_some() {
                 return Err("invalid_credential");
             }
-            self.active(id, None).or_else(|_| self.active_bearer(id, None))
+            // A bearer session's ticket works from any origin, a cookie session's only from this one.
+            self.active_bearer(id, None)
+                .or_else(|error| if local { self.active(id, None) } else { Err(error) })
                 .map_err(|_| "invalid_credential")?;
         }
         Ok(id.into())

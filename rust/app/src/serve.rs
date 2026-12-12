@@ -527,13 +527,14 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
         }
         let headers = request.headers();
         let local = same_origin(headers, &authority.origin) && !headers.contains_key("dpop");
-        if local && request.method() == Method::POST && path.starts_with(attachments::UPLOAD_PREFIX) {
+        // A signed link or a bearer token is the credential here, so any origin may use it.
+        if request.method() == Method::POST && path.starts_with(attachments::UPLOAD_PREFIX) {
             return attachments::receive(authority.clone(), request).await;
         }
-        if local && read && path.starts_with(attachments::VIEW_PREFIX) {
+        if read && path.starts_with(attachments::VIEW_PREFIX) {
             return attachments::view(authority.clone(), request).await;
         }
-        if local && read && path.starts_with(crate::project_coordination::references::PREFIX) {
+        if read && path.starts_with(crate::project_coordination::references::PREFIX) {
             return attachments::reference_view(authority.clone(), request).await;
         }
         if local && (request.method() == Method::GET && path == "/oauth/mcp/authorize"
@@ -605,8 +606,8 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
             }
             return response;
         }
-        if local
-            && request.method() == Method::POST
+        // These read a bearer token and no cookie.
+        if request.method() == Method::POST
             && (path == "/api/projects/mutate"
                 || path == "/api/design/turn"
                 || path == crate::design::PATH
@@ -714,7 +715,12 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
         let delivered_files = request.method() == Method::GET && path == "/api/delivered-files";
         let reachability = request.method() == Method::POST && path == "/api/connect/reachability";
         let dpop_token = dpop_authorization(headers);
-        if (local || dpop_token.is_some()) && (path.starts_with("/api/auth/") || shell_snapshot || thread_snapshot.is_some() || delivered_files || reachability) {
+        // A page sends a bearer token on purpose, so it counts from any origin. A cookie does not.
+        let other_origin_bearer = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("Bearer "));
+        if (local || dpop_token.is_some() || other_origin_bearer) && (path.starts_with("/api/auth/") || shell_snapshot || thread_snapshot.is_some() || delivered_files || reachability) {
             let authorization = headers.get(header::AUTHORIZATION);
             let token = headers
                 .get(header::COOKIE)
@@ -1205,11 +1211,10 @@ async fn run(config: Config) -> Result<()> {
     let shared = Shared::default();
     let development = config.dev_url.map(development::Development::new).map(Arc::new);
     let app = Router::new().fallback(handle).with_state(shared.clone());
-    let app = if let Some(development) = &development {
-        app.layer(axum::middleware::from_fn_with_state(development.clone(), development::cors))
-    } else {
-        app
-    };
+    let app = app.layer(axum::middleware::from_fn_with_state(
+        development.clone(),
+        development::cors,
+    ));
     let staged = trial.is_some();
     let (allow_http, http_allowed) = tokio::sync::oneshot::channel::<tokio::sync::oneshot::Sender<()>>();
     let (stop_notice, mut stop_requested) = tokio::sync::oneshot::channel();

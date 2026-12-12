@@ -134,6 +134,9 @@ async function boot(files) {
           case "resume":
             yield* workflows.resume(request.runId);
             return {};
+          case "answer":
+            yield* workflows.answer(request.runId, request.name, request.value, request.answeredBy);
+            return {};
           case "hooks":
             return { hooks: yield* workflows.hooks };
           case "deliver":

@@ -1,0 +1,692 @@
+//! The `pr` half of VCS status for GitHub: which head `GitManager` looks up for a branch, and
+//! which pull request on it the status reports. Other forges report none.
+
+use super::git_vcs::{git_cmd, remote_url};
+use super::pull_requests::{github_graphql, github_rest, github_token};
+use chrono::{DateTime, SecondsFormat, Utc};
+use serde_json::{Value, json};
+use std::{
+    cmp::Reverse,
+    collections::HashMap,
+    path::Path,
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
+};
+
+const OPEN_TTL: Duration = Duration::from_secs(60);
+const NO_OPEN_TTL: Duration = Duration::from_secs(5 * 60);
+const FAILURE_BASE_TTL: Duration = Duration::from_secs(20);
+const FAILURE_MAX_TTL: Duration = Duration::from_secs(15 * 60);
+const CAPACITY: usize = 512;
+const PAGE: usize = 100;
+
+const QUERY: &str = "query($owner: String!, $name: String!, $head: String!, $states: [PullRequestState!]) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(headRefName: $head, states: $states, first: 100, orderBy: { field: CREATED_AT, direction: DESC }) {
+      nodes {
+        number title url baseRefName headRefName headRefOid state isDraft mergedAt updatedAt
+        isCrossRepository headRepository { nameWithOwner } headRepositoryOwner { login }
+      }
+    }
+  }
+}";
+
+#[derive(Clone, Default)]
+struct Found {
+    /// The status's `pr`, or null.
+    pr: Value,
+    head_sha: Option<String>,
+}
+
+struct Entry {
+    found: Found,
+    expires: Instant,
+    failures: u32,
+    loading: bool,
+}
+
+static CACHE: LazyLock<Mutex<HashMap<String, Entry>>> = LazyLock::new(Default::default);
+
+fn output(cwd: &Path, args: &[&str]) -> Option<String> {
+    let (0, out, _) = git_cmd(cwd, args).ok()? else {
+        return None;
+    };
+    Some(out.trim().to_owned()).filter(|out| !out.is_empty())
+}
+
+#[derive(Clone)]
+struct Lookup {
+    branch: String,
+    upstream: Option<String>,
+    default: Option<String>,
+}
+
+/// Fills `status.pr`. A `fresh` read asks GitHub now; a stream takes what is cached and reads
+/// again once a background lookup has changed it.
+pub(super) fn apply(cwd: &Path, status: &mut Value, default: Option<String>, fresh: bool) {
+    let Some(branch) = status["refName"].as_str().map(str::to_owned) else {
+        return;
+    };
+    if status["hasPrimaryRemote"] != true {
+        return;
+    }
+    let lookup = Lookup {
+        branch,
+        upstream: output(cwd, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]),
+        default,
+    };
+    let key = [
+        &cwd.to_string_lossy(),
+        lookup.branch.as_str(),
+        lookup.upstream.as_deref().unwrap_or(""),
+        lookup.default.as_deref().unwrap_or(""),
+    ]
+    .join("\0");
+    let found = if fresh {
+        load(cwd, &lookup, &key)
+    } else {
+        cached(cwd, &lookup, &key)
+    };
+    // Squash and rebase merges land new commits, so HEAD never becomes reachable from the base.
+    let base = found.pr["baseRef"].as_str().unwrap_or("");
+    let shipped = found.pr["state"] == "merged"
+        && lookup.default.as_deref().map_or_else(
+            || base == "main" || base == "master",
+            |default| base == default,
+        )
+        && found.head_sha.is_some()
+        && found.head_sha == output(cwd, &["rev-parse", "HEAD"]);
+    if shipped {
+        status["aheadOfDefaultCount"] = 0.into();
+        if status["hasUpstream"] != true {
+            status["aheadCount"] = 0.into();
+        }
+    }
+    status["pr"] = found.pr;
+}
+
+fn cached(cwd: &Path, lookup: &Lookup, key: &str) -> Found {
+    let Ok(mut cache) = CACHE.lock() else {
+        return Found::default();
+    };
+    if cache.len() >= CAPACITY && !cache.contains_key(key) {
+        cache.clear();
+    }
+    let entry = cache.entry(key.to_owned()).or_insert_with(|| Entry {
+        found: Found::default(),
+        expires: Instant::now(),
+        failures: 0,
+        loading: false,
+    });
+    if !entry.loading && entry.expires <= Instant::now() {
+        entry.loading = true;
+        let (cwd, lookup, key) = (cwd.to_owned(), lookup.clone(), key.to_owned());
+        let held = entry.found.pr.clone();
+        std::thread::spawn(move || {
+            if load(&cwd, &lookup, &key).pr != held {
+                super::socket::repository_changed();
+            }
+        });
+    }
+    entry.found.clone()
+}
+
+/// Looks the pull request up and caches it. A failure keeps what was last known and backs off.
+fn load(cwd: &Path, lookup: &Lookup, key: &str) -> Found {
+    let read = find(cwd, lookup);
+    let Ok(mut cache) = CACHE.lock() else {
+        return read.unwrap_or_default();
+    };
+    let held = cache.remove(key);
+    let (found, ttl, failures) = match read {
+        Ok(found) => {
+            let ttl = if found.pr["state"] == "open" {
+                OPEN_TTL
+            } else {
+                NO_OPEN_TTL
+            };
+            (found, ttl, 0)
+        }
+        Err(error) => {
+            eprintln!("PR lookup failed: {error}");
+            let failures = held.as_ref().map_or(0, |entry| entry.failures) + 1;
+            let ttl = FAILURE_BASE_TTL
+                .saturating_mul(1 << (failures - 1).min(16))
+                .min(FAILURE_MAX_TTL);
+            (held.map(|entry| entry.found).unwrap_or_default(), ttl, failures)
+        }
+    };
+    cache.insert(
+        key.to_owned(),
+        Entry {
+            found: found.clone(),
+            expires: Instant::now() + ttl,
+            failures,
+            loading: false,
+        },
+    );
+    found
+}
+
+/// A remote URL as `host`, the repository path and whether it goes over SSH.
+fn split_remote(url: &str) -> Option<(String, String, bool)> {
+    let (authority, path, ssh) = match url.split_once("://") {
+        Some((scheme, rest)) => {
+            let (authority, path) = rest.split_once('/')?;
+            (authority, path, scheme.eq_ignore_ascii_case("ssh"))
+        }
+        None => {
+            let (authority, path) = url.split_once(':')?;
+            if authority.len() < 2 || authority.contains(['/', '\\']) {
+                return None;
+            }
+            (authority, path, true)
+        }
+    };
+    let host = authority.rsplit('@').next()?.to_ascii_lowercase();
+    // An SSH port is not part of the API's address.
+    let host = match host.split_once(':') {
+        Some((name, _)) if ssh => name.to_owned(),
+        _ => host,
+    };
+    let path = path.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    (!host.is_empty() && !path.is_empty()).then(|| (host, path.to_owned(), ssh))
+}
+
+/// The GitHub API host behind a remote, or `None` for another forge.
+fn api_host(url: &str) -> Option<String> {
+    let (host, _, ssh) = split_remote(url)?;
+    if ssh {
+        // SSH aliases such as `github-work` or `github.com-work` use github.com's API.
+        if host.starts_with("github.com-") || (!host.contains('.') && host.contains("github")) {
+            return Some("github.com".to_owned());
+        }
+    }
+    (crate::forge_urls::provider_info(url)?["kind"] == "github").then_some(host)
+}
+
+#[derive(Clone, PartialEq, Debug)]
+struct Repository {
+    host: String,
+    owner: String,
+    name: String,
+}
+
+fn repository(host: &str, path: &str) -> Option<Repository> {
+    let (owner, name) = path.split_once('/')?;
+    (!owner.is_empty() && !name.is_empty() && !name.contains('/')).then(|| Repository {
+        host: host.to_owned(),
+        owner: owner.to_owned(),
+        name: name.to_owned(),
+    })
+}
+
+/// gh's pick among the fetch remotes: the one `gh repo set-default` marked, else `upstream`,
+/// `github`, `origin`, then the first.
+fn base_repository(remotes: &[(String, String)], resolved: &str) -> Option<Repository> {
+    let hosted: Vec<(&str, String, &str)> = remotes
+        .iter()
+        .filter_map(|(name, url)| Some((name.as_str(), api_host(url)?, url.as_str())))
+        .collect();
+    let host = &hosted
+        .iter()
+        .find(|(name, _, _)| *name == "origin")
+        .or_else(|| hosted.first())?
+        .1;
+    let mut candidates: Vec<(&str, Repository)> = hosted
+        .iter()
+        .filter(|(_, other, _)| other == host)
+        .filter_map(|(name, _, url)| Some((*name, repository(host, &split_remote(url)?.1)?)))
+        .collect();
+    for line in resolved.lines() {
+        let Some((key, value)) = line.split_once(' ') else {
+            continue;
+        };
+        let marked = candidates
+            .iter()
+            .find(|(name, _)| key == format!("remote.{name}.gh-resolved"));
+        if let Some((_, found)) = marked {
+            return if value == "base" {
+                Some(found.clone())
+            } else {
+                repository(host, value)
+            };
+        }
+    }
+    candidates.sort_by_key(|(name, _)| {
+        ["upstream", "github", "origin"]
+            .iter()
+            .position(|ranked| name.eq_ignore_ascii_case(ranked))
+            .unwrap_or(3)
+    });
+    candidates.into_iter().next().map(|(_, found)| found)
+}
+
+/// The head a branch's pull request would come from.
+#[derive(Debug, Default)]
+struct Head {
+    branch: String,
+    remote: Option<String>,
+    /// The head repository as `owner/name`, lowercased.
+    repository: Option<String>,
+    cross: bool,
+}
+
+impl Head {
+    fn owner(&self) -> Option<&str> {
+        self.repository.as_deref()?.split('/').next()
+    }
+}
+
+struct Checkout<'a> {
+    cwd: &'a Path,
+    remotes: Vec<(String, String)>,
+    target: Repository,
+}
+
+impl Checkout<'_> {
+    fn config(&self, key: &str) -> Option<String> {
+        output(self.cwd, &["config", "--get", key])
+    }
+
+    fn path_of(&self, remote: &str) -> Option<String> {
+        remote_url(self.cwd, remote)
+            .and_then(|url| split_remote(&url))
+            .map(|(_, path, _)| path.to_ascii_lowercase())
+    }
+
+    fn head(&self, branch: &str, upstream: Option<&str>, remote: Option<&str>) -> Head {
+        let configured = remote
+            .map(str::to_owned)
+            .or_else(|| self.config(&format!("branch.{branch}.remote")));
+        let local = configured.as_deref() == Some(".");
+        let remote = configured.filter(|name| name != ".");
+        let head_branch = upstream
+            .filter(|_| !local)
+            .and_then(|upstream| match &remote {
+                Some(remote) => upstream.strip_prefix(&format!("{remote}/")),
+                None => upstream.split_once('/').map(|(_, rest)| rest),
+            })
+            .unwrap_or(branch);
+        let repository = remote.as_deref().and_then(|name| self.path_of(name));
+        let origin = self.path_of("origin");
+        let target = format!("{}/{}", self.target.owner, self.target.name).to_ascii_lowercase();
+        let targets = remote
+            .as_deref()
+            .and_then(|name| remote_url(self.cwd, name))
+            .filter(|url| api_host(url).is_some())
+            .is_none_or(|_| repository.as_deref() == Some(target.as_str()));
+        let other = remote.as_deref().is_some_and(|name| name != "origin");
+        // With one remote and no origin, a branch on it is not a fork.
+        let only = other && origin.is_none() && self.remotes.len() == 1 && targets;
+        let differs = match (&repository, &origin) {
+            (Some(repository), Some(origin)) => repository != origin,
+            _ => other && !only && repository.is_some(),
+        };
+        let cross = differs || (remote.is_some() && !only && repository.is_some() && !targets);
+        Head {
+            branch: head_branch.to_owned(),
+            remote,
+            repository,
+            cross,
+        }
+    }
+
+    /// The remote carrying a branch of this name, preferring `preferred`, then origin.
+    fn tracking_remote(&self, branch: &str, preferred: Option<&str>) -> Option<String> {
+        let carries = |name: &str| {
+            let reference = format!("refs/remotes/{name}/{branch}");
+            output(self.cwd, &["for-each-ref", "--format=%(refname)", &reference])
+                .is_some_and(|refs| refs.lines().any(|line| line == reference))
+        };
+        let matching: Vec<&str> = self
+            .remotes
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .filter(|name| carries(name))
+            .collect();
+        preferred
+            .filter(|name| matching.contains(name))
+            .or_else(|| matching.contains(&"origin").then_some("origin"))
+            .or_else(|| matching.first().copied())
+            .map(str::to_owned)
+    }
+
+    /// The one remote a branch without an upstream was evidently pushed to.
+    fn published_remote(&self, branch: &str) -> Option<String> {
+        let commit = |reference: &str| {
+            output(self.cwd, &["rev-parse", "--verify", "--quiet", reference])
+        };
+        let local = commit(&format!("refs/heads/{branch}"))?;
+        let pushed: Vec<(&str, String)> = self
+            .remotes
+            .iter()
+            .filter_map(|(name, _)| {
+                Some((name.as_str(), commit(&format!("refs/remotes/{name}/{branch}"))?))
+            })
+            .collect();
+        let exact: Vec<&str> = pushed
+            .iter()
+            .filter(|(_, oid)| *oid == local)
+            .map(|(name, _)| *name)
+            .collect();
+        let found = if exact.is_empty() {
+            let mut behind = Vec::new();
+            for (name, oid) in &pushed {
+                match git_cmd(self.cwd, &["merge-base", "--is-ancestor", oid, &local]) {
+                    Ok((0, _, _)) => behind.push(*name),
+                    Ok((1, _, _)) => {}
+                    _ => return None,
+                }
+            }
+            behind
+        } else {
+            exact
+        };
+        match found[..] {
+            [name] => Some(name.to_owned()),
+            _ => None,
+        }
+    }
+
+    /// The head to look up, or `None` when the branch cannot have a pull request of its own.
+    fn lookup_head(&self, lookup: &Lookup) -> Option<Head> {
+        let branch = lookup.branch.as_str();
+        let head = self.head(branch, lookup.upstream.as_deref(), None);
+        if (lookup.upstream.is_none() || head.remote.is_none())
+            && let Some(remote) = self.published_remote(branch)
+            && head.remote.as_deref() != Some(remote.as_str())
+        {
+            return Some(self.head(branch, None, Some(&remote)));
+        }
+        let tracks_fork = head.cross
+            && (head.remote.as_deref() != Some("origin") || is_pull_request_branch(branch));
+        if head.branch == branch || tracks_fork {
+            return Some(head);
+        }
+        let default = lookup.default.as_deref();
+        let upstream_is_base = default == Some(head.branch.as_str())
+            || (default.is_none() && matches!(head.branch.as_str(), "main" | "master"))
+            || self
+                .config(&format!("branch.{branch}.t3-merge-base"))
+                .or_else(|| self.config(&format!("branch.{branch}.gh-merge-base")))
+                .is_some_and(|base| base == head.branch);
+        if !upstream_is_base {
+            return Some(head);
+        }
+        let remote = self.tracking_remote(branch, head.remote.as_deref())?;
+        Some(self.head(branch, None, Some(&remote)))
+    }
+
+    /// A branch never pushed, in a repository that does track remotes.
+    fn unpublished(&self, local: &str, head: &Head) -> bool {
+        let remote = self.config(&format!("branch.{local}.remote"));
+        if remote.is_some_and(|remote| remote != ".")
+            && self.config(&format!("branch.{local}.merge")).is_some()
+        {
+            return false;
+        }
+        output(self.cwd, &["for-each-ref", "--count=1", "refs/remotes"]).is_some()
+            && self.tracking_remote(&head.branch, None).is_none()
+    }
+}
+
+/// The local names a fork pull request's worktree gets: `t3code/pr-<n>/...`.
+fn is_pull_request_branch(branch: &str) -> bool {
+    branch
+        .strip_prefix("t3code/pr-")
+        .or_else(|| branch.strip_prefix("t3code-pr-"))
+        .is_some_and(|rest| {
+            let digits = rest.chars().take_while(char::is_ascii_digit).count();
+            digits > 0 && matches!(rest.as_bytes().get(digits), Some(b'/' | b'-'))
+        })
+}
+
+struct Candidate {
+    number: u64,
+    head: String,
+    repository: Option<String>,
+    owner: Option<String>,
+    cross: Option<bool>,
+    state: &'static str,
+    updated: DateTime<Utc>,
+    pr: Value,
+    head_sha: Option<String>,
+}
+
+/// One pull request in GraphQL's shape.
+fn candidate(node: &Value) -> Option<Candidate> {
+    let text = |value: &Value| {
+        value
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    let number = node["number"].as_u64().filter(|number| *number > 0)?;
+    let head = text(&node["headRefName"])?;
+    let updated = DateTime::parse_from_rfc3339(node["updatedAt"].as_str()?)
+        .ok()?
+        .with_timezone(&Utc);
+    let state = match node["state"].as_str()? {
+        _ if text(&node["mergedAt"]).is_some() => "merged",
+        "OPEN" => "open",
+        "MERGED" => "merged",
+        _ => "closed",
+    };
+    let owner = text(&node["headRepositoryOwner"]["login"]).map(|owner| owner.to_ascii_lowercase());
+    let mut pr = json!({
+        "number": number,
+        "title": text(&node["title"])?,
+        "url": text(&node["url"])?,
+        "baseRef": text(&node["baseRefName"])?,
+        "headRef": head,
+        "state": state,
+        "updatedAt": updated.to_rfc3339_opts(SecondsFormat::Millis, true),
+    });
+    if node["isDraft"] == true {
+        pr["isDraft"] = true.into();
+    }
+    Some(Candidate {
+        number,
+        repository: text(&node["headRepository"]["nameWithOwner"])
+            .map(|name| name.to_ascii_lowercase()),
+        owner,
+        cross: node["isCrossRepository"].as_bool(),
+        state,
+        updated,
+        head_sha: text(&node["headRefOid"]),
+        head,
+        pr,
+    })
+}
+
+fn matches(found: &Candidate, head: &Head) -> bool {
+    if found.head != head.branch {
+        return false;
+    }
+    let (repository, owner) = (head.repository.as_deref(), head.owner());
+    let theirs = found.repository.as_deref();
+    let their_owner = found
+        .owner
+        .as_deref()
+        .or_else(|| theirs?.split('/').next());
+    // A same-repository head may still carry that repository's name from before a rename.
+    let same = !head.cross && found.cross == Some(false);
+    if !same && repository.is_some() && theirs.is_some() && repository != theirs {
+        return false;
+    }
+    if owner.is_some() && their_owner.is_some() && owner != their_owner {
+        return false;
+    }
+    let unknown = theirs.is_none() && their_owner.is_none();
+    if head.cross {
+        return found.cross != Some(false) && !((repository.is_some() || owner.is_some()) && unknown);
+    }
+    found.cross != Some(true) || !(repository.is_none() || unknown)
+}
+
+/// The most recently updated open match, else the most recently updated one.
+fn latest(mut found: Vec<Candidate>, head: &Head) -> Option<Candidate> {
+    found.retain(|candidate| matches(candidate, head));
+    found.sort_by_key(|candidate| (candidate.state != "open", Reverse(candidate.updated), candidate.number));
+    found.into_iter().next()
+}
+
+/// A REST pull request in GraphQL's shape.
+fn from_rest(entry: &Value) -> Value {
+    json!({
+        "number": entry["number"],
+        "title": entry["title"],
+        "url": entry["html_url"],
+        "baseRefName": entry["base"]["ref"],
+        "headRefName": entry["head"]["ref"],
+        "headRefOid": entry["head"]["sha"],
+        "state": entry["state"].as_str().map(str::to_ascii_uppercase),
+        "isDraft": entry["draft"],
+        "mergedAt": entry["merged_at"],
+        "updatedAt": entry["updated_at"],
+        "isCrossRepository": entry["head"]["repo"]["full_name"] != entry["base"]["repo"]["full_name"],
+        "headRepository": { "nameWithOwner": entry["head"]["repo"]["full_name"] },
+        "headRepositoryOwner": { "login": entry["head"]["repo"]["owner"]["login"] },
+    })
+}
+
+fn find(cwd: &Path, lookup: &Lookup) -> Result<Found, String> {
+    let remotes: Vec<(String, String)> = output(cwd, &["remote", "-v"])
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let (name, url) = (parts.next()?, parts.next()?);
+            (parts.next()? == "(fetch)").then(|| (name.to_owned(), url.to_owned()))
+        })
+        .collect();
+    let resolved = output(cwd, &["config", "--get-regexp", r"^remote\..*\.gh-resolved$"]);
+    let Some(target) = base_repository(&remotes, resolved.as_deref().unwrap_or("")) else {
+        return Ok(Found::default());
+    };
+    let checkout = Checkout {
+        cwd,
+        remotes,
+        target,
+    };
+    let Some(head) = checkout.lookup_head(lookup) else {
+        return Ok(Found::default());
+    };
+    if (lookup.upstream.is_none() || head.remote.is_none())
+        && checkout.unpublished(&lookup.branch, &head)
+    {
+        return Ok(Found::default());
+    }
+    let Repository { host, owner, name } = &checkout.target;
+    let detail = |error: Value| {
+        error["detail"]
+            .as_str()
+            .map_or_else(|| error.to_string(), str::to_owned)
+    };
+    let token = github_token(cwd, host).map_err(detail)?;
+    // GraphQL cannot filter heads by owner, and names like a fork's `main` match thousands.
+    let by_owner = head
+        .owner()
+        .filter(|_| lookup.default.as_deref() == Some(head.branch.as_str()));
+    let list = |open: bool| -> Result<Vec<Value>, String> {
+        if let Some(by_owner) = by_owner {
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("head", &format!("{by_owner}:{}", head.branch))
+                .append_pair("state", if open { "open" } else { "all" })
+                .append_pair("sort", "created")
+                .append_pair("direction", "desc")
+                .append_pair("per_page", &PAGE.to_string())
+                .finish();
+            let path = format!("/repos/{owner}/{name}/pulls?{query}");
+            let body = github_rest("GET", host, &token, &path, None).map_err(detail)?;
+            let entries = body.as_array().ok_or("GitHub returned an invalid list.")?;
+            return Ok(entries.iter().map(from_rest).collect());
+        }
+        let states = open.then(|| vec!["OPEN"]);
+        let variables = json!({"owner":owner,"name":name,"head":head.branch,"states":states});
+        let data = github_graphql(host, &token, QUERY, variables).map_err(detail)?;
+        let nodes = data["repository"]["pullRequests"]["nodes"].as_array();
+        Ok(nodes.ok_or("The repository could not be read.")?.clone())
+    };
+    let nodes = list(false)?;
+    let full = nodes.len() >= PAGE;
+    let mut found = latest(nodes.iter().filter_map(candidate).collect(), &head);
+    // Forks reusing the head name can fill the page before the branch's own open one.
+    if full && found.as_ref().is_none_or(|found| found.state != "open") {
+        let open = list(true)?;
+        found = latest(open.iter().filter_map(candidate).collect(), &head).or(found);
+    }
+    let on_default = lookup.default.as_deref() == Some(lookup.branch.as_str());
+    Ok(found
+        // Merged or closed matches on the default branch are reverse-merge history.
+        .filter(|found| !on_default || found.state == "open")
+        .map_or_else(Found::default, |found| Found {
+            pr: found.pr,
+            head_sha: found.head_sha,
+        }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(number: u64, state: &str, updated: &str, repository: &str, cross: bool) -> Candidate {
+        let owner = repository.split('/').next().unwrap();
+        candidate(&json!({
+            "number": number, "title": "t", "url": "u", "baseRefName": "main",
+            "headRefName": "feature", "state": state, "updatedAt": updated,
+            "isCrossRepository": cross, "headRepository": {"nameWithOwner": repository},
+            "headRepositoryOwner": {"login": owner},
+        }))
+        .unwrap()
+    }
+
+    fn head(repository: &str, cross: bool) -> Head {
+        Head {
+            branch: "feature".into(),
+            repository: Some(repository.into()),
+            cross,
+            ..Head::default()
+        }
+    }
+
+    #[test]
+    fn an_open_match_wins_over_a_newer_merged_one_and_forks_are_left_out() {
+        let found = latest(
+            vec![
+                node(1, "MERGED", "2026-03-01T00:00:00Z", "acme/app", false),
+                node(2, "OPEN", "2026-01-01T00:00:00Z", "Acme/App", false),
+                node(3, "OPEN", "2026-02-01T00:00:00Z", "other/app", true),
+            ],
+            &head("acme/app", false),
+        )
+        .unwrap();
+        assert_eq!(found.number, 2);
+        assert_eq!(found.pr["updatedAt"], "2026-01-01T00:00:00.000Z");
+        assert!(found.pr.get("isDraft").is_none());
+    }
+
+    #[test]
+    fn a_fork_head_matches_only_its_own_repository() {
+        let fork = head("me/app", true);
+        assert!(matches(&node(1, "OPEN", "2026-01-01T00:00:00Z", "me/app", true), &fork));
+        assert!(!matches(&node(2, "OPEN", "2026-01-01T00:00:00Z", "me/app", false), &fork));
+        assert!(!matches(&node(3, "OPEN", "2026-01-01T00:00:00Z", "you/app", true), &fork));
+    }
+
+    #[test]
+    fn the_target_is_the_marked_remote_else_upstream() {
+        let remotes = [
+            ("origin".to_owned(), "git@github.com-work:me/app.git".to_owned()),
+            ("upstream".to_owned(), "https://github.com/acme/app".to_owned()),
+        ];
+        assert_eq!(base_repository(&remotes, "").unwrap().owner, "acme");
+        let marked = "remote.origin.gh-resolved base";
+        assert_eq!(base_repository(&remotes, marked).unwrap().owner, "me");
+        let local = [("origin".to_owned(), "../app.git".to_owned())];
+        assert_eq!(base_repository(&local, ""), None);
+    }
+}

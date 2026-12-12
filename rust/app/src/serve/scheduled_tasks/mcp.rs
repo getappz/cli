@@ -305,14 +305,14 @@ fn within_limits(db: &Connection, t: &Value, ceiling: &str, plan_only: bool) -> 
     Ok(())
 }
 
-fn limits<'a>(user: &'a McpPrincipal, parent: Option<&'a Value>) -> McpResult<(&'a str, bool)> {
+pub(crate) fn limits<'a>(user: &'a McpPrincipal, parent: Option<&'a Value>) -> McpResult<(&'a str, bool)> {
     let credential = user.runtime_mode_ceiling.as_str();
     let Some(parent) = parent else { return Ok((credential, user.plan_only)); };
     let live = string(parent, "runtimeMode")?;
     let ceiling = if rank(live)? < rank(credential)? { live } else { credential };
     Ok((ceiling, user.plan_only || parent["interactionMode"] == "plan"))
 }
-fn caller(db: &Connection, session: &str) -> McpResult<Option<Value>> {
+pub(crate) fn caller(db: &Connection, session: &str) -> McpResult<Option<Value>> {
     // Agent sessions are bound by the native MCP bridge, never by tool arguments.
     let present:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_agent_mcp_sessions')",[],|r|r.get(0)).map_err(|e|e.to_string())?;
     if !present {

@@ -57,20 +57,31 @@ pub fn load(path: &Path) -> io::Result<String> {
         read(recovery)?.ok_or_else(|| io::Error::other("empty environment ID recovery file"))?;
     let mut replacement = NamedTempFile::new_in(directory)?;
     writeln!(replacement, "{id}")?;
-    let mut replacement = replacement.into_temp_path();
+    replace(replacement.into_temp_path(), path, || {
+        Ok(read(path)?.as_deref() == Some(id.as_str()))
+    })?;
+    Ok(id)
+}
+
+/// Renames `temp` over `path`, unless `done` reports that someone else already has.
+pub fn replace(
+    mut temp: tempfile::TempPath,
+    path: &Path,
+    done: impl Fn() -> io::Result<bool>,
+) -> io::Result<()> {
     for attempt in 0.. {
-        if read(path)?.as_deref() == Some(id.as_str()) {
-            return Ok(id);
+        if done()? {
+            break;
         }
-        match replacement.persist(path) {
+        match temp.persist(path) {
             Ok(()) => break,
-            // Windows may temporarily deny a replace while another initializer has the file open.
+            // Windows may deny a replace for as long as a reader has the file open.
             Err(error)
                 if cfg!(windows)
                     && matches!(error.error.raw_os_error(), Some(5 | 32))
-                    && attempt < 5 =>
+                    && attempt < 7 =>
             {
-                replacement = error.path;
+                temp = error.path;
                 std::thread::sleep(std::time::Duration::from_millis(10 << attempt));
             }
             Err(error) => {
@@ -81,5 +92,5 @@ pub fn load(path: &Path) -> io::Result<String> {
             }
         }
     }
-    Ok(id)
+    Ok(())
 }

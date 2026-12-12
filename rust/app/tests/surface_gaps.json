@@ -328,7 +328,6 @@
       "link_pull_request",
       "link_pull_requests",
       "list_issues",
-      "list_thread_issues",
       "list_thread_pull_requests",
       "orchestrator_capabilities",
       "preview_dialog",

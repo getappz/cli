@@ -71,6 +71,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("list_scheduled_tasks", "List scheduled tasks in this thread's project, or all projects for an outside client."),
     ("delete_scheduled_task", "Delete a scheduled task by scheduledTaskId."),
     ("run_scheduled_task_now", "Run a scheduled task now with full access."),
+    ("list_thread_issues", "List the issues linked to a thread."),
     ("t3_theme_read", "Read T3 Code's own themes and the guide to restyle it: color roles and CSS selectors. Call before `t3_theme_set`."),
     ("t3_environment_read", "Read this server's identity and preferences."),
     ("t3_environment_preferences_update", "Update environment-wide preferences. Live full-access or default caller thread only. Omitted fields are unchanged; `customInstructions: ''` clears it."),
@@ -91,6 +92,9 @@ fn tool_schema(name: &str) -> Value {
     let mut required = vec![];
     match name {
         "t3_worktree_status" => {}
+        "list_thread_issues" => {
+            props = json!({"threadId":{"type":"string","description":"Thread to act on. Omit for this thread."}});
+        }
         "t3_project_read" | "t3_project_delete" => {
             props = json!({"environmentId":string,"projectId":string});
             required.push("projectId");
@@ -515,6 +519,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                         | "t3_thread_update"
                         | "t3_pending_request"
                         | "send_to_user"
+                        | "list_thread_issues"
                 )
                 // A forwarded call's refusal keeps the code the linked environment gave it.
                 || args.get("environmentId").is_some_and(|v| !v.is_null());
@@ -615,6 +620,10 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                         return Err(READ_ONLY_ATTACHMENT.into());
                     }
                     return pull_requests::call(&dir, &principal, &tool, &args);
+                }
+                if tool == "list_thread_issues" {
+                    return crate::provider_jobs::issue_links::thread_issues(&dir, principal.thread_id.as_deref(), &args)
+                        .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
                 }
                 if tool == "t3_theme_read" {
                     return crate::theme_cli::mcp::read(&dir, &args)

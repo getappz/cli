@@ -1,5 +1,6 @@
 //! Node's `issue/linkedThreads.ts`: the threads an issue is linked to.
 use super::{Result, open};
+use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -54,6 +55,67 @@ pub(crate) fn linked_threads(dir: &Path, input: &Value) -> Result<Value> {
         }
     }
     Ok(json!({ "threads": threads }))
+}
+
+/// `list_thread_issues`: the issues linked to a thread, the caller's own unless one is named.
+pub(crate) fn thread_issues(
+    dir: &Path,
+    caller: Option<&str>,
+    args: &Value,
+) -> std::result::Result<Value, (&'static str, String)> {
+    let thread_id = args["threadId"].as_str().or(caller).ok_or_else(|| {
+        (
+            "IssueThreadRequiredError",
+            "Pass threadId: this MCP client is not running inside a T3 thread.".to_owned(),
+        )
+    })?;
+    let payload = || -> Result<Option<Value>> {
+        let payload: Option<String> = open(dir)?
+            .query_row(
+                "SELECT payload_json FROM orchestration_v2_projection_threads
+                 WHERE thread_id=?1 AND deleted_at IS NULL",
+                [thread_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(payload.map(|raw| serde_json::from_str(&raw)).transpose()?)
+    };
+    let thread = payload()
+        .map_err(|_| {
+            (
+                "IssueLinkFailedError",
+                "Could not change the issue link.".to_owned(),
+            )
+        })?
+        .ok_or_else(|| {
+            (
+                "IssueThreadNotFoundError",
+                format!("Thread {thread_id} was not found."),
+            )
+        })?;
+    let issues: Vec<Value> = thread["issues"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|link| {
+            [
+                "projectId",
+                "tracker",
+                "host",
+                "scope",
+                "key",
+                "url",
+                "source",
+                "displayKey",
+                "title",
+            ]
+            .into_iter()
+            .map(|name| (name.to_owned(), link[name].clone()))
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+        })
+        .collect();
+    Ok(json!({ "issues": issues }))
 }
 
 #[cfg(test)]
@@ -121,5 +183,18 @@ mod tests {
             ]})
         );
         assert!(linked_threads(dir, &json!({"key":"7"})).is_err());
+
+        let own = thread_issues(dir, Some("older"), &json!({})).unwrap();
+        assert_eq!(own["issues"][0]["scope"], "O/R");
+        assert_eq!(
+            thread_issues(dir, Some("older"), &json!({"threadId":"deleted"}))
+                .unwrap_err()
+                .0,
+            "IssueThreadNotFoundError"
+        );
+        assert_eq!(
+            thread_issues(dir, None, &json!({})).unwrap_err().0,
+            "IssueThreadRequiredError"
+        );
     }
 }

@@ -208,6 +208,73 @@ pub(super) struct Capture {
     reference: String,
 }
 
+/// Node's checkpoint ref name for a scope's ordinal.
+pub(super) fn scope_ref(scope: &str, ordinal: i64) -> String {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::Digest;
+    let key = format!("{:x}", sha2::Sha256::digest(scope.as_bytes()));
+    format!("refs/t3/orchestration-v2/checkpoints/{}/ordinal/{ordinal}", URL_SAFE_NO_PAD.encode(&key[..32]))
+}
+
+fn commit(root: &Path, tree: &str) -> Result<String> {
+    let commit = String::from_utf8(run(git(root).args([
+        "-c",
+        "user.name=Appz Studio",
+        "-c",
+        "user.email=checkpoint@t3.local",
+        "-c",
+        "commit.gpgsign=false",
+        "commit-tree",
+        tree,
+        "-m",
+        "Appz Studio checkpoint",
+    ]))?)?;
+    Ok(commit.trim().to_owned())
+}
+
+// The provider turn waits on the baseline, so a folder too slow for this starts without one.
+const BASELINE_CAPTURE_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Node's captureBaseline: the folder as it was before the thread's first turn, which a diff from
+/// turn 0 reads. Later turns start from the previous turn's checkpoint.
+pub(super) fn capture_baseline(dir: &Path, rid: &str) -> Result<()> {
+    let db = open(dir)?;
+    // Side chats share the parent's worktree; a snapshot would capture the parent's edits.
+    let first: Option<(String, String)> = db.query_row(
+        "SELECT j.thread_id,coalesce(json_extract(t.payload_json,'$.worktreePath'),p.workspace_root)
+         FROM native_provider_jobs j JOIN orchestration_v2_projection_threads t ON t.thread_id=j.thread_id
+         JOIN projection_projects p ON p.project_id=j.project_id
+         JOIN orchestration_v2_projection_runs r ON r.run_id=j.run_id
+         WHERE j.run_id=?1 AND r.ordinal=1
+           AND coalesce(json_extract(t.payload_json,'$.lineage.sideChat'),0)=0",
+        [rid], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
+    let Some((thread, workspace)) = first else {
+        return Ok(());
+    };
+    let Some(root) = root(Path::new(&workspace))? else {
+        return Ok(());
+    };
+    let reference = scope_ref(&format!("rust-checkpoint-scope:{thread}"), 0);
+    // A requeued run keeps the snapshot taken before it first started.
+    if git(&root).args(["rev-parse", "--verify", "--quiet", &reference]).output()?.status.success() {
+        return Ok(());
+    }
+    let lock = folder_lock(&root);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let folder = root.clone();
+    std::thread::spawn(move || {
+        let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = sender.send(None);
+        let _ = sender.send(Some(snapshot(&folder)));
+    });
+    // Waiting for the folder's lock does not spend the budget.
+    receiver.recv()?;
+    let tree = receiver
+        .recv_timeout(BASELINE_CAPTURE_BUDGET)?
+        .ok_or("Checkpoint baseline was not captured")??;
+    retain(&root, &reference, &commit(&root, &tree)?)
+}
+
 pub(super) fn capture(dir: &Path, rid: &str) -> Result<Option<Capture>> {
     let db = open(dir)?;
     let workspace: String = db.query_row(
@@ -226,19 +293,7 @@ pub(super) fn capture(dir: &Path, rid: &str) -> Result<Option<Capture>> {
     let lock = folder_lock(&root);
     let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
     let tree = snapshot(&root)?;
-    let commit = String::from_utf8(run(git(&root).args([
-        "-c",
-        "user.name=Appz Studio",
-        "-c",
-        "user.email=checkpoint@t3.local",
-        "-c",
-        "commit.gpgsign=false",
-        "commit-tree",
-        &tree,
-        "-m",
-        "Appz Studio checkpoint",
-    ]))?)?;
-    retain(&root, &reference, commit.trim())?;
+    retain(&root, &reference, &commit(&root, &tree)?)?;
     Ok(Some(Capture { root, reference }))
 }
 
@@ -657,6 +712,51 @@ mod tests {
         let tree = snapshot(path).unwrap();
         let files = run(git(path).args(["ls-tree", "--name-only", &tree])).unwrap();
         assert_eq!(String::from_utf8(files).unwrap(), "marker\n");
+    }
+
+    /// The first turn's diff starts from the folder as it was before the provider ran.
+    #[test]
+    fn diffs_the_first_turn_from_its_baseline() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        let repository = tempfile::tempdir().unwrap();
+        let path = repository.path();
+        run(git(path).arg("init")).unwrap();
+        fs::write(path.join("marker"), "before\n").unwrap();
+        crate::migrations::startup::standalone(&dir.join("statev2.sqlite"), |_| Ok(())).unwrap();
+        let _workers = worker::prepare(dir, None).unwrap();
+        let mut db = open(dir).unwrap();
+        let at = now();
+        let tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at,tracked_folders_json)
+            VALUES('project','Project',?1,'[]',?2,?2,'[]')", params![path.to_str(), at]).unwrap();
+        let selection = json!({"instanceId":"codex","model":"gpt-5","options":[]});
+        projection::create_thread(
+            &tx, "thread", "project", "Thread", &selection, "codex", "full-access",
+            "default", "web", None, None, None, None, &at,
+        )
+        .unwrap();
+        let rid = uuid::Uuid::new_v4().to_string();
+        projection::create_run(
+            &tx, "thread", &rid, "message", &selection, "codex", "completed", false, None, &at,
+        )
+        .unwrap();
+        tx.execute("INSERT INTO native_provider_jobs(run_id,thread_id,project_id,selection,mode,prompt,state)
+            VALUES(?1,'thread','project','{}','full-access','','completed')", [&rid]).unwrap();
+        tx.commit().unwrap();
+
+        capture_baseline(dir, &rid).unwrap();
+        fs::write(path.join("marker"), "after\n").unwrap();
+        // A requeued run keeps its first baseline.
+        capture_baseline(dir, &rid).unwrap();
+        let captured = capture(dir, &rid).unwrap().unwrap();
+        let tx = db.transaction().unwrap();
+        record(&tx, &rid, &captured, &at).unwrap();
+        tx.commit().unwrap();
+
+        let diff = checkpoint_diff::read(dir, &json!({"threadId":"thread","toTurnCount":1}), true).unwrap();
+        let patch = diff["diff"].as_str().unwrap();
+        assert!(patch.contains("-before\n+after\n"), "{patch}");
     }
 
     #[test]

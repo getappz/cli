@@ -7,13 +7,17 @@ import { paired, seedProject, seedThread } from "./mcp_parity.mjs";
 const tool = "html_preview";
 
 // T3_TEST_PREVIEW_BROWSER points to an extracted Chrome for Testing shell directory.
-paired("HTML preview", async ({ home, state, client, native }, seen) => {
+paired("HTML preview", async ({ home, state, client, native, rpc }, seen) => {
   const thread = "preview-thread";
   seedProject(state, home);
   seedThread(state, thread);
   const outside = await client("read-only");
   seen.outside = (await outside.tools()).some(({ name }) => name === tool);
   NodeAssert.equal(seen.outside, false);
+
+  const config = await rpc("server.getConfig", {});
+  seen.htmlPreviewTheme = config.value?.environment.capabilities.htmlPreviewTheme;
+  NodeAssert.equal(seen.htmlPreviewTheme, true);
 
   if (!native) return;
   const agent = await client("full-access", thread);

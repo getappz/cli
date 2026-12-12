@@ -3,7 +3,9 @@ use rusqlite::OpenFlags;
 
 mod family;
 pub(crate) mod latest;
+mod trim;
 pub(crate) use family::pending_work;
+pub(crate) use trim::Trims;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -43,6 +45,24 @@ pub(super) fn snapshot(dir: &Path, archived: bool) -> Result<Value> {
         tx.commit()?;
         Ok(snapshot)
     })
+}
+
+/// The active snapshot a client asked to have trimmed, read in one transaction.
+pub(super) fn trimmed_snapshot(dir: &Path, trims: Trims) -> Result<Value> {
+    with_cached_reader(dir, |db| {
+        let tx = db.unchecked_transaction()?;
+        let mut snapshot = read_snapshot(&tx, false, false)?;
+        if trims != Trims::default() {
+            snapshot = trim::apply(&tx, &snapshot, trims, &now())?;
+        }
+        tx.commit()?;
+        Ok(snapshot)
+    })
+}
+
+fn now() -> String {
+    chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now())
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 pub(super) fn family(dir: &Path, thread_id: &str) -> Result<Value> {
@@ -213,9 +233,32 @@ pub(super) fn older_settled(dir: &Path, input: &Value) -> Result<Value> {
 pub(super) struct Feed {
     db: Option<Connection>,
     snapshot: Option<(i64, Arc<Value>)>,
+    /// Each trim of the current snapshot, so an unchanged one is not sent again.
+    trimmed: Vec<(Trims, Arc<Value>, Arc<Value>)>,
 }
 
 impl Feed {
+    pub(super) fn read_trimmed(&mut self, dir: &Path, trims: Trims) -> Result<Arc<Value>> {
+        let full = self.read(dir)?;
+        if trims == Trims::default() {
+            return Ok(full);
+        }
+        if let Some((_, source, trimmed)) = self.trimmed.iter().find(|entry| entry.0 == trims)
+            && Arc::ptr_eq(source, &full)
+        {
+            return Ok(trimmed.clone());
+        }
+        let trimmed = Arc::new(trim::apply(
+            self.db.as_ref().ok_or("Shell database is closed")?,
+            &full,
+            trims,
+            &now(),
+        )?);
+        self.trimmed.retain(|entry| entry.0 != trims);
+        self.trimmed.push((trims, full, trimmed.clone()));
+        Ok(trimmed)
+    }
+
     pub(super) fn read(&mut self, dir: &Path) -> Result<Arc<Value>> {
         self.read_with_activity(dir, false)
     }

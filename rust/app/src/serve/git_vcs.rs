@@ -1,5 +1,7 @@
+use super::{git_branch, git_pr};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
@@ -26,6 +28,16 @@ pub(super) fn git_cmd_input(
     args: &[&str],
     input: Option<&[u8]>,
 ) -> std::result::Result<(i32, String, String), String> {
+    git_cmd_env(cwd, args, input, None)
+}
+
+/// `index` replaces the repository's index for this command.
+pub(super) fn git_cmd_env(
+    cwd: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+    index: Option<&Path>,
+) -> std::result::Result<(i32, String, String), String> {
     // A file, so that a large input cannot deadlock against the output pipes.
     let input = match input {
         None => Stdio::null(),
@@ -46,6 +58,9 @@ pub(super) fn git_cmd_input(
         .env("GIT_TERMINAL_PROMPT", "0");
     for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"] {
         cmd.env_remove(key);
+    }
+    if let Some(index) = index {
+        cmd.env("GIT_INDEX_FILE", index);
     }
     let mut child = cmd
         .spawn()
@@ -151,7 +166,7 @@ fn current_branch(cwd: &Path) -> Option<String> {
     }
 }
 
-fn default_branch(cwd: &Path) -> Option<String> {
+pub(super) fn default_branch(cwd: &Path) -> Option<String> {
     if let Ok((0, out, _)) = git_cmd(cwd, &["symbolic-ref", "refs/remotes/origin/HEAD", "--short"]) {
         let trimmed = out.trim().strip_prefix("origin/").unwrap_or(out.trim());
         if !trimmed.is_empty() {
@@ -168,51 +183,16 @@ fn default_branch(cwd: &Path) -> Option<String> {
     None
 }
 
-/// Commits on `branch` since the base it was most likely cut from: the one T3 or
-/// `gh` recorded for it, else the default branch.
+/// Commits on `branch` since the base it was most likely cut from.
 fn ahead_of_base(cwd: &Path, branch: &str) -> u64 {
-    let output = |args: &[&str]| {
-        git_cmd(cwd, args)
-            .ok()
-            .filter(|(code, _, _)| *code == 0)
-            .map(|(_, out, _)| out.trim().to_owned())
-    };
-    let config = |key: &str| {
-        output(&["config", "--get", &format!("branch.{branch}.{key}")]).unwrap_or_default()
-    };
-    let exists = |name: &str| output(&["show-ref", "--verify", "--quiet", name]).is_some();
-    let recorded = config("t3-merge-base-ref");
-    let base = Some(recorded)
-        .filter(|name| name.starts_with("refs/") && exists(name))
-        .or_else(|| {
-            [
-                config("gh-merge-base"),
-                default_branch(cwd).unwrap_or_default(),
-                "main".to_owned(),
-                "master".to_owned(),
-            ]
-            .iter()
-            .map(|name| name.strip_prefix("origin/").unwrap_or(name))
-            .filter(|name| !name.is_empty() && *name != branch)
-            .find_map(|name| {
-                [
-                    format!("refs/remotes/origin/{name}"),
-                    format!("refs/heads/{name}"),
-                ]
-                .into_iter()
-                .find(|name| exists(name))
-            })
-        });
-    base.and_then(|base| {
-        output(&[
-            "rev-list",
-            "--count",
-            "--end-of-options",
-            &format!("{base}..HEAD"),
-        ])
-    })
-    .and_then(|count| count.parse().ok())
-    .unwrap_or(0)
+    git_branch::base(cwd, branch, false)
+        .and_then(|base| {
+            let range = format!("{}..HEAD", base.reference);
+            git_cmd(cwd, &["rev-list", "--count", "--end-of-options", &range]).ok()
+        })
+        .filter(|(code, _, _)| *code == 0)
+        .and_then(|(_, out, _)| out.trim().parse().ok())
+        .unwrap_or(0)
 }
 
 fn has_primary_remote(cwd: &Path) -> bool {
@@ -257,7 +237,15 @@ pub(super) fn handle(
     match tag {
         "vcs.init" => vcs_init(cwd, cwd_str),
         "vcs.refreshBranch" => Ok(Value::Null),
-        "vcs.refreshStatus" => vcs_refresh_status(cwd, cwd_str),
+        "vcs.refreshStatus" => vcs_refresh_status(cwd, true).map(|mut status| {
+            git_pr::apply(cwd, &mut status, default_branch(cwd), true);
+            if let Some(digest) = refs_digest(cwd) {
+                // A client that reloads for a new digest must not get the older list.
+                ref_cache.invalidate();
+                status["refsDigest"] = digest.into();
+            }
+            status
+        }),
         "vcs.listRefs" => vcs_list_refs(cwd, payload, ref_cache),
         "vcs.createRef" => vcs_create_ref(cwd, cwd_str, payload),
         "vcs.switchRef" => vcs_switch_ref(cwd, cwd_str, payload),
@@ -292,7 +280,30 @@ fn vcs_init(cwd: &Path, cwd_str: &str) -> std::result::Result<Value, Value> {
     Ok(Value::Null)
 }
 
-pub(super) fn vcs_refresh_status(cwd: &Path, _cwd_str: &str) -> std::result::Result<Value, Value> {
+/// Changes when the refs, `HEAD`, the shallow boundary or a worktree does, so a client can tell
+/// whether its branch list still holds. `None` when they cannot all be read.
+pub(super) fn refs_digest(cwd: &Path) -> Option<String> {
+    let read = |args: &[&str]| git_cmd(cwd, args).ok().filter(|(code, _, _)| *code == 0);
+    let (_, refs, _) = read(&["show-ref", "--head"])?;
+    // Exit 1 is a detached head.
+    let (code, head, _) = git_cmd(cwd, &["symbolic-ref", "--quiet", "HEAD"]).ok()?;
+    if code > 1 {
+        return None;
+    }
+    let (_, common, _) = read(&["rev-parse", "--git-common-dir"])?;
+    let shallow = match fs::read_to_string(cwd.join(common.trim()).join("shallow")) {
+        Ok(shallow) => shallow,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return None,
+    };
+    let (_, worktrees, _) = read(&["worktree", "list", "--porcelain"])?;
+    let snapshot = [refs, head, shallow, worktrees].join("\0");
+    let digest = Sha256::digest(snapshot.as_bytes());
+    Some(digest.iter().take(16).map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// `with_changes` adds the branch's totals since its base, which costs more Git processes.
+pub(super) fn vcs_refresh_status(cwd: &Path, with_changes: bool) -> std::result::Result<Value, Value> {
     // No optional locks: rewriting the index would look like a change to a status stream.
     let Ok((0, status_out, _)) = git_cmd(
         cwd,
@@ -399,6 +410,10 @@ pub(super) fn vcs_refresh_status(cwd: &Path, _cwd_str: &str) -> std::result::Res
         files.push(json!({ "path": path, "insertions": ins, "deletions": del }));
     }
     let has_changes = !files.is_empty();
+    let branch_changes = root
+        .as_deref()
+        .filter(|_| with_changes)
+        .and_then(|root| git_branch::changes(Path::new(root), branch.as_deref()));
 
     let mut working_tree = json!({
         "files": files,
@@ -409,7 +424,25 @@ pub(super) fn vcs_refresh_status(cwd: &Path, _cwd_str: &str) -> std::result::Res
         working_tree["rootPath"] = json!(r);
     }
 
-    Ok(json!({
+    // The branch's own remote, then origin.
+    let provider = has_remote
+        .then(|| {
+            branch
+                .as_deref()
+                .and_then(|branch| {
+                    let key = format!("branch.{branch}.remote");
+                    let (0, out, _) = git_cmd(cwd, &["config", "--get", &key]).ok()? else {
+                        return None;
+                    };
+                    Some(out.trim().to_owned()).filter(|name| !name.is_empty())
+                })
+                .and_then(|name| remote_url(cwd, &name))
+                .or_else(|| remote_url(cwd, "origin"))
+        })
+        .flatten()
+        .and_then(|url| crate::forge_urls::provider_info(&url));
+
+    let mut status = json!({
         "isRepo": true,
         "hasPrimaryRemote": has_remote,
         "isDefaultRef": is_default,
@@ -421,7 +454,14 @@ pub(super) fn vcs_refresh_status(cwd: &Path, _cwd_str: &str) -> std::result::Res
         "behindCount": behind,
         "aheadOfDefaultCount": ahead_of_default,
         "pr": null
-    }))
+    });
+    if let Some(provider) = provider {
+        status["sourceControlProvider"] = provider;
+    }
+    if let Some(changes) = branch_changes {
+        status["branchChanges"] = changes;
+    }
+    Ok(status)
 }
 
 pub(crate) fn loose_head_stamp(git: &Path) -> Option<(String, Option<String>)> {

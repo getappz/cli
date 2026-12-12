@@ -300,7 +300,7 @@ fn read_source(dir: &Path, id: &str, source: &Value) -> Value {
     snapshot
 }
 
-fn settings(dir: &Path) -> Value {
+pub(super) fn settings(dir: &Path) -> Value {
     let mut settings = fs::read_to_string(dir.join("settings.json"))
         .ok()
         .and_then(|text| crate::theme_cli::parse_settings(&text))

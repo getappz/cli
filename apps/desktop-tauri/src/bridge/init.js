@@ -99,11 +99,11 @@
     customElements.define("t3-preview-webview", T3PreviewWebview);
   }
 
-  const invoke = (cmd, args) => {
+  const invoke = (cmd, args, options) => {
     if (!I || typeof I.invoke !== "function") {
       return Promise.reject(new Error(`Tauri bridge unavailable: ${cmd}`));
     }
-    return I.invoke(cmd, args ?? {});
+    return I.invoke(cmd, args ?? {}, options);
   };
   const listen = (event, handler) => {
     if (!I || typeof I.transformCallback !== "function") return () => {};
@@ -244,9 +244,13 @@
     recording: {
       onInput: (listener) =>
         listen("desktop://preview-recording-input", (e) => listener((e && e.payload) || e)),
-      startScreencast: (tabId) => invoke("preview_recording_start", { tabId }),
+      captureFrame: (tabId) => invoke("preview_recording_start", { tabId }),
+      startScreencast: async () => {},
       stopScreencast: (tabId) => invoke("preview_recording_stop", { tabId }),
-      save: (tabId, mimeType, data) => invoke("preview_recording_save", { tabId, mimeType, data }),
+      save: (tabId, mimeType, data) =>
+        invoke("preview_recording_save", data, {
+          headers: { "x-t3-preview-tab-id": tabId, "x-t3-preview-mime-type": mimeType },
+        }),
     },
     onStateChange: (listener) =>
       listen("desktop://preview-tab-state", (e) => {

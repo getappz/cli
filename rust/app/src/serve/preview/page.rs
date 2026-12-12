@@ -145,6 +145,7 @@ pub(super) async fn wait_for(cdp: &mut Cdp, id: &str, args: &Value) -> Result<Va
             match engine::evaluate(cdp, script.as_str()).await {
                 Ok(Value::Bool(true)) => return Ok(()),
                 Ok(Value::String(_)) => return Err("Invalid CSS selector."),
+                _ if cdp.has_dialog() => return Err(engine::DIALOG_PENDING),
                 _ => tokio::time::sleep(POLL).await,
             }
         }

@@ -45,6 +45,7 @@ pub(crate) use queue_steer::{reorders_only, unpark};
 pub(crate) mod send_attachments;
 pub(crate) mod settlement;
 mod setup_script;
+pub(crate) mod stop_workflow;
 mod title;
 mod visit;
 mod worker;

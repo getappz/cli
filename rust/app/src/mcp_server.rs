@@ -50,6 +50,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("t3_thread_launch","Start a thread in a project."),
     ("t3_thread_send","Send a message to a thread."),
     ("t3_thread_interrupt","Interrupt a top-level thread's running turn. No `runId`: newest running turn. No effect when idle. For a delegate, use `task_cancel`."),
+    ("t3_workflow_stop","Stop a running Claude workflow in a thread. `subagentId`: coordinator from `t3_thread_read` 'activity'. Stops only the workflow, not the thread."),
     ("t3_thread_organize", "Pin, snooze, settle, archive, or mark a thread unread. Omit `threadId` for this thread. `snooze` needs `snoozedUntil`. Settling this thread applies at turn end. A failed turn or queued message leaves it active."),
     ("t3_submit_output", "Submit JSON matching the output schema requested for your current run."),
     ("html_render", "Show a finished HTML page (chart, diagram, mockup) inline in this thread, above your final reply. Do not announce or restate the page. Frame fits height to 20000px. On mobile, content past the given height scrolls. Frame width is reply width (728px desktop, about 360px phones), on the thread background. Leave html, body, and the outer element with no background color, no outer card, border, banner title, or side padding. This wins over any rule that sets a page background. T3 adds an overridable 8px html gutter for selection rings and shadows. Use fluid widths within it. A box that needs its own background gets 16px padding and var(--radius) corners. Give charts fixed pixel heights. Let content set the height. Do not use vh units or height:100% on html or body. Both are rejected or loop. Use theme CSS variables on :root, not fixed colors: --background, --foreground, --muted, --card, --popover, --secondary, --border, --ring, --primary, --accent, --destructive, --warning, --success, --info, --code-background (most have a matching -foreground; accent, destructive, and warning also have -surface), --chart-1 to --chart-6, --radius, --font-sans, --font-mono. The base sheet sets background, text, and font."),
@@ -225,6 +226,12 @@ fn tool_schema(name: &str) -> Value {
             }
             props["stop"] = json!({"type":"boolean"});
             required.push("threadId");
+        }
+        "t3_workflow_stop" => {
+            for key in ["environmentId", "threadId", "subagentId"] {
+                props[key] = string.clone();
+            }
+            required.extend(["threadId", "subagentId"]);
         }
         "t3_theme_read" => {
             props["themeId"] = json!({"type":"string","pattern":"^(?!(?:system|light|dark)$)[a-z0-9](?:[a-z0-9-]{0,47})$","description":"Also return this published theme's file."});
@@ -453,6 +460,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                         | "t3_project_delete"
                         | "t3_project_clone"
                         | "t3_thread_interrupt"
+                        | "t3_workflow_stop"
                 )
                 // A forwarded call's refusal keeps the code the linked environment gave it.
                 || args.get("environmentId").is_some_and(|v| !v.is_null());
@@ -598,6 +606,21 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                         link_origin::assert_same_link(&db, &principal, thread)?;
                     }
                     return crate::provider_jobs::interrupt::mcp_call(&dir, &principal, &args);
+                }
+                if tool == "t3_workflow_stop" {
+                    if !principal.scopes.iter().any(|s| s == "orchestration:operate") {
+                        return Err(READ_ONLY_ATTACHMENT.into());
+                    }
+                    let (Some(thread), Some(subagent)) = (args["threadId"].as_str(), args["subagentId"].as_str()) else {
+                        return Err(json!({"code":"invalid_params","message":"threadId and subagentId are required."}).to_string());
+                    };
+                    let db = Connection::open_with_flags(dir.join("statev2.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .map_err(|e| e.to_string())?;
+                    link_origin::assert_same_link(&db, &principal, thread)?;
+                    let reason = crate::provider_jobs::stop_workflow::stop_workflow(&dir, thread, subagent);
+                    let code = if reason == "unavailable" { "orchestration_error" } else { "invalid_request" };
+                    let message = crate::provider_jobs::stop_workflow::message(reason);
+                    return Err(json!({"code":code,"message":message}).to_string());
                 }
                 if tool == "t3_submit_output" {
                     return crate::provider_jobs::submit_output(&dir, &principal, &args).map_err(|e| e.to_string());

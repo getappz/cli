@@ -378,6 +378,20 @@ fn force_stop_thread(
     }
 }
 
+fn stop_workflow(authority: &auth::Authority, session: &str, id: &RpcId, payload: &Value) -> Value {
+    if !authority.has_scope(session, OPERATE_SCOPE) {
+        return scope_denied(id, OPERATE_SCOPE);
+    }
+    let (Some(thread), Some(subagent)) = (payload["threadId"].as_str(), payload["subagentId"].as_str()) else {
+        return exit(id, None);
+    };
+    let reason = crate::provider_jobs::stop_workflow::stop_workflow(authority.dir(), thread, subagent);
+    failure(
+        id,
+        json!({"_tag":"OrchestrationV2StopWorkflowError","threadId":thread,"subagentId":subagent,"reason":reason}),
+    )
+}
+
 fn workflow_read(authority: &auth::Authority, sid: &str, id: &RpcId, input: &Value) -> Value {
     if !authority.has_scope(sid, READ_SCOPE) {
         return read_denied(id);
@@ -1064,6 +1078,14 @@ async fn process(
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "orchestration.stopWorkflow" {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || stop_workflow(&a, &session, &request_id, &payload))
+                        .await
+                        .unwrap_or_else(|_| exit(id, None))
                 } else if input["tag"] == "orchestration.getWorkflowScript" {
                     let a = authority.clone();
                     let session = sid.clone();

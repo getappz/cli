@@ -1,7 +1,8 @@
 //! `git.runStackedAction`. So far `commit`, `push` and `commit_push`, committing everything or the
-//! chosen files with the client's own message, on a new feature branch if asked; any other request
-//! fails before it changes the repository.
+//! chosen files with the client's message or a generated one, on a new feature branch if asked; any
+//! other request fails before it changes the repository.
 
+use super::git_message::{self, Staged};
 use super::git_vcs::{
     default_branch, git_cmd, git_cmd_env, git_cmd_input, git_error, git_run, vcs_refresh_status,
 };
@@ -72,7 +73,12 @@ fn message_of(error: &Value) -> String {
 
 /// Runs the action, handing `publish` each progress event. An error returned here has already
 /// been reported as `action_failed`.
-pub(super) fn run(payload: &Value, publish: &mut dyn FnMut(Value)) -> Result<(), Value> {
+pub(super) fn run(
+    state: &Path,
+    project: Option<&str>,
+    payload: &Value,
+    publish: &mut dyn FnMut(Value),
+) -> Result<(), Value> {
     let mut emit = |mut event: Value| {
         for key in ["actionId", "cwd", "action"] {
             event[key] = payload[key].clone();
@@ -81,7 +87,8 @@ pub(super) fn run(payload: &Value, publish: &mut dyn FnMut(Value)) -> Result<(),
     };
     let mut phase = Value::Null;
     let mut created = None;
-    stacked(payload, &mut emit, &mut phase, &mut created).inspect_err(|error| {
+    let writer = Writer { state, project };
+    stacked(&writer, payload, &mut emit, &mut phase, &mut created).inspect_err(|error| {
         let mut event = json!({"kind":"action_failed","phase":phase,"message":message_of(error)});
         if let Some(branch) = &created {
             event["createdBranch"] = branch.as_str().into();
@@ -90,25 +97,31 @@ pub(super) fn run(payload: &Value, publish: &mut dyn FnMut(Value)) -> Result<(),
     })
 }
 
+/// Where generated messages get their settings.
+struct Writer<'a> {
+    state: &'a Path,
+    project: Option<&'a str>,
+}
+
 fn stacked(
+    writer: &Writer,
     payload: &Value,
     emit: &mut dyn FnMut(Value),
     phase: &mut Value,
     created: &mut Option<String>,
 ) -> Result<(), Value> {
     let cwd = payload["cwd"].as_str().map_or("", str::trim);
-    let message = payload["commitMessage"]
+    let mut message = payload["commitMessage"]
         .as_str()
         .map(|message| message.replace("\r\n", "\n").trim().to_owned())
         .unwrap_or_default();
     let action = payload["action"].as_str().unwrap_or("");
     let wants_commit = matches!(action, "commit" | "commit_push");
     let wants_push = matches!(action, "push" | "commit_push");
-    if !(wants_commit || wants_push) || (wants_commit && message.is_empty()) {
+    if !(wants_commit || wants_push) {
         return Err(refused(
             cwd,
-            "This server can only commit with a message you write, and push. Pull requests and \
-             generated messages are not ported yet.",
+            "This server can only commit and push. Pull requests are not ported yet.",
         ));
     }
     let selection = match &payload["filePaths"] {
@@ -158,25 +171,59 @@ fn stacked(
         emit(
             json!({"kind":"phase_started","phase":"branch","label":"Preparing feature branch..."}),
         );
-        let subject = message.lines().next().unwrap_or("").trim();
-        let name = feature_branch(dir, cwd, subject, selection.as_ref(), created)?;
+        let generate = message.is_empty();
+        let mut suggest = |current: Option<&str>, staged: &Staged| -> Result<String, Value> {
+            if !generate {
+                return Ok(message.lines().next().unwrap_or("").trim().to_owned());
+            }
+            let Writer { state, project } = *writer;
+            let written = git_message::generate(state, project, dir, current, staged, true)?;
+            message = formatted(&written);
+            Ok(written.branch.unwrap_or(written.subject))
+        };
+        let name = feature_branch(
+            dir,
+            cwd,
+            selection.as_ref(),
+            generate,
+            &mut suggest,
+            created,
+        )?;
         branch = json!({"status":"created","name":name});
     }
     let mut committed = skipped.clone();
     let mut sync_failed = false;
     if wants_commit {
         *phase = "commit".into();
-        emit(json!({"kind":"phase_started","phase":"commit","label":"Committing..."}));
-        let (subject, body) = message.split_once('\n').unwrap_or((message.as_str(), ""));
-        let (subject, body) = (subject.trim(), body.trim());
-        let message = (subject, body);
-        committed = match commit(dir, cwd, expected, message, selection.as_ref(), emit)? {
-            Some((sha, failed)) => {
-                sync_failed = failed;
-                json!({"status":"created","commitSha":sha,"subject":subject})
+        let mut ready = true;
+        if message.is_empty() {
+            emit(json!({
+                "kind":"phase_started","phase":"commit","label":"Generating commit message...",
+            }));
+            match staged_changes(dir, cwd, selection.as_ref(), true)? {
+                Some(staged) => {
+                    let current = head(dir, "GitVcsDriver.statusDetails")?;
+                    let Writer { state, project } = *writer;
+                    let current = current.as_deref();
+                    let written =
+                        git_message::generate(state, project, dir, current, &staged, false)?;
+                    message = formatted(&written);
+                }
+                None => ready = false,
             }
-            None => json!({"status":"skipped_no_changes"}),
-        };
+        }
+        committed = json!({"status":"skipped_no_changes"});
+        if ready {
+            emit(json!({"kind":"phase_started","phase":"commit","label":"Committing..."}));
+            let (subject, body) = message.split_once('\n').unwrap_or((message.as_str(), ""));
+            let (subject, body) = (subject.trim(), body.trim());
+            let text = (subject, body);
+            if let Some((sha, failed)) = commit(dir, cwd, expected, text, selection.as_ref(), emit)?
+            {
+                sync_failed = failed;
+                committed = json!({"status":"created","commitSha":sha,"subject":subject});
+            }
+        }
     }
     let mut push = skipped.clone();
     if wants_push {
@@ -193,6 +240,14 @@ fn stacked(
         "toast":toast,
     }}));
     Ok(())
+}
+
+fn formatted(message: &git_message::Message) -> String {
+    if message.body.is_empty() {
+        message.subject.clone()
+    } else {
+        format!("{}\n\n{}", message.subject, message.body)
+    }
 }
 
 /// Node's completion toast: what happened, and the next step to offer.
@@ -304,7 +359,7 @@ fn stage(dir: &Path, cwd: &str, selection: Option<&Selection>) -> Result<bool, V
     if let Some(selection) = selection {
         // Staging an empty result would overwrite what is already staged, so try a scratch index.
         if staged(git(dir, &["diff", "--cached", "--quiet"], STAGE)?)
-            && !stages_anything(dir, cwd, Some(selection))?
+            && staged_changes(dir, cwd, Some(selection), false)?.is_none()
         {
             return Ok(false);
         }
@@ -327,7 +382,7 @@ fn stage(dir: &Path, cwd: &str, selection: Option<&Selection>) -> Result<bool, V
     // Staging an empty result would overwrite what is already staged, so try a scratch index.
     if !merging
         && staged(git(dir, &["diff", "--cached", "--quiet"], STAGE)?)
-        && !stages_anything(dir, cwd, None)?
+        && staged_changes(dir, cwd, None, false)?.is_none()
     {
         return Ok(false);
     }
@@ -586,8 +641,9 @@ fn sync_index(
 fn feature_branch(
     dir: &Path,
     cwd: &str,
-    subject: &str,
     selection: Option<&Selection>,
+    describe: bool,
+    suggest: &mut dyn FnMut(Option<&str>, &Staged) -> Result<String, Value>,
     created: &mut Option<String>,
 ) -> Result<String, Value> {
     const STEP: &str = "GitVcsDriver.createRef";
@@ -604,24 +660,12 @@ fn feature_branch(
         Ok((branch, start))
     };
     let before = stands_at()?;
-    let changed = match selection {
-        None => stage(dir, cwd, None)?,
-        // A merge resolved to HEAD's tree still has a commit to record.
-        Some(_) => {
-            stages_anything(dir, cwd, selection)?
-                || git(
-                    dir,
-                    &["rev-parse", "--quiet", "--verify", "MERGE_HEAD"],
-                    STEP,
-                )?
-                .0 == 0
-        }
-    };
-    if !changed {
+    let Some(staged) = staged_changes(dir, cwd, selection, describe)? else {
         return Err(step_refused(
             "Cannot create a feature branch because there are no changes to commit.".into(),
         ));
-    }
+    };
+    let subject = suggest(before.0.as_deref(), &staged)?;
     let listed = git(
         dir,
         &[
@@ -632,7 +676,7 @@ fn feature_branch(
         ],
         "GitVcsDriver.listLocalBranchNames",
     )?;
-    let name = git_branch_name::unused(listed.1.lines(), subject);
+    let name = git_branch_name::unused(listed.1.lines(), &subject);
     // Another client may switch the checkout while this one stages.
     if stands_at()? != before {
         let was = before.0.as_deref().unwrap_or("The starting commit");
@@ -658,8 +702,14 @@ fn feature_branch(
     Ok(name)
 }
 
-/// Whether staging would leave something to commit, tried on a scratch index.
-fn stages_anything(dir: &Path, cwd: &str, selection: Option<&Selection>) -> Result<bool, Value> {
+/// What a commit would hold, tried on a scratch index; `None` when it would hold nothing.
+/// `describe` asks for the summary and patch a message is written from.
+fn staged_changes(
+    dir: &Path,
+    cwd: &str,
+    selection: Option<&Selection>,
+    describe: bool,
+) -> Result<Option<Staged>, Value> {
     const SCRATCH: &str = "GitVcsDriver.prepareCommitContext";
     let io = |e: std::io::Error| git_error(SCRATCH, "git", cwd, &e.to_string(), None);
     let scratch = tempfile::tempdir().map_err(io)?;
@@ -678,18 +728,28 @@ fn stages_anything(dir: &Path, cwd: &str, selection: Option<&Selection>) -> Resu
     };
     match selection {
         None => {
+            let unmerged = git(dir, &["diff", "--name-only", "--diff-filter=U"], SCRATCH)?;
+            if !unmerged.1.trim().is_empty() {
+                return Err(refused(
+                    cwd,
+                    "Resolve and stage the conflicted files before committing.",
+                ));
+            }
             let path = git(dir, &["rev-parse", "--git-path", "index"], SCRATCH)?;
             let index = dir.join(path.1.trim());
-            fs::copy(&index, &copy).map_err(io)?;
-            // Git trusts file stats older than its index, so the copy keeps the original's time.
-            let modified = fs::metadata(&index)
-                .and_then(|m| m.modified())
-                .map_err(io)?;
-            fs::File::options()
-                .write(true)
-                .open(&copy)
-                .and_then(|file| file.set_modified(modified))
-                .map_err(io)?;
+            // A new repository has no index yet.
+            if index.exists() {
+                fs::copy(&index, &copy).map_err(io)?;
+                // Git trusts file stats older than its index, so the copy keeps the original's time.
+                let modified = fs::metadata(&index)
+                    .and_then(|m| m.modified())
+                    .map_err(io)?;
+                fs::File::options()
+                    .write(true)
+                    .open(&copy)
+                    .and_then(|file| file.set_modified(modified))
+                    .map_err(io)?;
+            }
             checked(&["add", "-A"], None)?;
         }
         // Only the chosen files count, so start from HEAD rather than the real index.
@@ -703,5 +763,30 @@ fn stages_anything(dir: &Path, cwd: &str, selection: Option<&Selection>) -> Resu
             }
         }
     }
-    Ok(run(&["diff", "--cached", "--quiet"], None)?.0 != 0)
+    let diff = |args: &[&str]| -> Result<String, Value> {
+        let base = ["-c", "diff.relative=false", "diff", "--cached"];
+        let output = run(&[&base[..], args].concat(), None)?;
+        match output.0 {
+            0 => Ok(output.1),
+            _ => Err(failed(SCRATCH, cwd, &output)),
+        }
+    };
+    let summary = diff(&["--name-status"])?.trim().to_owned();
+    // Like `git commit`, a merge resolved to HEAD's tree still records its merge commit.
+    let merge_head = ["rev-parse", "--quiet", "--verify", "MERGE_HEAD"];
+    if summary.is_empty() && git(dir, &merge_head, SCRATCH)?.0 != 0 {
+        return Ok(None);
+    }
+    let patch = if describe {
+        diff(&[
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--patch",
+            "--minimal",
+        ])?
+    } else {
+        String::new()
+    };
+    Ok(Some(Staged { summary, patch }))
 }

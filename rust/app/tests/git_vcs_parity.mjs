@@ -17,6 +17,7 @@ const scenarios = [
   "git-stacked-push",
   "git-stacked-branch",
   "git-stacked-files",
+  "git-stacked-generate",
 ];
 if (args[0] === "--compare") {
   NodeAssert.default.ok(args[1], "pass the path to the Rust t3 binary");
@@ -59,6 +60,38 @@ let socket;
 
 try {
   await NodeFSP.mkdir(repoDir, { recursive: true });
+  if (scenario === "git-stacked-generate") {
+    // A stand-in for the Claude CLI; no provider is contacted.
+    const reply = JSON.stringify({
+      type: "result",
+      subtype: "success",
+      is_error: false,
+      structured_output: {
+        subject: "feat: Add the thing.",
+        body: "- one\n",
+        branch: "add-thing",
+      },
+    });
+    // The native server runs only native executables, so the stand-in is compiled.
+    const source = NodePath.join(base, "fake-claude.rs");
+    await NodeFSP.writeFile(
+      source,
+      `fn main() { let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink()); println!("{}", r#"${reply}"#); }\n`,
+    );
+    const binaryPath = NodePath.join(base, "fake-claude.exe");
+    NodeChildProcess.execFileSync("rustc", [source, "-o", binaryPath], { windowsHide: true });
+    const settings = JSON.stringify({
+      textGenerationModelSelection: { instanceId: "claudeAgent", model: "claude-haiku-5-5" },
+      providerInstances: {
+        codex: { driver: "codex", enabled: false, config: {} },
+        claudeAgent: { driver: "claudeAgent", enabled: true, config: { binaryPath } },
+      },
+    });
+    for (const state of ["dev", "userdata"]) {
+      await NodeFSP.mkdir(NodePath.join(base, state), { recursive: true });
+      await NodeFSP.writeFile(NodePath.join(base, state, "settings.json"), settings);
+    }
+  }
   const env = {
     ...process.env,
     CI: "1",
@@ -507,6 +540,42 @@ try {
     await change("another.txt");
     seen.merging = [await run(["another.txt"]), state()];
 
+    const forms = [base, base.replaceAll("\\", "/")].map((dir) => JSON.stringify(dir).slice(1, -1));
+    let text = JSON.stringify(seen);
+    for (const form of forms) text = text.replaceAll(form, "<base>");
+    output = JSON.parse(
+      text
+        .replace(/[0-9a-f]{40}/g, "<sha>")
+        .replace(/(Committed|Pushed) [0-9a-f]{7}/g, "$1 <short>")
+        .replace(/\[([^\]" ]+) [0-9a-f]{7,}\]/g, "[$1 <short>]"),
+    );
+  } else if (scenario === "git-stacked-generate") {
+    const git = (...args) =>
+      NodeChildProcess.execFileSync("git", args, {
+        cwd: repoDir,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+    const run = async (extra = {}) => {
+      const events = [];
+      const exit = await rpc(
+        "git.runStackedAction",
+        { actionId: "action-1", cwd: repoDir, action: "commit", ...extra },
+        events,
+      );
+      return { exit: exit._tag, events };
+    };
+    const change = (name) => NodeFSP.writeFile(NodePath.join(repoDir, name), `${name}\n`);
+    const seen = {};
+    git("branch", "-M", "main");
+    seen.nothing = await run();
+    await change("one.txt");
+    seen.generated = [await run(), git("log", "-1", "--format=%B")];
+    await change("two.txt");
+    await change("three.txt");
+    seen.chosen = [await run({ filePaths: ["two.txt"] }), git("status", "--porcelain=v1")];
+    seen.feature = [await run({ featureBranch: true }), git("log", "-1", "--format=%D %B")];
     const forms = [base, base.replaceAll("\\", "/")].map((dir) => JSON.stringify(dir).slice(1, -1));
     let text = JSON.stringify(seen);
     for (const form of forms) text = text.replaceAll(form, "<base>");

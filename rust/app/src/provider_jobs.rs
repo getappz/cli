@@ -49,6 +49,7 @@ pub(crate) mod settlement;
 mod setup_script;
 pub(crate) mod stop_workflow;
 mod title;
+pub(crate) use title::write_source_control_text;
 mod visit;
 mod worker;
 pub(crate) use worker::active_turn_count;

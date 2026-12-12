@@ -5,9 +5,17 @@ import * as NodeFSP from "node:fs/promises";
 import {
   HTML_RENDER_LAYOUT_GUIDE,
   HTML_RENDER_MAX_FIT_HEIGHT,
+  HTML_RENDER_MEASURE_FONTS,
   HTML_RENDER_THEME_GUIDE,
+  htmlRenderTheme,
+  htmlRenderThemeFragment,
   injectHtmlRenderBootstrap,
 } from "../../../packages/shared/src/htmlRender.ts";
+
+import {
+  T3_CODE_DARK_THEME_COLORS,
+  T3_CODE_LIGHT_THEME_COLORS,
+} from "../../../packages/shared/src/themePalettes.ts";
 
 const sources = new URL("../src/", import.meta.url);
 const headFile = new URL("mcp_server/html_render_head.txt", sources);
@@ -33,3 +41,13 @@ NodeAssert.ok(
   "the html_render description in mcp_server.rs differs from Node's",
 );
 console.log("html_render head and description match");
+
+for (const [appearance, colors] of [
+  ["dark", T3_CODE_DARK_THEME_COLORS],
+  ["light", T3_CODE_LIGHT_THEME_COLORS],
+]) {
+  const file = new URL(`mcp_server/html_preview_${appearance}.txt`, sources);
+  const fragment = htmlRenderThemeFragment(htmlRenderTheme(colors, appearance, HTML_RENDER_MEASURE_FONTS));
+  if (process.argv.includes("--write")) await NodeFSP.writeFile(file, fragment + "\n");
+  NodeAssert.equal((await NodeFSP.readFile(file, "utf8")).trimEnd(), fragment);
+}

@@ -36,6 +36,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("t3_thread_send","Send a message to a thread."),
     ("t3_thread_organize", "Pin, snooze, settle, archive, or mark a thread unread. Omit `threadId` for this thread. `snooze` needs `snoozedUntil`. Settling this thread applies at turn end. A failed turn or queued message leaves it active."),
     ("t3_submit_output", "Submit JSON matching the output schema requested for your current run."),
+    ("html_preview", "Check HTML before html_render. Returns PNG, contentHeight, and console output. Self-contained: inline <style> and <script>. Local images as absolute paths are inlined. Remote URLs load as-is. Theme and layout rules are in html_render."),
     ("html_render", "Show a finished HTML page (chart, diagram, mockup) inline in this thread, above your final reply. Do not announce or restate the page. Frame fits height to 20000px. On mobile, content past the given height scrolls. Frame width is reply width (728px desktop, about 360px phones), on the thread background. Leave html, body, and the outer element with no background color, no outer card, border, banner title, or side padding. This wins over any rule that sets a page background. T3 adds an overridable 8px html gutter for selection rings and shadows. Use fluid widths within it. A box that needs its own background gets 16px padding and var(--radius) corners. Give charts fixed pixel heights. Let content set the height. Do not use vh units or height:100% on html or body. Both are rejected or loop. Use theme CSS variables on :root, not fixed colors: --background, --foreground, --muted, --card, --popover, --secondary, --border, --ring, --primary, --accent, --destructive, --warning, --success, --info, --code-background (most have a matching -foreground; accent, destructive, and warning also have -surface), --chart-1 to --chart-6, --radius, --font-sans, --font-mono. The base sheet sets background, text, and font."),
     ("t3_attachment_prepare_upload", "Get an upload URL. POST the file's exact bytes to `uploadUrl` (else this server's `relativeUrl`), then send via `t3_thread_send_attachments` with the returned `attachmentId`."),
     ("t3_attachment_discard", "Discard a pending upload prepared by this caller."),
@@ -171,6 +172,12 @@ fn tool_schema(name: &str) -> Value {
             props["action"] = json!({"type":"string","enum":["pin","unpin","snooze","unsnooze","settle","unsettle","archive","unarchive","mark_unread"]});
             required.push("action");
         }
+        "html_preview" => {
+            props["path"] = json!({"type":"string","description":"Absolute .html file path."});
+            props["html"] = json!({"type":"string","minLength":1,"maxLength":512000,"description":"Inline HTML."});
+            props["width"] = json!({"type":"integer","description":"CSS pixels, 240 to 1600. Default 728. Use about 390 for phones."});
+            props["appearance"] = json!({"type":"string","enum":["dark","light"],"description":"Override viewer mode."});
+        }
         "html_render" => {
             props["path"] = json!({"type":"string","description":"Absolute .html file path."});
             props["html"] = json!({"type":"string","minLength":1,"maxLength":512000,"description":"Inline HTML."});
@@ -268,7 +275,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
         "ping" => json!({}),
         "tools/list" => {
             json!({"tools":TOOLS.iter().chain(pull_requests::TOOLS).filter(|(name,_)|
-                (!matches!(*name, "t3_submit_output" | "html_render") || principal.thread_id.is_some())
+                (!matches!(*name, "t3_submit_output" | "html_render" | "html_preview") || principal.thread_id.is_some())
                     && crate::environment_cli::allowed_tool(&principal,name,&json!({}))
             ).map(|(name,description)|json!({"name":name,"description":description,"inputSchema":tool_schema(name)})).collect::<Vec<_>>()})
         }
@@ -284,7 +291,8 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
             let args = params["arguments"].clone();
             // This tool's refusals carry their own code.
             let plain = pull_requests::serves(&tool);
-            let coded = plain
+            let preview = tool == "html_preview";
+            let coded = plain || preview
                 || matches!(
                     tool.as_str(),
                     "t3_thread_send_attachments" | "t3_thread_organize" | "html_render" | "t3_theme_read"
@@ -330,6 +338,13 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
                     let server = authority.clone();
                     let close = move |thread: &str| server.close_idle_terminals(thread);
                     return crate::provider_jobs::organize::mcp_call(&dir, &args, &principal, plan, close)
+                        .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
+                if preview {
+                    if principal.thread_id.is_none() {
+                        return Err("Access denied.".into());
+                    }
+                    return html_render::preview(&dir, &principal, &args)
                         .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
                 }
                 // Only a thread's agent can render, read-only runs included.
@@ -407,6 +422,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
             })
             .await;
             match result {
+                Ok(Ok(data)) if preview => data,
                 Ok(Ok(data)) => {
                     json!({"structuredContent":data,"content":[{"type":"text","text":data.to_string()}]})
                 }
@@ -422,12 +438,22 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
                     if error["code"] == "invalid_params" {
                         return rpc_error(id, -32602, error["message"].as_str().unwrap_or_default());
                     }
-                    // Node's pull request tools answer with the message alone.
-                    let text = match error["message"].as_str() {
-                        Some(message) if plain => message.to_owned(),
-                        _ => error.to_string(),
-                    };
-                    json!({"isError":true,"content":[{"type":"text","text":text}]})
+                    if preview {
+                        let message = error["message"].as_str().unwrap_or("HTML preview failed.");
+                        json!({
+                            "isError":true,
+                            "structuredContent":{"error":{"_tag":"OrchestratorMcpFailure",
+                                "operation":"preview","failureCount":1,"message":message}},
+                            "content":[{"type":"text","text":message}],
+                        })
+                    } else {
+                        // Node's pull request tools answer with the message alone.
+                        let text = match error["message"].as_str() {
+                            Some(message) if plain => message.to_owned(),
+                            _ => error.to_string(),
+                        };
+                        json!({"isError":true,"content":[{"type":"text","text":text}]})
+                    }
                 }
                 Err(_) => return rpc_error(id, -32603, "Internal error"),
             }

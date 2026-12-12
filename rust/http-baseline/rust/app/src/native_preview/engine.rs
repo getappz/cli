@@ -425,7 +425,35 @@ pub(crate) async fn connect_webview(endpoint: String) -> Result<Cdp> {
     ))
 }
 
+pub(crate) const DIALOG_PENDING: &str =
+    "A browser dialog is pending. Read preview_status and use preview_dialog first.";
+
+fn update_dialog(dialog: &mut Value, method: &str, params: &Value) -> bool {
+    match method {
+        "Page.javascriptDialogOpening" => {
+            *dialog = params.clone();
+            true
+        }
+        "Page.javascriptDialogClosed" => {
+            *dialog = Value::Null;
+            false
+        }
+        _ => false,
+    }
+}
+
 impl Cdp {
+    pub(crate) fn dialog(&mut self) -> Option<&mut Value> {
+        match self {
+            Self::Webview(_) => None,
+            Self::Obscura(client) => Some(client.dialog()),
+        }
+    }
+
+    pub(crate) fn has_dialog(&mut self) -> bool {
+        self.dialog().is_some_and(|dialog| !dialog.is_null())
+    }
+
     pub(crate) async fn await_webview_gate(&mut self) -> bool {
         let Self::Webview(connection) = self else {
             return false;

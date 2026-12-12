@@ -1,6 +1,6 @@
 use super::*;
 use axum::http::header;
-use futures_util::SinkExt;
+use futures_util::{FutureExt, SinkExt};
 use std::{
     io,
     path::PathBuf,
@@ -60,9 +60,22 @@ pub(crate) struct Client {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
     session: Option<String>,
     sequence: u64,
+    dialog: Value,
 }
 
 impl Client {
+    #[cfg(test)]
+    pub(crate) async fn test_connection(endpoint: String) -> Result<Self> {
+        let (socket, _) = connect_async(endpoint).await?;
+        Ok(Self {
+            _child: Box::new(|| Ok(None)),
+            socket,
+            session: None,
+            sequence: 0,
+            dialog: Value::Null,
+        })
+    }
+
     pub(crate) async fn start<F>(
         executable: &std::path::Path,
         spawn: impl FnOnce(Process) -> io::Result<F>,
@@ -123,6 +136,7 @@ impl Client {
             socket,
             session: None,
             sequence: 0,
+            dialog: Value::Null,
         };
         let target = client
             .command("Target.createTarget", json!({"url":"about:blank"}))
@@ -143,6 +157,10 @@ impl Client {
     }
 
     async fn command(&mut self, method: &str, params: Value) -> Result<Value> {
+        let resolving_dialog = method == "Page.handleJavaScriptDialog";
+        if !resolving_dialog && !self.dialog().is_null() {
+            return Err(DIALOG_PENDING.into());
+        }
         self.sequence += 1;
         let id = self.sequence;
         let mut request = json!({"id":id,"method":method,"params":params});
@@ -155,6 +173,10 @@ impl Client {
         while let Some(frame) = self.socket.next().await {
             if let Frame::Text(text) = frame? {
                 let reply: Value = serde_json::from_str(&text)?;
+                // A modal can suspend the command that opened it. Release the tab for a reply.
+                if self.record_event(&reply) && !resolving_dialog {
+                    return Err(DIALOG_PENDING.into());
+                }
                 if reply["id"] == id {
                     if let Some(error) = reply["error"]["message"].as_str() {
                         return Err(error.to_owned().into());
@@ -164,6 +186,28 @@ impl Client {
             }
         }
         Err("The Obscura connection closed.".into())
+    }
+
+    fn record_event(&mut self, reply: &Value) -> bool {
+        if reply["sessionId"].as_str() != self.session.as_deref() {
+            return false;
+        }
+        update_dialog(
+            &mut self.dialog,
+            reply["method"].as_str().unwrap_or_default(),
+            &reply["params"],
+        )
+    }
+
+    pub(crate) fn dialog(&mut self) -> &mut Value {
+        while let Some(Some(Ok(frame))) = self.socket.next().now_or_never() {
+            if let Frame::Text(text) = frame {
+                if let Ok(reply) = serde_json::from_str(&text) {
+                    self.record_event(&reply);
+                }
+            }
+        }
+        &mut self.dialog
     }
 
     pub(crate) async fn execute<T: Command>(&mut self, command: T) -> Result<T::Response> {

@@ -10,6 +10,7 @@ use axum::{
     http::{Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use chromiumoxide::cdp::browser_protocol::page::{EnableParams, HandleJavaScriptDialogParams};
 use engine::{BUDGET, Cdp, Operation, Result, obscura_client};
 use serde_json::{Value, json};
 use std::{
@@ -21,6 +22,7 @@ use std::{
     },
     time::Duration,
 };
+use unicode_segmentation::UnicodeSegmentation;
 use uuid::Uuid;
 
 pub(crate) const TOKEN_PREFIX: &str = "native-preview-";
@@ -35,6 +37,10 @@ const TOOLS: &[(&str, &str)] = &[
     (
         "preview_status",
         "Report tabs in this run, or report the URL and title of one tab.",
+    ),
+    (
+        "preview_dialog",
+        "Answer a pending browser dialog from preview_status. Use promptText for prompts. Headless tabs only (open:false).",
     ),
     (
         "preview_navigate",
@@ -297,7 +303,14 @@ impl Preview {
                 None,
             ));
         }
-        let id = args["tabId"].as_str().ok_or("Supply a Preview tabId.")?;
+        let id = match args.get("tabId") {
+            None if tool == "preview_dialog" && tabs.len() == 1 => {
+                tabs.keys().next().unwrap().clone()
+            }
+            Some(Value::String(id)) => id.clone(),
+            _ => return Err("Supply a Preview tabId.".into()),
+        };
+        let id = id.as_str();
         let tab = tabs
             .get_mut(id)
             .ok_or("This run does not own that Preview tab.")?;
@@ -313,7 +326,7 @@ impl Preview {
         if shown
             && matches!(
                 tool,
-                "preview_evaluate" | "preview_resize" | "preview_set_appearance"
+                "preview_evaluate" | "preview_resize" | "preview_set_appearance" | "preview_dialog"
             )
         {
             return Err(
@@ -333,6 +346,9 @@ impl Preview {
                 &mut visible
             }
         };
+        if !matches!(tool, "preview_dialog" | "preview_status") && cdp.has_dialog() {
+            return Err(engine::DIALOG_PENDING.into());
+        }
         // These bound their own run time.
         if tool == "preview_evaluate" {
             return Ok((page::evaluate(cdp, args).await?, Some(backend)));
@@ -343,6 +359,10 @@ impl Preview {
         let value = tokio::time::timeout(BUDGET, async {
             match tool {
                 "preview_act" if args["action"] != "click" => return page::act(cdp, args).await,
+                "preview_dialog" => {
+                    resolve_dialog(cdp, args).await?;
+                    return status(id, cdp, shown).await;
+                }
                 "preview_status" => return status(id, cdp, shown).await,
                 "preview_resize" => return page::resize(cdp, id, args).await,
                 "preview_set_appearance" => return page::set_appearance(cdp, id, args).await,
@@ -350,9 +370,11 @@ impl Preview {
             }
             let operation = engine::operation(message)
                 .ok_or("Unsupported native Preview operation or arguments.")?;
-            let value = engine::operate(cdp, &operation, &self.artifacts)
-                .await?
-                .ok_or("Native Preview cannot snapshot this document.")?;
+            let value = engine::operate(cdp, &operation, &self.artifacts).await;
+            if matches!(operation, Operation::Navigate { .. }) && cdp.has_dialog() {
+                return status(id, cdp, shown).await;
+            }
+            let value = value?.ok_or("Native Preview cannot snapshot this document.")?;
             if matches!(operation, Operation::Navigate { .. }) {
                 return status(id, cdp, shown).await;
             }
@@ -456,8 +478,11 @@ impl Preview {
         url: Option<&str>,
         shown: bool,
     ) -> Result<Value> {
+        if !shown {
+            engine::execute(cdp, EnableParams::default()).await?;
+        }
         if let Some(url) = url {
-            engine::operate(
+            let navigation = engine::operate(
                 cdp,
                 &Operation::Navigate {
                     url,
@@ -465,7 +490,10 @@ impl Preview {
                 },
                 &self.artifacts,
             )
-            .await?;
+            .await;
+            if !cdp.has_dialog() {
+                navigation?;
+            }
         }
         status(id, cdp, shown).await
     }
@@ -491,15 +519,72 @@ impl Tab {
     }
 }
 
+async fn resolve_dialog(cdp: &mut Cdp, args: &Value) -> Result<()> {
+    let accept = args["accept"]
+        .as_bool()
+        .ok_or("accept must be a boolean.")?;
+    let prompt_text = args
+        .get("promptText")
+        .map(|value| value.as_str().ok_or("promptText must be a string."))
+        .transpose()?;
+    let dialog = cdp.dialog().ok_or("No dialog is pending.")?;
+    if dialog.is_null() {
+        return Err("No dialog is pending.".into());
+    }
+    if args.get("authChallengeId").is_some() {
+        return Err(
+            "The browser dialog has changed. Read its current status before responding.".into(),
+        );
+    }
+    let previous = dialog.clone();
+    let command = HandleJavaScriptDialogParams {
+        accept,
+        prompt_text: prompt_text.filter(|_| accept).map(str::to_owned),
+    };
+    engine::execute(cdp, command).await?;
+    if let Some(dialog) = cdp.dialog()
+        && *dialog == previous
+    {
+        *dialog = Value::Null;
+    }
+    Ok(())
+}
+
+fn dialog_text(value: &Value) -> &str {
+    let text = value.as_str().unwrap_or_default();
+    let mut remaining = 4000usize;
+    for (offset, grapheme) in text.grapheme_indices(true) {
+        match remaining.checked_sub(grapheme.encode_utf16().count()) {
+            Some(count) => remaining = count,
+            None => return &text[..offset],
+        }
+    }
+    text
+}
+
 async fn status(id: &str, cdp: &mut Cdp, shown: bool) -> Result<Value> {
-    let page = engine::evaluate(
-        cdp,
-        "({url:location.href,title:document.title,loading:document.readyState!=='complete'})",
-    )
-    .await?;
+    let page = if !cdp.has_dialog() {
+        engine::evaluate(
+            cdp,
+            "({url:location.href,title:document.title,loading:document.readyState!=='complete'})",
+        )
+        .await
+    } else {
+        Ok(Value::Null)
+    };
+    let pending = cdp.dialog().filter(|dialog| !dialog.is_null());
+    let (page, dialog) = if let Some(pending) = pending {
+        (
+            json!({"url":pending["url"],"loading":false}),
+            json!({"type":pending["type"],"message":dialog_text(&pending["message"]),
+                "defaultValue":dialog_text(&pending["defaultPrompt"])}),
+        )
+    } else {
+        (page?, Value::Null)
+    };
     Ok(
         json!({"available":true,"visible":shown,"tabId":id,"url":page["url"],"title":page["title"],
-        "loading":page["loading"],"control":{"owner":"agent","ownedByCaller":true,"generation":1}}),
+        "loading":page["loading"],"dialog":dialog,"control":{"owner":"agent","ownedByCaller":true,"generation":1}}),
     )
 }
 
@@ -517,6 +602,10 @@ fn schema(tool: &str) -> Value {
             vec![],
         ),
         "preview_status" => (json!({"tabId":tab}), vec![]),
+        "preview_dialog" => (
+            json!({"tabId":tab,"accept":boolean,"promptText":string,"authChallengeId":string}),
+            vec!["accept"],
+        ),
         "preview_navigate" => (
             json!({"tabId":tab,"url":string,
             "readiness":{"enum":["load","domContentLoaded"]}}),
@@ -580,6 +669,88 @@ mod tests {
     fn request(name: &str, arguments: Value) -> Value {
         json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
             "params":{"name":name,"arguments":arguments}})
+    }
+
+    #[tokio::test]
+    async fn reports_a_pending_dialog_and_resolves_it_explicitly() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        let peer = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let evaluation = socket.next().await.unwrap().unwrap();
+            let evaluation: Value = serde_json::from_str(evaluation.to_text().unwrap()).unwrap();
+            assert_eq!(evaluation["method"], "Runtime.evaluate");
+            socket
+                .send(Message::Text(
+                    json!({
+                        "method":"Page.javascriptDialogOpening",
+                        "params":{"url":"http://localhost:5173/","type":"prompt",
+                            "message":format!("Delete row?{}😀", " ".repeat(3988)),
+                    "defaultPrompt":format!("Delete row?{}🇺🇸", " ".repeat(3987)),
+                    "hasBrowserHandler":true}
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            let response = socket.next().await.unwrap().unwrap();
+            let response: Value = serde_json::from_str(response.to_text().unwrap()).unwrap();
+            assert_eq!(response["method"], "Page.handleJavaScriptDialog");
+            assert_eq!(
+                response["params"],
+                json!({"accept":true,"promptText":"yes"})
+            );
+            for data in [
+                json!({"method":"Page.javascriptDialogClosed","params":{"result":true,"userInput":"yes"}}),
+                json!({"id":evaluation["id"],"result":{"result":{"value":null}}}),
+                json!({"id":response["id"],"result":{}}),
+            ] {
+                socket
+                    .send(Message::Text(data.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let mut cdp = Cdp::Obscura(
+            obscura_client::Client::test_connection(endpoint)
+                .await
+                .unwrap(),
+        );
+        let pending = status("tab", &mut cdp, false).await.unwrap();
+        assert_eq!(pending["title"], Value::Null);
+        assert_eq!(
+            pending["dialog"],
+            json!({
+                "type":"prompt",
+                "message":format!("Delete row?{}", " ".repeat(3988)),
+                "defaultValue":format!("Delete row?{}", " ".repeat(3987))
+            })
+        );
+        assert_eq!(
+            resolve_dialog(&mut cdp, &json!({"accept":false,"authChallengeId":"stale"}))
+                .await
+                .unwrap_err()
+                .to_string(),
+            "The browser dialog has changed. Read its current status before responding."
+        );
+        resolve_dialog(&mut cdp, &json!({"accept":true,"promptText":"yes"}))
+            .await
+            .unwrap();
+        assert!(!cdp.has_dialog());
+        assert_eq!(
+            resolve_dialog(&mut cdp, &json!({"accept":false}))
+                .await
+                .unwrap_err()
+                .to_string(),
+            "No dialog is pending."
+        );
+        peer.await.unwrap();
     }
 
     #[tokio::test]

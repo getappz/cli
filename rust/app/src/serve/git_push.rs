@@ -327,6 +327,16 @@ fn is_alias_of_head(branch: &str, upstream_branch: &str, upstream_ref: &str) -> 
             && upstream_ref.ends_with(&format!("/{branch}")))
 }
 
+/// Where a push of `branch` goes: the remote, the branch there, and whether a push remote
+/// separate from the upstream takes it.
+pub(super) fn destination(dir: &Path, branch: &str) -> Option<(String, String, bool)> {
+    let repo = Repo { dir };
+    let has_upstream = repo.upstream(branch).is_some();
+    let found = repo.destination(branch, has_upstream)?;
+    let elsewhere = found.push_remote.is_some();
+    Some((found.remote, found.branch, elsewhere))
+}
+
 /// Pushes the checked out branch and returns the action's `push` result.
 pub(super) fn push_current_branch(dir: &Path, expected: Option<&str>) -> Result<Value, Value> {
     let repo = Repo { dir };

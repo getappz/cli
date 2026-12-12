@@ -136,10 +136,17 @@ fn history_page(dir: &Path, id: &str, query: &str) -> std::result::Result<Value,
         around
     } else {
         let mut target = target;
-        let window = if target.is_none() && !work {
-            windowed(&tx, id, &cursor, deferred).map_err(|_| internal)?
+        // A jump that stays with the page keeps every work row but the target's group.
+        let inline_limit = if target.is_some() && !detached {
+            1
         } else {
+            150
+        };
+        let window = if work {
             None
+        } else {
+            windowed(&tx, id, &cursor, deferred.then_some(inline_limit), target)
+                .map_err(|_| internal)?
         };
         // A window already ends at the cursor, and is folded if the page folds.
         let folded = window.is_some();
@@ -197,12 +204,8 @@ fn history_page(dir: &Path, id: &str, query: &str) -> std::result::Result<Value,
             entries = history::work_page(&tx, entries, start).map_err(|_| internal)?;
             target = None;
         } else if deferred && !folded {
-            let limit = if target.is_some() && !detached {
-                1
-            } else {
-                150
-            };
-            entries = fold_history(&tx, entries, end, limit, target).map_err(|_| internal)?;
+            entries =
+                fold_history(&tx, entries, end, inline_limit, target).map_err(|_| internal)?;
         } else {
             entries.truncate(end);
         }
@@ -278,7 +281,7 @@ fn detached_page(
             id: "",
             inclusive: false,
         };
-        let window = folded_window(db, id, &before, Some(target))?;
+        let window = grown_window(db, id, &before, Some(150), Some(target), false)?;
         let (items, next) = page(
             db,
             &window.entries,
@@ -439,8 +442,15 @@ const WINDOW: usize = 501;
 const OPEN_WINDOW: usize = 503;
 
 /// Reads a history page's rows for a thread with no inherited history; anything else
-/// (forks, near jumps, unresolvable cursors) goes through the whole index.
-fn windowed(db: &Connection, id: &str, cursor: &Cursor, fold: bool) -> Result<Option<Window>> {
+/// (forks, unresolvable cursors) goes through the whole index. `inline_limit` is set when the
+/// page folds work, and `target` when it must reach back to an entry.
+fn windowed(
+    db: &Connection,
+    id: &str,
+    cursor: &Cursor,
+    inline_limit: Option<usize>,
+    target: Option<&str>,
+) -> Result<Option<Window>> {
     if cursor.st != id || !history::is_standalone(db, id)? {
         return Ok(None);
     }
@@ -459,20 +469,23 @@ fn windowed(db: &Connection, id: &str, cursor: &Cursor, fold: bool) -> Result<Op
     } else {
         return Ok(None);
     };
-    if fold {
-        folded_window(db, id, &bound, None).map(Some)
+    if inline_limit.is_some() || target.is_some() {
+        grown_window(db, id, &bound, inline_limit, target, target.is_some()).map(Some)
     } else {
         tail_window(db, id, &bound, WINDOW).map(Some)
     }
 }
 
-/// `tail_window` for a page that folds finished work. Runs are read whole so their groups come
-/// out as in the whole index, and rows are read further back until no page can reach the start.
-fn folded_window(
+/// `tail_window` for a page that folds finished work or jumps to `target`. Folded runs are read
+/// whole so their groups come out as in the whole index, and rows are read further back until no
+/// page can reach the start, or with `reach` until the page can reach `target`.
+fn grown_window(
     db: &Connection,
     id: &str,
     bound: &history::Bound<'_>,
-    retain: Option<&str>,
+    inline_limit: Option<usize>,
+    target: Option<&str>,
+    reach: bool,
 ) -> Result<Window> {
     let mut rows = OPEN_WINDOW;
     loop {
@@ -482,7 +495,8 @@ fn folded_window(
             .first()
             .filter(|_| more)
             .map(|first| (first.ordinal, first.id.clone()));
-        if let Some((low, high)) = history::work_run_extent(db, &entries)?
+        if inline_limit.is_some()
+            && let Some((low, high)) = history::work_run_extent(db, &entries)?
             && let (Some(first), Some(last)) = (entries.first(), entries.last())
         {
             entries = history::between(db, id, low.min(first.ordinal), high.max(last.ordinal))?;
@@ -491,16 +505,33 @@ fn folded_window(
             (entry.ordinal, entry.id.as_str()) < (bound.ordinal, bound.id)
                 || (bound.inclusive && entry.ordinal == bound.ordinal && entry.id == bound.id)
         });
-        entries = fold_history(db, entries, end, 150, retain)?;
+        match inline_limit {
+            Some(limit) => entries = fold_history(db, entries, end, limit, target)?,
+            None => entries.truncate(end),
+        }
         if let Some((ordinal, first)) = &start {
             entries
                 .retain(|entry| (entry.ordinal, entry.id.as_str()) >= (*ordinal, first.as_str()));
         }
-        // A page holds at most 500 rows and 20 turns, and the open path reads at most 502.
-        if !more
-            || entries.len() >= OPEN_WINDOW
-            || entries.iter().filter(|entry| entry.starts_turn).count() > 20
-        {
+        // A page holds at most 500 rows and 20 turns, and the open path reads at most 502. A page
+        // with a target instead ends at the turn holding it, and its cursor needs a row before that.
+        let enough = match target.filter(|_| reach) {
+            Some(target) => entries
+                .iter()
+                .position(|entry| entry.message_id.as_deref().unwrap_or(&entry.id) == target)
+                .is_some_and(|at| {
+                    entries
+                        .iter()
+                        .take(at + 1)
+                        .skip(1)
+                        .any(|row| row.starts_turn)
+                }),
+            None => {
+                entries.len() >= OPEN_WINDOW
+                    || entries.iter().filter(|entry| entry.starts_turn).count() > 20
+            }
+        };
+        if !more || enough {
             let earlier_turns = earlier_turns(db, id, &entries, more)?;
             return Ok(Window {
                 entries,
@@ -928,7 +959,7 @@ fn read(db: &Connection, id: &str, bounded: bool, deferred: bool) -> Result<Opti
         };
         // Work folds only in a thread with a user turn.
         Some(if deferred && history::has_turn_before(db, id, &newest)? {
-            folded_window(db, id, &newest, None)?
+            grown_window(db, id, &newest, Some(150), None, false)?
         } else {
             tail_window(db, id, &newest, OPEN_WINDOW)?
         })
@@ -1412,9 +1443,14 @@ fn window_messages(
             serde_json::to_string(&retained_runs)?,
             serde_json::to_string(cohort_messages)?,
         ],
-        "SELECT message.payload_json FROM orchestration_v2_projection_messages message
-         LEFT JOIN json_each(?4) AS cohort ON cohort.key=message.message_id
-         WHERE message.thread_id=?1 AND (
+        "WITH cohort AS MATERIALIZED (SELECT key, value FROM json_each(?4))
+         SELECT message.payload_json FROM orchestration_v2_projection_messages message
+         LEFT JOIN cohort ON cohort.key=message.message_id
+         WHERE message.thread_id=?1 AND message.message_id IN (
+            SELECT value FROM json_each(?2) UNION SELECT key FROM cohort
+            UNION SELECT message_id FROM orchestration_v2_projection_messages
+            WHERE run_id IN (SELECT value FROM json_each(?3))
+         ) AND (
             message_id IN (SELECT value FROM json_each(?2))
             OR (run_id IN (SELECT value FROM json_each(?3))
                 AND (cohort.key IS NOT NULL OR json_valid(payload_json)))

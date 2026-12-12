@@ -1,0 +1,18 @@
+// Hosts the web app on Cloudflare as static assets. No Worker script: the app is a
+// single page that talks to the user's own server.
+//
+// Build and deploy from apps/web. The build takes the address it will be served from:
+//   VITE_HOSTED_APP_URL=https://code.appz.dev vp run build
+//   node ../../scripts/apply-web-brand-assets.ts --channel latest
+//   vp dlx wrangler deploy
+// Without VITE_HOSTED_APP_URL the app assumes its own origin is a server.
+{
+  "name": "appz-web",
+  "compatibility_date": "2026-12-01",
+  // A route, not a custom domain: the hostname already resolves through the zone.
+  "routes": [{ "pattern": "code.appz.dev/*", "zone_name": "appz.dev" }],
+  "assets": {
+    "directory": "./dist",
+    "not_found_handling": "single-page-application",
+  },
+}

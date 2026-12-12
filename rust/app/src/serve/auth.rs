@@ -124,11 +124,22 @@ pub(super) fn pair(args: &[OsString]) -> Result<()> {
         scopes.extend(SCOPES.iter().map(|s| s.to_string()));
     }
     let (code, exp) = issue_code(&dir, &scopes, "one-time-token", Some(&label), ttl)?;
-    let pairing_url = format!("{origin}/pair#token={code}");
+    let pairing_url = match super::share::url(&dir) {
+        Some(tunnel) => super::share::hosted_link(&tunnel, &code)?,
+        None => format!("{origin}/pair#token={code}"),
+    };
     let app_link = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("pairingUrl", &pairing_url)
         .finish();
-    let qr = qrcodegen::QrCode::encode_text(&pairing_url, qrcodegen::QrCodeEcc::Medium)?;
+    print_qr(&pairing_url)?;
+    println!(
+        "\nPairing URL: {pairing_url}\nApp link: t3code://pair?{app_link}\nToken: {code}\nExpires: {exp}"
+    );
+    Ok(())
+}
+
+fn print_qr(text: &str) -> Result<()> {
+    let qr = qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium)?;
     for y in (-2..qr.size() + 2).step_by(2) {
         let row: String = (-2..qr.size() + 2)
             .map(|x| match (qr.get_module(x, y), qr.get_module(x, y + 1)) {
@@ -140,8 +151,16 @@ pub(super) fn pair(args: &[OsString]) -> Result<()> {
             .collect();
         println!("{row}");
     }
+    Ok(())
+}
+
+pub(super) fn print_share_link(dir: &Path, tunnel: &str) -> Result<()> {
+    let scopes: Vec<_> = SCOPES.iter().map(|scope| scope.to_string()).collect();
+    let (code, expires) = issue_code(dir, &scopes, "one-time-token", Some("serve --share"), 300_000)?;
+    let link = super::share::hosted_link(tunnel, &code)?;
+    print_qr(&link)?;
     println!(
-        "\nPairing URL: {pairing_url}\nApp link: t3code://pair?{app_link}\nToken: {code}\nExpires: {exp}"
+        "\nPairing link: {link}\nExpires: {expires}\nA new address can take a minute to start working.\nAnyone with this link can control this computer until it is used.\nFor another device, run `appz-code serve --share` again. Ctrl+C in the sharing window stops it."
     );
     Ok(())
 }
@@ -210,7 +229,7 @@ pub(super) fn startup_url(dir: &Path, origin: &str) -> Result<String> {
     let (code, _) = issue_code(dir, &scopes, "administrative-bootstrap", None, 300_000)?;
     Ok(format!("{origin}/pair#token={code}"))
 }
-fn local_origin(dir: &Path) -> Result<String> {
+pub(super) fn local_origin(dir: &Path) -> Result<String> {
     let owner = Connection::open_with_flags(
         dir.join("server-owner.sqlite"),
         OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -683,6 +702,25 @@ impl Authority {
     pub(crate) fn close_preview_tab(&self, thread: &str, tab: &str) {
         self.previews.close(thread, Some(tab));
     }
+    /// The project a request is about: its thread's, the one it names, or its directory's.
+    pub(super) fn project_of(&self, input: &Value) -> Option<String> {
+        let db = db(&self.path).ok()?;
+        let find = |sql: &str, key: &str| -> Option<String> {
+            db.query_row(sql, [input[key].as_str()?], |row| row.get(0))
+                .ok()
+        };
+        find(
+            "SELECT project_id FROM orchestration_v2_projection_threads WHERE thread_id=?1",
+            "threadId",
+        )
+        .or_else(|| input["projectId"].as_str().map(str::to_owned))
+        .or_else(|| {
+            find(
+                "SELECT project_id FROM projection_projects WHERE workspace_root=?1 AND deleted_at IS NULL",
+                "cwd",
+            )
+        })
+    }
     /// The thread's `enableAgentBrowserAccess`; its project's override wins.
     pub(crate) fn agent_browser_access(&self, thread: &str) -> std::result::Result<bool, String> {
         let settings = super::rpc_config::effective_saved_settings(self.dir());
@@ -1068,10 +1106,12 @@ impl Authority {
             self.active_dpop(id, Some(thumbprint)).map_err(|_| "invalid_credential")?;
             connect_exchange::consume_proof(self, proof, &Method::GET, url, thumbprint, token)?;
         } else {
-            if !local || proof.is_some() {
+            if proof.is_some() {
                 return Err("invalid_credential");
             }
-            self.active(id, None).or_else(|_| self.active_bearer(id, None))
+            // A bearer session's ticket works from any origin, a cookie session's only from this one.
+            self.active_bearer(id, None)
+                .or_else(|error| if local { self.active(id, None) } else { Err(error) })
                 .map_err(|_| "invalid_credential")?;
         }
         Ok(id.into())

@@ -3,6 +3,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path, time::Duration};
 
+// Nothing runs a command until worktree removal and layout launches are wired.
+#[allow(dead_code)]
+pub(crate) mod run;
+
 const COMMAND_MAX_LENGTH: usize = 4096;
 
 fn task_folder_error(operation: &str, detail: impl Into<String>) -> Value {
@@ -73,33 +77,46 @@ pub(crate) enum Asked {
     AgentBelowFullAccess,
 }
 
-fn refusal(db: &Connection, project: &str, text: &str, asked: Asked, policy: &Value) -> String {
+/// Why the project's command may not run, or `None` when it may.
+fn refusal(
+    db: &Connection,
+    project: &str,
+    kind: &str,
+    text: &str,
+    asked: Asked,
+    policy: &Value,
+) -> Option<String> {
     let organization = policy["organization"].as_str().unwrap_or_default();
     match asked {
-        Asked::RequestNotPermitted => return "which this request is not permitted to run.".into(),
+        Asked::RequestNotPermitted => {
+            return Some("which this request is not permitted to run.".into());
+        }
         Asked::AgentBelowFullAccess => {
             let limit = policy["limits"]["maxRuntimeMode"].as_str().and_then(|mode| {
                 let labels = ["Supervised", "Auto-accept edits", "Auto", "Full access"];
                 let rank = crate::provider_jobs::rank(mode).ok()?;
                 (mode != "full-access").then(|| format!("{organization} limits threads to {}.", labels[rank]))
             });
-            return format!(
+            return Some(format!(
                 "which an agent can only have run from a thread in Full access. {}",
                 match limit {
                     Some(limit) => format!("{limit} Start the worktree thread yourself."),
                     None => "Switch the calling thread to Full access, or start the worktree thread yourself.".into(),
                 }
-            );
+            ));
         }
         Asked::Permitted => {}
     }
     if policy["limits"]["worktreeLayoutCommands"] == false {
-        return format!("and {organization}'s policy does not allow project worktree layout commands.");
+        return Some(format!(
+            "and {organization}'s policy does not allow project worktree layout commands."
+        ));
     }
-    if !approved(db, project, "create", text).unwrap_or(false) {
-        return "which nobody has approved as it is written now. Review and approve it in the web or desktop app, under Worktree layout in the project's settings or when starting a worktree thread there.".into();
+    // An approval that cannot be read is not one.
+    if !approved(db, project, kind, text).unwrap_or(false) {
+        return Some("which nobody has approved as it is written now. Review and approve it in the web or desktop app, under Worktree layout in the project's settings or when starting a worktree thread there.".into());
     }
-    "which this server cannot run yet, even though it is approved. Start the thread in the project folder instead.".into()
+    None
 }
 
 /// Ok when the project declares no `create` command. Otherwise the launch is refused, with
@@ -113,14 +130,21 @@ pub(crate) fn guard_create(
     let Some((_, text)) = declared(root).into_iter().find(|(kind, _)| *kind == "create") else {
         return Ok(());
     };
-    let policy = match crate::policy_cli::installed_policy() {
+    let refusal = refusal(db, project, "create", &text, asked, &organization_policy())
+        .unwrap_or_else(|| {
+            "which this server cannot run yet, even though it is approved. Start the thread in the project folder instead.".into()
+        });
+    Err(format!(
+        "This project lays out its worktrees with its own command (worktreeLayout in t3.json), {refusal}"
+    ))
+}
+
+/// The administrator's policy; one that cannot be read forbids the commands.
+fn organization_policy() -> Value {
+    match crate::policy_cli::installed_policy() {
         Ok(policy) => policy.map_or(Value::Null, |(_, document)| document),
         Err(_) => json!({"organization":"The administrator","limits":{"worktreeLayoutCommands":false}}),
-    };
-    Err(format!(
-        "This project lays out its worktrees with its own command (worktreeLayout in t3.json), {}",
-        refusal(db, project, &text, asked, &policy)
-    ))
+    }
 }
 
 pub(crate) fn list(db: &Connection, project: &str) -> Result<Value, Value> {

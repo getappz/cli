@@ -7,6 +7,23 @@ use std::{fs,io::Write,net::TcpListener,path::Path,process::{Child,Command,Stdio
 struct Server(Child);
 impl Drop for Server{fn drop(&mut self){let _=self.0.kill();let _=self.0.wait();}}
 
+/// What each run, step and provider job was doing, for a wait that never ended.
+fn journal(db: &Connection) -> String {
+    let mut statement = db
+        .prepare(
+            "SELECT r.run_id || ' ' || r.status || ' ' || coalesce(r.detail, '') || ' | '
+                 || coalesce(s.name, '') || ' ' || coalesce(s.status, '') || ' | job '
+                 || coalesce(j.state, '') || ' ' || coalesce(j.error, '') || ' | open waits '
+                 || (SELECT count(*) FROM workflow_waits w
+                     WHERE w.run_id = r.run_id AND w.signalled_at IS NULL)
+             FROM workflow_runs r LEFT JOIN workflow_steps s ON s.run_id = r.run_id
+             LEFT JOIN native_provider_jobs j ON j.run_id = s.turn_id",
+        )
+        .unwrap();
+    let rows = statement.query_map([], |row| row.get::<_, String>(0)).unwrap();
+    rows.map(Result::unwrap).collect::<Vec<_>>().join("\n")
+}
+
 #[test]
 fn workflow_agents_use_native_jobs_across_restart() {
     let temp = tempfile::tempdir().unwrap();
@@ -104,10 +121,12 @@ export default T3.workflow("agent-restart", {
         let out: Value = serde_json::from_str(&out).unwrap();
         out["run"]["runId"].as_str().unwrap().to_owned()
     };
+    // As long as the crash test below allows: a wake lost to a killed server is redone only after
+    // 30 s, by a sweep every 15 s.
     let until = |check: &mut dyn FnMut() -> bool| {
-        let end = Instant::now() + Duration::from_secs(20);
+        let end = Instant::now() + Duration::from_secs(90);
         while !check() {
-            assert!(Instant::now() < end, "workflow agent state did not settle");
+            assert!(Instant::now() < end, "workflow agent state did not settle:\n{}", journal(&db));
             thread::sleep(Duration::from_millis(40));
         }
     };
@@ -1473,7 +1492,8 @@ fn cli_persists_native_provider_turns_and_recovers_queue(){
         fs::remove_file(reject).unwrap();
         let compact_run = compact();
         wait(&db, &compact_run, "completed");
-        assert_eq!(native(), "12345678-1234-4abc-8123-123456789abd");
+        // Codex compacts its session in place; Claude moves to a fresh one.
+        assert_eq!(native(), if instance == "codex" { old_session } else { "12345678-1234-4abc-8123-123456789abd".into() });
         let compacted: i64 = db.query_row(
             "SELECT count(*) FROM orchestration_v2_projection_turn_items WHERE run_id=?1 AND type='compaction'",
             [&compact_run], |row| row.get(0),

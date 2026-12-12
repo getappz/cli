@@ -264,11 +264,13 @@ fn main() {
             std::process::exit(1);
         }
     }
+    // Codex compacts its session in place; Claude continues in the replacement.
+    let compacted_claude = prompt == "fixture compact continuation" && args[0] != "exec";
     if prompt == "fixture compact continuation" {
-        assert!(args.iter().any(|arg| arg == replacement));
+        assert!(args.iter().any(|arg| arg == if compacted_claude { replacement } else { SESSION }));
     }
     let session = if merging { "12345678-1234-4abc-8123-123456789abe" }
-        else if switching || compact || handoff_progress || prompt == "fixture compact continuation" { replacement }
+        else if switching || compact || handoff_progress || compacted_claude { replacement }
         else { SESSION };
     let input_tokens = if prompt == "fixture huge context" { 120000 } else { 2 };
     assert!(forked || switching || merging || compact || handoff_progress || prompt.starts_with("fixture ") || prompt == "/compact" || prompt.is_empty());

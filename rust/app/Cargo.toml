@@ -1,6 +1,6 @@
 [package]
 name = "t3-migration-baseline"
-version = "0.1.13"
+version = "0.1.14"
 edition = "2024"
 publish = false
 description = "Standalone Rust implementation of the T3 Code command-line interface"
@@ -91,6 +91,11 @@ windows-sys = { version = "0.61", features = [
 [workspace]
 members = ["tests/fixtures"]
 default-members = ["."]
+
+# The workflow engine is QuickJS running a large runtime. Unoptimised, a save outlasts the
+# server's own 15 second wait for the engine to take it.
+[profile.dev.package.rquickjs-sys]
+opt-level = 3
 
 [dev-dependencies]
 tungstenite = "0.29"

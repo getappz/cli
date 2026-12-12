@@ -70,7 +70,7 @@ async function mcpClient(post) {
 }
 
 /** Starts one server with one running parent thread and runs `run` as that thread. */
-export async function withParent(native, { scratch, settings }, run) {
+export async function withParent(native, { scratch, settings, runtimeMode }, run) {
   await withServer(native, { scratch, settings }, async (server) => {
     const { origin, state, env, mcpFile, cli, logs } = server;
     const children = [];
@@ -106,7 +106,7 @@ export async function withParent(native, { scratch, settings }, run) {
         projectId,
         title: "Parent",
         modelSelection: { instanceId: "codex", model: "gpt-5.4" },
-        runtimeMode: "auto-accept-edits",
+        runtimeMode: runtimeMode ?? "auto-accept-edits",
         interactionMode: "default",
         workspaceStrategy: { type: "root" },
         initialMessage: { text: "hold", attachments: [] },

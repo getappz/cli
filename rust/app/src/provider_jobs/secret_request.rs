@@ -245,6 +245,35 @@ pub(crate) fn answer(dir: &Path, input: &Value) -> Option<std::result::Result<Va
     )
 }
 
+/// Hands a saved value to the tool that takes its ref, once, and only within its project.
+pub(crate) fn consume(dir: &Path, reference: &str, project: &str) -> std::result::Result<String, &'static str> {
+    let name = reference
+        .strip_prefix("secret-ref:")
+        .filter(|name| name.len() == 32 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .ok_or("That secretRef is not valid.")?;
+    let unavailable = "That secretRef was already used or does not exist. Ask the user again with request_secret.";
+    let _held = lock();
+    let path = stored(dir, name);
+    let record: Value = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| unavailable)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(unavailable),
+        Err(_) => return Err("Could not read the secret."),
+    };
+    let value = record["value"]
+        .as_str()
+        .filter(|_| record["projectId"] == project)
+        .ok_or(unavailable)?;
+    let age = chrono::Utc::now().timestamp_millis() - record["savedAt"].as_i64().unwrap_or_default();
+    // A value that cannot be deleted is not handed out, so a ref is never used twice.
+    if std::fs::remove_file(&path).is_err() {
+        return Err("Could not use that secretRef. Try again.");
+    }
+    if age > TTL.as_millis() as i64 {
+        return Err("That secretRef expired. Ask the user again with request_secret.");
+    }
+    Ok(value.to_owned())
+}
+
 /// Writes an owner-only file for the agent's shell. A retry gets the file the first call wrote.
 fn file(dir: &Path, name: &str, value: &str) -> Outcome<String> {
     let path = dir.join("secrets").join("files").join(name);

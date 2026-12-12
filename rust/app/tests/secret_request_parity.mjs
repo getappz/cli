@@ -178,6 +178,63 @@ for (const [name, native] of [
   );
 }
 
+/** A ref spent by `t3_mcp_server_update`, which needs a full-access caller. */
+async function spendCase({ agent, db, ui, state }) {
+  const pending = agent.call("request_secret", { label: "Token", reason: "For a server" });
+  const open = () =>
+    db
+      .prepare(
+        `SELECT turn_item_id FROM orchestration_v2_projection_turn_items
+          WHERE thread_id='parent' AND type='secret_request'`,
+      )
+      .get();
+  await waitFor(open, () => "No card");
+  await ui("secrets.answerRequest", {
+    threadId: "parent",
+    turnItemId: open().turn_item_id,
+    answer: { type: "save", secret: "spend-me" },
+  });
+  const parse = (result) => {
+    const text = result.content?.[0]?.text ?? "";
+    return result.structuredContent ?? (text.startsWith("{") ? JSON.parse(text) : text);
+  };
+  const { secretRef } = parse(await pending);
+  const update = async (name) => {
+    const result = await agent.call("t3_mcp_server_update", {
+      name,
+      server: { command: "tool", env: { TOKEN: { secretRef, prefix: "Bearer " } } },
+    });
+    return result.isError ? parse(result).message : parse(result);
+  };
+  const saved = await update("first");
+  const again = await update("second");
+  const files = await NodeFSP.readdir(NodePath.join(state, "secrets"));
+  const values = await Promise.all(
+    files
+      .filter((file) => file.startsWith("mcp-env-"))
+      .map((file) => NodeFSP.readFile(NodePath.join(state, "secrets", file), "utf8")),
+  );
+  const settingsText = await NodeFSP.readFile(NodePath.join(state, "settings.json"), "utf8");
+  return { saved, again, values, plain: settingsText.includes("spend-me") };
+}
+
+for (const [name, native] of [
+  ["node", undefined],
+  ["rust", NodePath.resolve(binary)],
+]) {
+  if (selected && selected !== name) continue;
+  NodeTest.test(name + " secretRef spend", { timeout: 300_000 }, () =>
+    withParent(native, { scratch, settings, runtimeMode: "full-access" }, async (parent) => {
+      const seen = await spendCase(parent);
+      outcomes.set("spend:" + name, seen);
+      if (selected || process.env.DUMP) console.log("SEEN " + JSON.stringify(seen));
+      NodeAssert.deepEqual(seen.values, ["Bearer spend-me"]);
+      NodeAssert.equal(seen.plain, false);
+    }),
+  );
+}
+
 NodeTest.test("Node and Rust decided alike", { skip: selected !== undefined }, () => {
-  NodeAssert.deepEqual(outcomes.get("rust"), outcomes.get("node"));
+  for (const scenario of ["", "spend:"])
+    NodeAssert.deepEqual(outcomes.get(scenario + "rust"), outcomes.get(scenario + "node"));
 });

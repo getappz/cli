@@ -815,7 +815,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                 }
                 if tool == "t3_mcp_server_update" {
                     let check = || access::writes_environment(&dir, &principal);
-                    return mcp_servers::update(&dir, &args, check)
+                    return mcp_servers::update(&dir, &args, principal.thread_id.as_deref(), check)
                         .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
                 }
                 if tool == "t3_theme_set" {

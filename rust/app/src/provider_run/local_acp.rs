@@ -229,6 +229,58 @@ impl Agent {
     }
 }
 
+impl Agent {
+    /// `session/load` and the history the agent replays while loading, as Node's
+    /// `readThreadSnapshot` after `openSession`: `(role, text)` with `user`, `assistant` or
+    /// `reasoning`. Only text content is kept, as in a Rust turn.
+    pub(crate) fn load_history(
+        &mut self,
+        session: &str,
+        cwd: &Path,
+        active: &impl Fn() -> bool,
+    ) -> Result<Vec<(&'static str, String)>, Failure> {
+        let Self { connection, deadline, url_auth, .. } = self;
+        let deadline = *deadline;
+        let waiting = || active() && Instant::now() < deadline;
+        let mut history: Vec<(&'static str, Option<String>, String)> = Vec::new();
+        let params = json!({"sessionId":session,"cwd":cwd,"mcpServers":[]});
+        connection.request_while("session/load", params, deadline, active, |connection, incoming| {
+            if let Incoming::Notification { method, params } = &incoming
+                && method == "session/update"
+                && params["sessionId"] == session
+            {
+                replayed(&mut history, &params["update"]);
+            }
+            answer(connection, incoming, url_auth.as_ref(), &waiting)
+        })?;
+        Ok(history.into_iter().map(|(role, _, text)| (role, text)).collect())
+    }
+}
+
+/// Node's `appendLoadedHistory`: a chunk joins the last message unless its role or its
+/// `messageId` changes.
+fn replayed(history: &mut Vec<(&'static str, Option<String>, String)>, update: &Value) {
+    let role = match update["sessionUpdate"].as_str() {
+        Some("user_message_chunk") => "user",
+        Some("agent_message_chunk") => "assistant",
+        Some("agent_thought_chunk") => "reasoning",
+        _ => return,
+    };
+    let Some(text) = update["content"]["text"]
+        .as_str()
+        .filter(|text| update["content"]["type"] == "text" && !text.is_empty())
+    else {
+        return;
+    };
+    let message = update["messageId"].as_str().map(str::to_owned);
+    match history.last_mut() {
+        Some((last, id, buffer)) if *last == role && (message.is_none() || *id == message) => {
+            buffer.push_str(text);
+        }
+        _ => history.push((role, message, text.to_owned())),
+    }
+}
+
 /// Node's `MANAGEMENT_TIMEOUT`.
 const MANAGEMENT_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -623,6 +675,7 @@ mod tests {
             preview: None,
             skill_state_dir: None,
             antigravity: None,
+            instance: None,
             cursor: None,
         };
         let result = run(&turn, || true, |_| Ok(())).unwrap();

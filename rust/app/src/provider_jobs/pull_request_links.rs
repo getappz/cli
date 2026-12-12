@@ -2,6 +2,7 @@
 //! them, and the MCP link tools and `pullRequests.linkedThreads` over them.
 use super::*;
 use crate::forge_urls::{self, Key};
+use crate::serve::pull_request_ci;
 use chrono::{SecondsFormat, Utc};
 use std::collections::{HashMap, HashSet};
 
@@ -532,6 +533,135 @@ pub(crate) fn linked_threads(dir: &Path, input: &Value) -> Result<Value> {
         }
     }
     Ok(json!({ "threads": threads }))
+}
+
+/// The caller's thread, and its project's remote unless the project is gone.
+fn caller_thread(
+    dir: &Path,
+    principal: &McpPrincipal,
+) -> std::result::Result<(Value, Option<Option<forge_urls::Remote>>), String> {
+    let failed = "Could not read this thread's project.";
+    let Some(thread_id) = principal.thread_id.as_deref() else {
+        return Err("Pass threadId: this MCP client is not running inside a T3 thread.".into());
+    };
+    let db = open(dir).map_err(|_| failed)?;
+    let thread: Option<String> = db
+        .query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id=?1 AND deleted_at IS NULL",
+            [thread_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| failed)?;
+    let thread: Value = thread
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .ok_or_else(|| format!("Thread {thread_id} was not found."))?;
+    let project = thread["projectId"].as_str().unwrap_or_default();
+    let live = db
+        .query_row(
+            "SELECT 1 FROM projection_projects WHERE project_id=?1 AND deleted_at IS NULL",
+            [project],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(|_| failed)?;
+    let remote = match live {
+        Some(()) => Some(project_remote(&db, project).map_err(|_| failed)?),
+        None => None,
+    };
+    Ok((thread, remote))
+}
+
+fn no_project(repository: &str) -> String {
+    format!(
+        "No project in this environment is a checkout of {repository}, so its pull requests cannot be read here. Add one with t3_project_create."
+    )
+}
+
+/// The host and `owner/name` of the repository the caller's thread works in.
+pub(crate) fn thread_repository(
+    dir: &Path,
+    principal: &McpPrincipal,
+) -> std::result::Result<(String, String), String> {
+    let (_, remote) = caller_thread(dir, principal)?;
+    let remote = remote.ok_or_else(|| no_project(""))?;
+    let remote = remote.ok_or("This thread's project has no recognised remote.")?;
+    let host = remote.change_request_host();
+    if forge_urls::forge_for_host(&host, remote.forge) != Some(forge_urls::Forge::GitHub) {
+        return Err("This server lists pull requests only on GitHub.".into());
+    }
+    let repository =
+        repository_of(&remote.url).ok_or("This thread's project has no recognised remote.")?;
+    Ok((host, repository))
+}
+
+/// The pull request a tool call names, defaulting to the one for the caller's branch.
+pub(crate) fn locate(
+    dir: &Path,
+    args: &Value,
+    principal: &McpPrincipal,
+) -> std::result::Result<pull_request_ci::Target, String> {
+    let (thread, remote) = caller_thread(dir, principal)?;
+    let Some(remote) = remote else {
+        let repository = args["repository"].as_str().unwrap_or_default();
+        return Err(no_project(repository));
+    };
+
+    // Status sync sets branchPullRequest later, so a PR this thread just opened counts too,
+    // unless it is another branch's.
+    let links = links_of(&thread);
+    let opened = links
+        .iter()
+        .rev()
+        .find(|link| {
+            link["source"] == "created"
+                && (link["snapshot"].is_null()
+                    || link["snapshot"]["headBranch"] == thread["branch"])
+        })
+        .filter(|_| thread["branchPullRequest"].is_null());
+    let named = match args["number"].as_u64() {
+        Some(number) => {
+            let repository = args["repository"].as_str().map(str::to_owned).or_else(|| {
+                remote
+                    .as_ref()
+                    .and_then(|remote| repository_of(&remote.url))
+            });
+            json!({"number":number,"repository":repository})
+        }
+        None => {
+            let branch = Some(&thread["branchPullRequest"])
+                .filter(|linked| !linked.is_null())
+                .or(opened)
+                .ok_or("This thread's branch has no known PR. Pass number, or open one with pull_request_create.")?;
+            json!({"number":branch["number"],"repository":branch["repository"]})
+        }
+    };
+    let target = resolve(&named, remote.as_ref()).map_err(|(_, message)| message)?;
+    let forge =
+        forge_urls::forge_for_host(&target.key.host, remote.and_then(|remote| remote.forge));
+    if forge != Some(forge_urls::Forge::GitHub) {
+        return Err("This server reaches pull requests only on GitHub.".into());
+    }
+    Ok(pull_request_ci::Target {
+        project_id: thread["projectId"].as_str().unwrap_or_default().to_owned(),
+        host: target.key.host,
+        repository: target.key.repository,
+        number: target.key.number,
+        url: target.url,
+        expect_head: opened
+            .filter(|link| args["number"].is_null() && link["snapshot"].is_null())
+            .map(|_| thread["branch"].clone()),
+    })
+}
+
+/// The `owner/name` a remote URL points at.
+fn repository_of(remote: &str) -> Option<String> {
+    let path = match url::Url::parse(remote) {
+        Ok(url) if url.has_host() => url.path().to_owned(),
+        _ => remote.split_once(':')?.1.to_owned(),
+    };
+    let path = path.trim_matches('/').trim_end_matches(".git");
+    path.contains('/').then(|| path.to_lowercase())
 }
 
 /// The link tools. Arguments have passed their schema.

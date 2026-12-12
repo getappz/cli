@@ -109,6 +109,7 @@ pub(crate) fn force_stop(
             settle_background(&tx, thread_id, through, &at)?;
         }
     }
+    link_request::close_pending(&tx, thread_id, &now())?;
     tx.commit()?;
     publish_projection(thread_id);
     worker::notify();
@@ -343,6 +344,9 @@ fn dispatch_command(
                 return Err("Run is not interruptible in this thread".into());
             }
             interrupt_run(&tx, thread_id, run_id, &at)?;
+            if hold_queue {
+                link_request::close_pending(&tx, thread_id, &at)?;
+            }
             hold_queue.then_some(true)
         }
         Command::Resume { .. } => {

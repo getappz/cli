@@ -13,6 +13,7 @@ mod codex_models;
 mod fx;
 mod kiro;
 pub(crate) mod semver;
+pub(crate) mod update;
 mod url_auth;
 mod version;
 
@@ -84,6 +85,8 @@ static STATUSES: LazyLock<Mutex<BTreeMap<Key, (Probed, String)>>> = LazyLock::ne
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 /// The latest release each npm-published instance's last lookup found.
 static LATEST: LazyLock<Mutex<BTreeMap<Key, version::Latest>>> = LazyLock::new(Mutex::default);
+/// The updater each npm-published instance's last probe found, if any.
+static UPDATERS: LazyLock<Mutex<BTreeMap<Key, update::Updater>>> = LazyLock::new(Mutex::default);
 
 /// Changes whenever a probe stores a result.
 pub(crate) fn generation() -> u64 {
@@ -320,7 +323,17 @@ fn latest_lookup(
 ) -> Option<impl FnOnce() + Send + 'static> {
     let key = (dir.to_owned(), instance.id.clone());
     LATEST.lock().unwrap_or_else(|error| error.into_inner()).remove(&key);
-    let package = version::package(instance.provider.driver())?;
+    let driver = instance.provider.driver();
+    version::package(driver)?;
+    // Node offers the update action whether or not update checks are on.
+    let updater = update::resolve_instance(instance, &environment);
+    {
+        let mut updaters = UPDATERS.lock().unwrap_or_else(|error| error.into_inner());
+        match &updater {
+            Some(updater) => updaters.insert(key.clone(), updater.clone()),
+            None => updaters.remove(&key),
+        };
+    }
     let fields = match status {
         Probed::Codex(status) => status.fields(true, ""),
         Probed::Claude(status) => status.fields(true, ""),
@@ -342,7 +355,7 @@ fn latest_lookup(
     .map(|path| dunce_path(&path));
     let dir = dir.to_owned();
     Some(move || {
-        let version = version::latest(&dir, package, &environment, version::REGISTRY);
+        let version = update::latest(&dir, driver, updater.as_ref(), &environment, false);
         let checked_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         LATEST
             .lock()
@@ -417,12 +430,17 @@ pub(crate) fn start(dir: PathBuf) {
 pub(crate) fn overlay(dir: &Path, providers: &mut [Value]) {
     let statuses = STATUSES.lock().unwrap_or_else(|error| error.into_inner());
     let latest = LATEST.lock().unwrap_or_else(|error| error.into_inner());
+    let updaters = UPDATERS.lock().unwrap_or_else(|error| error.into_inner());
     let claude_catalog = LazyLock::new(crate::provider_jobs::claude_catalog);
     for provider in providers.iter_mut().filter(|p| p["enabled"] == true) {
-        let Some(id) = provider["instanceId"].as_str() else {
+        let Some(id) = provider["instanceId"].as_str().map(str::to_owned) else {
             continue;
         };
+        let id = id.as_str();
         let key = (dir.to_owned(), id.to_owned());
+        if let Some(entry) = provider.as_object_mut() {
+            update::apply_state(&key, entry);
+        }
         let Some((probed, checked_at)) = statuses.get(&key) else {
             continue;
         };
@@ -514,7 +532,8 @@ pub(crate) fn overlay(dir: &Path, providers: &mut [Value]) {
         };
         if entry.get("driver").and_then(Value::as_str).and_then(version::package).is_some() {
             let current = entry.get("version").and_then(Value::as_str).filter(|_| entry.get("installed") == Some(&Value::Bool(true)));
-            let advisory = version::advisory(current, latest.get(&key), checked_at);
+            let mut advisory = version::advisory(current, latest.get(&key), checked_at);
+            update::apply_to_advisory(&mut advisory, updaters.get(&key));
             entry.insert("versionAdvisory".into(), advisory);
         }
         version::apply_compatibility(entry);

@@ -1,0 +1,176 @@
+use super::*;
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+fn resolved(driver: &str, path: &str) -> Option<Updater> {
+    resolve(driver, Path::new(path), Path::new(path), &[])
+}
+
+#[test]
+fn native_installs_run_their_own_updater() {
+    let claude = resolved("claudeAgent", "/home/u/.local/share/claude/versions/2.1.0").unwrap();
+    assert_eq!((claude.args.as_slice(), claude.lock_key.as_str()), (["update".to_owned()].as_slice(), "claudeAgent-native"));
+    assert_eq!(claude.command(), "/home/u/.local/share/claude/versions/2.1.0 update");
+
+    let codex = resolved("codex", "/home/u/.codex/packages/standalone/releases/0.9/codex").unwrap();
+    assert_eq!(codex.lock_key, "codex-native");
+    assert!(codex.environment.contains(&("CODEX_HOME".into(), "/home/u/.codex".into())));
+}
+
+#[test]
+fn global_npm_installs_update_through_npm_at_their_prefix() {
+    let npm = resolved("codex", "/usr/local/lib/node_modules/@openai/codex/bin/codex.js").unwrap();
+    assert_eq!(npm.executable, "npm");
+    assert_eq!(npm.args, ["install", "-g", "--prefix", "/usr/local", "--allow-scripts=@openai/codex", "@openai/codex@latest"]);
+    assert_eq!(npm.lock_key, "npm-global:/usr/local");
+    // A native-looking launcher that resolves into an npm global belongs to npm.
+    let delegated = resolve(
+        "claudeAgent",
+        Path::new("/home/u/.local/share/claude/claude"),
+        Path::new("/opt/node/lib/node_modules/@anthropic-ai/claude-code/cli.js"),
+        &[],
+    ).unwrap();
+    assert_eq!(delegated.lock_key, "npm-global:/opt/node");
+    // mise's own Node keeps npm globals; other mise tools are mise's.
+    assert!(resolved("codex", "/home/u/.local/share/mise/installs/node/22.1.0/lib/node_modules/@openai/codex/bin/codex.js").is_some());
+}
+
+#[test]
+fn other_installers_and_unknown_paths_stay_manual() {
+    for (driver, path) in [
+        ("codex", "/home/u/.local/share/mise/installs/codex/0.9/bin/codex"),
+        ("codex", "/home/u/.bun/install/global/node_modules/@openai/codex/bin/codex.js"),
+        ("codex", "/home/u/.volta/tools/image/packages/@openai/codex/lib/node_modules/@openai/codex/bin/codex.js"),
+        ("codex", "/nix/store/abc-codex/bin/codex"),
+        ("claudeAgent", "C:/Users/u/AppData/Local/Microsoft/WinGet/Links/claude.exe"),
+        ("claudeAgent", "/usr/bin/claude"),
+        ("codex", "/project/node_modules/@openai/codex/bin/codex.js"),
+        ("kiro", "/home/u/.local/share/claude/versions/1"),
+    ] {
+        assert_eq!(resolved(driver, path), None, "{path}");
+    }
+}
+
+#[test]
+fn quoting_matches_the_shell_the_user_would_paste_into() {
+    let updater = Updater {
+        executable: "/opt/my tools/claude".into(), args: vec!["update".into()], lock_key: "k".into(),
+        environment: Vec::new(), npm_prefix: None,
+    };
+    let expected = if cfg!(windows) { "& '/opt/my tools/claude' update" } else { "'/opt/my tools/claude' update" };
+    assert_eq!(updater.command(), expected);
+}
+
+#[test]
+fn progress_lines_and_failure_messages_follow_node() {
+    let (lines, partial) = split_lines("dow", "nloading\r50%\x1b[1Gdone\npart");
+    assert_eq!((lines, partial.as_str()), (vec!["downloading".to_owned(), "50%".into(), "done".into()], "part"));
+    assert_eq!(progress_line("  \x1b[32mok\x1b[0m   now "), Some("ok now".into()));
+    assert_eq!(progress_line("half\x1b["), None);
+    assert_eq!(progress_line(&"x".repeat(300)).unwrap().chars().count(), 200);
+
+    let output = Output { code: Some(1), stdout: "fetching\n".into(), stderr: "Error: EACCES\nTry running claude doctor\n".into() };
+    assert_eq!(failure_message(&output), "Update command exited with code 1: Error: EACCES");
+    let quiet = Output { code: None, stdout: String::new(), stderr: String::new() };
+    assert_eq!(failure_message(&quiet), "Update command failed.");
+}
+
+/// A fake updater: prints progress, then exits with `code`.
+fn fake_updater(dir: &Path, code: i32) -> Updater {
+    #[cfg(windows)]
+    let script = {
+        let path = dir.join("updater.cmd");
+        fs::write(&path, format!("@echo off\r\necho Installing 1.2.0\r\necho error: disk full 1>&2\r\nexit /b {code}\r\n")).unwrap();
+        path
+    };
+    #[cfg(unix)]
+    let script = {
+        let path = dir.join("updater");
+        fs::write(&path, format!("#!/bin/sh\necho Installing 1.2.0\necho 'error: disk full' >&2\nexit {code}\n")).unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+        fs::set_permissions(&path, permissions).unwrap();
+        path
+    };
+    Updater {
+        executable: script.display().to_string(), args: vec!["update".into()], lock_key: "fake".into(),
+        environment: Vec::new(), npm_prefix: None,
+    }
+}
+
+#[test]
+fn the_updater_runs_to_its_end_and_reports_its_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let ok = run_updater(&fake_updater(dir.path(), 0), &|_| {}).unwrap();
+    assert_eq!(ok.code, Some(0));
+    assert!(ok.stdout.contains("Installing 1.2.0"), "{}", ok.stdout);
+    let failed = run_updater(&fake_updater(dir.path(), 3), &|_| {}).unwrap();
+    assert_eq!(failure_message(&failed), "Update command exited with code 3: error: disk full");
+    assert_eq!(command_output(&failed).as_deref().map(|text| text.starts_with("error: disk full")), Some(true));
+}
+
+#[test]
+fn an_update_waits_for_started_work_and_holds_back_new_work() {
+    let instances = ["gate-a".to_owned()];
+    let started = enter("gate-a");
+    let updated = Arc::new(AtomicBool::new(false));
+    let update = {
+        let updated = updated.clone();
+        let instances = instances.clone();
+        thread::spawn(move || drain(&instances, || updated.store(true, Ordering::SeqCst)))
+    };
+    thread::sleep(Duration::from_millis(100));
+    assert!(!updated.load(Ordering::SeqCst), "the update ran while work was starting");
+    drop(started);
+    update.join().unwrap();
+    assert!(updated.load(Ordering::SeqCst));
+    // Another instance never waits.
+    drop(enter("gate-b"));
+}
+
+#[test]
+fn the_machine_lock_is_a_lease_another_server_can_see() {
+    let key = format!("test-lock-{}", std::process::id());
+    let held = machine_lock(&key).unwrap();
+    assert!(held.path.is_dir());
+    let path = held.path.clone();
+    drop(held);
+    assert!(!path.exists());
+}
+
+#[test]
+fn claude_native_installs_ask_their_release_channel() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let served = thread::spawn(move || {
+        use std::io::Write;
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0; 2048];
+        let read = stream.read(&mut request).unwrap();
+        let line = String::from_utf8_lossy(&request[..read]).lines().next().unwrap().to_owned();
+        write!(stream, "HTTP/1.1 200 OK\r\ncontent-length: 6\r\nconnection: close\r\n\r\n2.3.4\n").unwrap();
+        line
+    });
+    *TEST_RELEASES.lock().unwrap() = Some(base);
+    let config = tempfile::tempdir().unwrap();
+    fs::write(config.path().join("settings.json"), r#"{"autoUpdatesChannel":"stable"}"#).unwrap();
+    let environment = [("CLAUDE_CONFIG_DIR".to_owned(), config.path().display().to_string())];
+    let updater = resolved("claudeAgent", "/home/u/.local/share/claude/versions/2.1.0").unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let found = latest(state.path(), "claudeAgent", Some(&updater), &environment, true);
+    *TEST_RELEASES.lock().unwrap() = None;
+    assert_eq!(found.as_deref(), Some("2.3.4"));
+    assert_eq!(served.join().unwrap(), "GET /stable HTTP/1.1");
+}
+
+#[test]
+fn an_updatable_install_offers_the_action() {
+    let mut advisory = version::advisory(Some("1.0.0"), Some(&version::Latest {
+        version: Some("1.1.0".into()), checked_at: "now".into(), install_path: None,
+    }), "now");
+    let updater = resolved("codex", "/usr/local/lib/node_modules/@openai/codex/bin/codex.js");
+    apply_to_advisory(&mut advisory, updater.as_ref());
+    assert_eq!(advisory["canUpdate"], true);
+    assert_eq!(advisory["canInstallVersion"], false);
+    assert_eq!(advisory["message"], "Install the update now or review provider settings.");
+    assert_eq!(advisory["updateCommand"], "npm install -g --prefix /usr/local --allow-scripts=@openai/codex @openai/codex@latest");
+}

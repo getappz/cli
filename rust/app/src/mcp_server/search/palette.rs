@@ -585,6 +585,8 @@ pub(super) struct Opens {
     pub opened_at: f64,
     pub scored_at: Option<f64>,
     pub score: f64,
+    /// `(query, at)` of the thread's latest search picks.
+    pub picks: Vec<(String, f64)>,
 }
 
 #[derive(Default)]
@@ -593,6 +595,8 @@ pub(super) struct Subject {
     pub title: String,
     pub branch: Option<String>,
     pub project_title: String,
+    /// The client's name for this environment; empty when it sent none.
+    pub environment_label: String,
     pub pull_requests: Vec<PullRequest>,
     /// Latest user activity, in epoch milliseconds.
     pub activity_at: Option<f64>,
@@ -600,6 +604,34 @@ pub(super) struct Subject {
 }
 
 const DAY_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
+
+/// The latest exact pick of the thread for this query, else the latest pick the query starts,
+/// as `(at, exact)`.
+pub(super) fn active_pick(subject: &Subject, query: &str, now: f64) -> Option<(f64, bool)> {
+    let mut length = 0;
+    let cut: String = unwrap_query(query)
+        .chars()
+        .take_while(|c| {
+            length += c.len_utf16();
+            length <= 32
+        })
+        .collect();
+    let query = cut.trim_matches(space);
+    let prefix = query.encode_utf16().count() >= PICK_PREFIX_MIN_LENGTH;
+    let (mut exact, mut latest) = (None::<f64>, None::<f64>);
+    for (picked, at) in subject.opens.iter().flat_map(|opens| &opens.picks) {
+        if now - at > 21.0 * DAY_MS {
+            continue;
+        }
+        if picked == query {
+            exact = Some(exact.map_or(*at, |seen| seen.max(*at)));
+        }
+        if picked == query || (prefix && picked.starts_with(query)) {
+            latest = Some(latest.map_or(*at, |seen| seen.max(*at)));
+        }
+    }
+    exact.map(|at| (at, true)).or(latest.map(|at| (at, false)))
+}
 
 /// 1 for a stale, never-opened thread, up to 2.5 for one opened often.
 pub(super) fn usage_boost(subject: &Subject, now: f64) -> f64 {
@@ -722,6 +754,17 @@ fn thread_fields(subject: &Subject) -> Vec<(Weighted<'_>, Field)> {
             },
         );
     }
+    if !subject.environment_label.is_empty() {
+        push(
+            &mut fields,
+            Weighted {
+                value: &subject.environment_label,
+                weight: 0.25,
+                context: true,
+                ..Default::default()
+            },
+        );
+    }
     fields
 }
 
@@ -749,7 +792,10 @@ fn explained(query: &str, subject: &Subject, typos: bool) -> bool {
                 .as_deref()
                 .map(|branch| without_branch_prefix(branch).to_owned()),
         )
-        .chain([subject.project_title.clone()])
+        .chain([
+            subject.project_title.clone(),
+            subject.environment_label.clone(),
+        ])
         .filter(|text| !text.is_empty())
         .collect();
     let hint = |query: &str| {
@@ -774,7 +820,12 @@ fn explained(query: &str, subject: &Subject, typos: bool) -> bool {
             .flatten()
         {
             Some(found) => in_project |= found.shown,
-            None => rest.push(token),
+            None if subject.environment_label.is_empty()
+                || holds(token, &subject.environment_label, typos).is_none() =>
+            {
+                rest.push(token)
+            }
+            None => {}
         }
     }
     if rest.len() == words {
@@ -818,7 +869,7 @@ pub(super) struct Score {
     strong: bool,
 }
 
-/// Scores a thread for a folded query, as an agent's search: palette picks are off.
+/// Scores a thread for a folded query.
 fn score(query: &str, subject: &Subject, now: f64, typos: bool) -> Option<Score> {
     let fields = thread_fields(subject);
     let stripped = field_query(query);
@@ -856,7 +907,8 @@ fn match_class(quality: f64) -> u8 {
 }
 
 /// Matching subjects, best first. Typos are tried only when nothing matches at a word start.
-pub(super) fn rank(query: &str, subjects: &[Subject], now: f64) -> Vec<usize> {
+/// `picks` off where a pick would show up unexplained, such as an agent's search.
+pub(super) fn rank(query: &str, subjects: &[Subject], now: f64, picks: bool) -> Vec<usize> {
     let pass = |typos: bool| {
         subjects
             .iter()
@@ -870,17 +922,29 @@ pub(super) fn rank(query: &str, subjects: &[Subject], now: f64) -> Vec<usize> {
     if !ranked.iter().any(|(_, score)| score.strong) {
         ranked = pass(true);
     }
-    ranked.sort_by(|(_, left), (_, right)| {
-        let key = |score: &Score| {
-            (
-                match_class(score.quality).min(2),
-                match_class(score.quality),
-                score.whole_words,
-            )
+    let mut ranked: Vec<_> = ranked
+        .into_iter()
+        .map(|(index, score)| {
+            let pick = picks
+                .then(|| active_pick(&subjects[index], query, now))
+                .flatten();
+            (index, score, pick)
+        })
+        .collect();
+    ranked.sort_by(|(_, left, left_pick), (_, right, right_pick)| {
+        let words = |score: &Score| match_class(score.quality).min(2);
+        let exact = |pick: &Option<(f64, bool)>| match pick {
+            Some((at, true)) => *at,
+            _ => 0.0,
         };
-        key(right)
-            .cmp(&key(left))
+        let at = |pick: &Option<(f64, bool)>| pick.map_or(0.0, |(at, _)| at);
+        words(right)
+            .cmp(&words(left))
+            .then(exact(right_pick).total_cmp(&exact(left_pick)))
+            .then(match_class(right.quality).cmp(&match_class(left.quality)))
+            .then(at(right_pick).total_cmp(&at(left_pick)))
+            .then(right.whole_words.cmp(&left.whole_words))
             .then(right.score.total_cmp(&left.score))
     });
-    ranked.into_iter().map(|(index, _)| index).collect()
+    ranked.into_iter().map(|(index, _, _)| index).collect()
 }

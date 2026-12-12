@@ -6,6 +6,7 @@ const IMAGE_VIEW: &str = "attachment-image-view";
 const FILE_VIEW: &str = "attachment-file-view";
 const REFERENCE_VIEW: &str = "attachment-project-reference-view";
 const HTML_MIME: &str = "text/html; charset=utf-8";
+const SVG_MIME: &str = "image/svg+xml";
 
 pub(in crate::serve) fn issue_reference_view(authority: &auth::Authority, sid: &str, path: &str) -> Value {
     let now = auth::millis();
@@ -49,10 +50,11 @@ pub(super) fn file_delivery(ext: &str, requested: &str) -> (&'static str, &'stat
     if requested != "inline" {
         return ("application/octet-stream", "attachment");
     }
-    // Only passive formats, and pages that `serve_file` sandboxes, may be served inline. The
-    // client cannot supply the response MIME type.
+    // Only passive formats, and documents that `serve_file` sandboxes, may be served inline.
+    // The client cannot supply the response MIME type.
     let mime = match ext {
         "html" | "htm" => HTML_MIME,
+        "svg" => SVG_MIME,
         "pdf" => "application/pdf",
         "txt" | "log" | "md" | "markdown" | "json" | "jsonl" | "csv" | "tsv" | "yaml" | "yml"
         | "toml" => "text/plain; charset=utf-8",
@@ -172,10 +174,11 @@ async fn serve_file(path: PathBuf, mime: &'static str, disposition: header::Head
     headers.insert(
         "content-security-policy",
         // A page runs its scripts in an opaque origin, without cookies, storage or API access.
-        header::HeaderValue::from_static(if mime == HTML_MIME && inline {
-            "sandbox allow-scripts allow-forms allow-popups allow-downloads"
-        } else {
-            "sandbox"
+        // An SVG is a document too: it gets no scripts and no loads.
+        header::HeaderValue::from_static(match mime {
+            HTML_MIME if inline => "sandbox allow-scripts allow-forms allow-popups allow-downloads",
+            SVG_MIME => "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+            _ => "sandbox",
         }),
     );
     response

@@ -157,8 +157,6 @@ fn owned_elsewhere(driver: &str, path: &str, environment: &[(String, String)]) -
     mise || winget
         || chocolatey_path(driver, path, environment)
         || normalized.starts_with("/nix/store/")
-        // MacPorts; Node asks `port provides`.
-        || normalized.starts_with("/opt/local/")
         || normalized.contains("/.bun/install/")
         || (normalized.contains("/pnpm/") && !pnpm_global(&normalized))
         || normalized.contains("/volta/tools/")
@@ -417,6 +415,18 @@ pub(crate) fn resolve(driver: &str, resolved: &Path, real: &Path, environment: &
     if let Some(mise) = mise(driver, resolved, real, environment) {
         return mise;
     }
+    // After mise: a shim of a Nix-installed mise resolves into the store, yet its installs are writable.
+    if !paths.iter().any(|path| normalize(path).starts_with("/nix/store/"))
+        && let Some(port) = macports_owner(&paths, environment)
+    {
+        return port.map(|name| Updater {
+            executable: "sudo".into(),
+            args: vec!["port".into(), "upgrade".into(), name],
+            lock_key: MANUAL.into(),
+            environment: environment.to_vec(),
+            npm_prefix: None,
+        });
+    }
     let volta = volta_install(resolved, real, package);
     if paths.iter().any(|path| owned_elsewhere(driver, path, environment)) && !volta {
         return None;
@@ -478,6 +488,41 @@ pub(crate) fn resolve(driver: &str, resolved: &Path, real: &Path, environment: &
     })
 }
 
+/// `resolveMacPortsOwner`: a MacPorts prefix holds `bin/port`, so the port of every ancestor is
+/// asked which port provides the command paths under it. `Some(None)`: owned by an unnamed port.
+fn macports_owner(paths: &[String], environment: &[(String, String)]) -> Option<Option<String>> {
+    if cfg!(windows) {
+        return None;
+    }
+    let mut paths = paths.to_vec();
+    paths.dedup();
+    let mut ports: Vec<PathBuf> = Vec::new();
+    for dir in paths.iter().flat_map(|path| Path::new(path).ancestors().skip(1)) {
+        let port = dir.join("bin").join("port");
+        if !ports.contains(&port) {
+            ports.push(port);
+        }
+    }
+    let provided = regex::Regex::new(r"\bis provided by: (\S+)").ok()?;
+    for port in ports.iter().filter(|port| port.is_file()) {
+        let Some(prefix) = port.parent().and_then(Path::parent) else { continue };
+        let prefix = format!("{}/", normalize(&prefix.display().to_string()).trim_end_matches('/'));
+        let owned: Vec<&str> = paths.iter().filter(|path| normalize(path).starts_with(&prefix)).map(String::as_str).collect();
+        if owned.is_empty() {
+            continue;
+        }
+        let args: Vec<&str> = std::iter::once("provides").chain(owned).collect();
+        // A failed registry lookup is no proof that the files are free to update.
+        let Some(output) = probe_with(port, environment, &args, &[0], &[], PROBE_TIMEOUT) else { return Some(None) };
+        if let Some(name) = provided.captures(&output) {
+            let name = &name[1];
+            let valid = name.chars().all(|c| c.is_ascii_alphanumeric() || "_.+-".contains(c));
+            return Some(valid.then(|| name.to_owned()));
+        }
+    }
+    None
+}
+
 /// `homebrewOwnershipFromCommandPath`: the keg's prefix, name and whether it is a cask.
 fn homebrew_keg(real: &Path) -> Option<(String, String, bool)> {
     let slashed = real.display().to_string().replace('\\', "/");
@@ -530,7 +575,8 @@ pub(crate) fn resolve_instance(instance: &crate::provider_jobs::Instance, enviro
 /// The release an update would install, from the installer's own source when it has one.
 pub(crate) fn latest(dir: &Path, driver: &str, updater: Option<&Updater>, environment: &[(String, String)], fresh: bool) -> Option<String> {
     let package = version::package(driver)?;
-    let Some(updater) = updater else {
+    // Manual-only installs without an installer lookup keep the default npm lookup.
+    let Some(updater) = updater.filter(|updater| updater.runs() || updater.executable == "choco") else {
         // `withConfiguredNpmVersionLookup` finds and runs npm with the server's environment.
         let host: Vec<(String, String)> = env::vars().collect();
         return version::latest(dir, package, &host, version::REGISTRY);

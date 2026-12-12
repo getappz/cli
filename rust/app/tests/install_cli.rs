@@ -215,6 +215,26 @@ fn install_takes_the_web_app_along_and_uninstall_removes_it() {
     success(f.run(&["uninstall", "--yes"]));
     assert!(!client.exists());
 }
+// cmd reads a batch file in the console's code page, so a user folder such as this one
+// cannot be spelled out in the launcher.
+#[cfg(windows)]
+#[test]
+fn the_command_works_from_a_user_folder_with_accents() {
+    let mut f = Fixture::new();
+    let user = f.root.path().join("José 中");
+    f.home = user.join(".appz");
+    f.bin = user.join(".local").join("bin");
+    success(f.run(&["install"]));
+    let launcher = f.bin.join(LINK);
+    let script = fs::read_to_string(&launcher).unwrap();
+    assert!(script.is_ascii() && script.contains("%~dp0"), "{script}");
+    let ran = Command::new(&launcher).arg("--version").output().unwrap();
+    assert!(String::from_utf8_lossy(&ran.stdout).contains(VERSION), "{ran:?}");
+    // Installing again and uninstalling both have to read the launcher back.
+    success(f.run(&["install"]));
+    success(f.run(&["uninstall", "--yes"]));
+    assert!(!launcher.exists());
+}
 #[test]
 fn update_checks_archive_and_database_before_switching_launchers() {
     let f = Fixture::new();

@@ -348,10 +348,10 @@ pub(super) fn stage_source(
             _ => None,
         };
         let (Some(current), Some(target)) = (current, target_migration) else {
-            return Err(format!("Cannot confirm this database works with t3@{version}. Switch tracks from Settings → About → Update track, which checks it first.").into());
+            return Err(format!("Cannot confirm this database works with appz-code {version}. Switch tracks from Settings → About → Update track, which checks it first.").into());
         };
         if target < current {
-            return Err(format!("This database has changes t3@{version} does not support yet; it stays on this release.").into());
+            return Err(format!("This database has changes appz-code {version} does not support yet; it stays on this release.").into());
         }
     }
     let mirror = policy.and_then(|doc| doc.pointer("/limits/updates/feedUrl")?.as_str());
@@ -429,10 +429,10 @@ pub(super) fn update(layout: &Layout, opts: Options, yes: bool) -> Result<()> {
         && let Some(newest) = current.iter().max_by(|a, b| version_cmp(a, b))
         && version_cmp(&v, newest) == Ordering::Less
     {
-        return Err(format!("t3@{v} is older than the installed {newest}. Pass --allow-downgrade to install it anyway.").into());
+        return Err(format!("appz-code {v} is older than the installed {newest}. Pass --allow-downgrade to install it anyway.").into());
     }
     if current.iter().all(|&n| n == v) {
-        println!("t3 is already on {v} ({channel}).");
+        println!("appz-code is already on {v} ({channel}).");
         return Ok(());
     }
     if channel == "preview" && opts.channel.is_none() && !confirm("Install the preview build?")? {
@@ -480,9 +480,9 @@ pub(super) fn update(layout: &Layout, opts: Options, yes: bool) -> Result<()> {
     }
     if service && !restart && service_version.as_deref() != Some(&v) {
         println!(
-            "The running service keeps its current version until you run `t3 service restart`."
+            "The running service keeps its current version until you run `appz-code service restart`."
         );
     }
-    println!("Standalone t3 {v} is available at {}.", target.display());
+    println!("Standalone appz-code {v} is available at {}.", target.display());
     Ok(())
 }

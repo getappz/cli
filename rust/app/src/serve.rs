@@ -28,6 +28,7 @@ pub(crate) mod auth;
 pub(crate) mod acp_registry;
 mod activity;
 mod connect_activity;
+mod database_storage;
 mod desktop_providers;
 mod workspace_entries;
 pub(crate) mod workspace_files;
@@ -1253,6 +1254,7 @@ async fn run(config: Config) -> Result<()> {
         descriptor["capabilities"]["linkedProjectDispatch"] = true.into();
         descriptor["capabilities"]["threadForceStop"] = true.into();
         descriptor["capabilities"]["attachmentUploads"] = true.into();
+        descriptor["capabilities"]["databaseStorage"] = true.into();
         descriptor["capabilities"]["fileAttachments"] = json!({"maxUploadBytes":attachments::MAX_FILE_BYTES});
         if crate::service_update::available() {
             descriptor["capabilities"]["serverSelfUpdate"] = "boot-service".into();
@@ -1392,6 +1394,7 @@ async fn run(config: Config) -> Result<()> {
         () = scheduled_tasks::run(&dir), if local_execution => Ok(()),
         () = limit_sources::poll(&dir, authority.as_ref()) => Ok(()),
         () = gc::run(dir.clone()), if local_pairing => Ok(()),
+        () = database_storage::run(dir.clone()), if local_pairing => Ok(()),
         () = terminal::Manager::reap(authority.as_ref()) => Ok(()),
         () = connect_activity::run(&dir, &id) => Ok(()),
         () = async {

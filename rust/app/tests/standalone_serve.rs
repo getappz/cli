@@ -1545,11 +1545,12 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     let denied: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(denied["exit"]["_tag"], "Failure");
     assert!(provider.accept().is_err());
-    for tag in ["server.updateServer", "server.updateServerWithProgress"] {
+    for tag in ["server.updateServer", "server.updateServerWithProgress", "server.commitDesktopUpdate"] {
         ws.send(update_request("update-denied", tag, version, true)).unwrap();
         let denied: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
         assert_eq!(denied["requestId"], "update-denied");
-        assert_eq!(denied["exit"]["cause"][0]["error"]["requiredScope"], "environment:maintain");
+        assert_eq!(denied["exit"]["cause"][0]["error"]["requiredScope"], "orchestration:operate");
+        assert_eq!(denied["exit"]["cause"][0]["error"]["requiredPermission"], "environment:maintain");
     }
     db.execute(
         "UPDATE auth_sessions SET scopes='[\"settings:write\"]' WHERE session_id=?1",

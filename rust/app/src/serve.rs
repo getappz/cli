@@ -30,7 +30,7 @@ mod activity;
 mod connect_activity;
 mod desktop_providers;
 mod workspace_entries;
-mod workspace_files;
+pub(crate) mod workspace_files;
 mod workspace_search;
 mod development;
 pub(crate) mod diagnostics;

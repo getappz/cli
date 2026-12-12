@@ -2535,7 +2535,7 @@ fn browser_turns(home: &Path, bin: &Path, db: &Connection) {
             ("sample.pdf", b"%PDF-1.7\n".as_slice(), "application/pdf", "inline"),
             ("sample.mp4", b"fixture video".as_slice(), "video/mp4", "inline"),
             ("sample.wav", b"fixture audio".as_slice(), "audio/wav", "inline"),
-            ("sample.html", b"<script>void 0</script>".as_slice(), "application/octet-stream", "attachment"),
+            ("sample.html", b"<script>void 0</script>".as_slice(), "text/html; charset=utf-8", "inline"),
             ("sample.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>".as_slice(), "application/octet-stream", "attachment"),
         ] {
             let upload = rpc("preview-upload", "attachments.createUploadUrl", &json!({
@@ -2552,6 +2552,13 @@ fn browser_turns(home: &Path, bin: &Path, db: &Connection) {
             assert_eq!(head.header("Content-Type"), Some(mime), "{name}");
             assert!(head.header("Content-Disposition").unwrap().starts_with(expected_disposition));
             assert_eq!(head.header("X-Content-Type-Options"), Some("nosniff"));
+            // A page may run scripts, but never in the server's own origin.
+            let policy = if name == "sample.html" {
+                "sandbox allow-scripts allow-forms allow-popups allow-downloads"
+            } else {
+                "sandbox"
+            };
+            assert_eq!(head.header("Content-Security-Policy"), Some(policy), "{name}");
             let partial = agent.get(&url).set("Range", "bytes=0-3").call().unwrap();
             assert_eq!(partial.status(), 206, "{name}");
             assert_eq!(partial.header("Content-Range").unwrap(), format!("bytes 0-3/{}", bytes.len()));

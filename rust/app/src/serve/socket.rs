@@ -7,6 +7,7 @@ mod guest_share;
 mod provider_auth;
 mod provider_install;
 mod subscriptions;
+pub(super) use subscriptions::repository_changed;
 mod update;
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd, serde::Serialize)]

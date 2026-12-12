@@ -46,8 +46,11 @@ pub(super) fn call(dir: &Path, principal: &McpPrincipal, args: &Value) -> Result
             })
             .transpose()
     };
-    let (thread_id, target_id, title) =
-        (given("threadId")?, given("targetThreadId")?, given("title")?);
+    let (thread_id, target_id, title) = (
+        given("threadId")?,
+        given("targetThreadId")?,
+        given("title")?,
+    );
     let point = source_point(args)?;
     let writes = action != "status";
     if writes

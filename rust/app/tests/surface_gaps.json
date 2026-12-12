@@ -388,7 +388,6 @@
       "pullRequests.linkedThreads",
       "pullRequests.listStats",
       "pullRequests.reviewGuide",
-      "pullRequests.routing",
       "pullRequests.subscribeLinkedThreadRefreshes",
       "pullRequests.subscribeRefreshes",
       "pullRequests.threadComments",

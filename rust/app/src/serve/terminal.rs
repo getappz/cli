@@ -1107,7 +1107,10 @@ mod tests {
                     };
                     done.send(result).unwrap();
                 });
-                assert!(wait.recv_timeout(Duration::from_millis(300)).is_err(), "{method}");
+                assert!(
+                    wait.recv_timeout(Duration::from_millis(300)).is_err(),
+                    "{method}"
+                );
                 // Cleanup lists terminals while it holds the lease.
                 assert!(manager.running().is_empty(), "{method}");
                 drop(lease);
@@ -1118,7 +1121,9 @@ mod tests {
                 Some(tree.display().to_string()),
             );
             assert_eq!(manager.running(), [folders], "{method}");
-            manager.rpc("terminal.close", &json!({"threadId":"t"})).unwrap();
+            manager
+                .rpc("terminal.close", &json!({"threadId":"t"}))
+                .unwrap();
             assert!(manager.running().is_empty(), "{method}");
         }
         manager.shutdown();

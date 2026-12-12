@@ -286,12 +286,21 @@ mod tests {
     fn a_terminal_of_the_manager_keeps_it_while_it_runs() {
         let state = State::new();
         let manager = Manager::new(state.temp.path());
-        let reason = || busy_reason(state.temp.path(), &state.tree, &manager, ms(BEFORE) + 120_000);
+        let reason = || {
+            busy_reason(
+                state.temp.path(),
+                &state.tree,
+                &manager,
+                ms(BEFORE) + 120_000,
+            )
+        };
         assert_eq!(reason(), None);
         let input = json!({"threadId":"other", "terminalId":"term-1", "cwd": state.tree});
         manager.rpc("terminal.open", &input).unwrap();
         is(reason(), "open terminal");
-        manager.rpc("terminal.close", &json!({"threadId":"other"})).unwrap();
+        manager
+            .rpc("terminal.close", &json!({"threadId":"other"}))
+            .unwrap();
         assert_eq!(reason(), None);
         manager.shutdown();
     }

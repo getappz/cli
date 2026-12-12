@@ -10,6 +10,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     time::{Duration, Instant},
 };
@@ -19,6 +20,7 @@ const TIMEOUT: Duration = Duration::from_secs(300);
 const DISCOVERY: Duration = Duration::from_secs(30);
 const LOGOUT: Duration = Duration::from_secs(60);
 const INACTIVE: &str = "This sign-in is no longer active in this client.";
+const UNAVAILABLE: &str = "This sign-in interaction is no longer available.";
 const SHARED: &str =
     "Another provider instance is changing this shared sign-in. Finish or cancel it first.";
 const STOP_FAILED: &str = "Could not stop all sessions for this provider. Try again.";
@@ -43,6 +45,8 @@ struct Slot {
     state: Value,
     operation: Operation,
     flow: Option<Arc<Flow>>,
+    /// Answers the URL sign-in the flow shows; dropping it declines.
+    consent: Option<mpsc::SyncSender<bool>>,
     /// The instance config the advertised methods were discovered with.
     discovered: Option<String>,
     discovering: bool,
@@ -74,6 +78,7 @@ impl Slot {
         self.owner = None;
         self.operation = Operation::Idle;
         self.flow = None;
+        self.consent = None;
     }
 }
 
@@ -94,6 +99,7 @@ fn slot<'a>(slots: &'a mut HashMap<String, Slot>, instance: &str) -> &'a mut Slo
         state: empty(instance),
         operation: Operation::Idle,
         flow: None,
+        consent: None,
         discovered: None,
         discovering: false,
     })
@@ -193,12 +199,14 @@ fn methods(initialized: &Value) -> Vec<Value> {
         .collect()
 }
 
-/// Starts the instance's agent and initializes it; `operation` names failures.
+/// Starts the instance's agent and initializes it; `operation` names failures and `consent`
+/// answers the agent's requests to sign in at a URL.
 fn launch(
     dir: &Path,
     instance: &str,
     operation: &'static str,
     active: &impl Fn() -> bool,
+    consent: impl Fn(&Value, &dyn Fn() -> bool) -> bool + Send + Sync + 'static,
 ) -> Result<AcpAgent, Error> {
     let (executable, environment, options) = crate::provider_jobs::acp_launch(dir, instance)
         .map_err(|_| {
@@ -207,6 +215,7 @@ fn launch(
                 "Could not prepare the selected ACP agent.".to_owned(),
             )
         })?;
+    let options = options.with_url_consent("t3-code-provider-auth", consent);
     let cwd = std::env::current_dir().unwrap_or_else(|_| dir.to_owned());
     AcpAgent::start(&options, &executable, &environment, &cwd, active).map_err(|failure| {
         match failure {
@@ -225,16 +234,25 @@ fn launch(
 /// Node's `discoverMethods`.
 fn discover(dir: &Path, instance: &str) -> Result<Vec<Value>, String> {
     let deadline = Instant::now() + DISCOVERY;
-    let agent = launch(dir, instance, "methods", &|| Instant::now() < deadline).map_err(
-        |(_, detail)| {
-            if Instant::now() >= deadline {
-                "The ACP agent did not advertise sign-in methods in time.".to_owned()
-            } else {
-                detail
-            }
-        },
-    )?;
+    let agent = launch(
+        dir,
+        instance,
+        "methods",
+        &|| Instant::now() < deadline,
+        decline,
+    )
+    .map_err(|(_, detail)| {
+        if Instant::now() >= deadline {
+            "The ACP agent did not advertise sign-in methods in time.".to_owned()
+        } else {
+            detail
+        }
+    })?;
     Ok(methods(&agent.initialized))
+}
+
+fn decline(_: &Value, _: &dyn Fn() -> bool) -> bool {
+    false
 }
 
 fn cwd(dir: &Path) -> std::path::PathBuf {
@@ -431,6 +449,7 @@ impl SignIn {
                 slot.update(json!({"phase":phase,"interaction":null,"authorizationUrl":null,"expiresAt":null,"message":message}));
                 slot.operation = Operation::Idle;
                 slot.flow = None;
+                slot.consent = None;
             });
         });
         Ok(self.view(instance, owner))
@@ -438,7 +457,7 @@ impl SignIn {
 
     #[allow(clippy::too_many_arguments)]
     fn authenticate(
-        &self,
+        self: &Arc<Self>,
         dir: &Path,
         instance: &str,
         entry: &Value,
@@ -449,7 +468,13 @@ impl SignIn {
         stop_sessions: &impl Fn(&str) -> bool,
     ) -> Result<(), Error> {
         let active = || !flow.stopped.load(Ordering::Acquire) && Instant::now() < expires;
-        let mut agent = launch(dir, instance, "start", &active)?;
+        let consent = {
+            let (sign_in, instance, flow) = (self.clone(), instance.to_owned(), flow.clone());
+            move |params: &Value, active: &dyn Fn() -> bool| {
+                sign_in.consent(&instance, &flow, params, active)
+            }
+        };
+        let mut agent = launch(dir, instance, "start", &active, consent)?;
         let advertised = methods(&agent.initialized);
         self.patch(instance, flow, json!({"methods":advertised}));
         let preferred = entry["config"]["authMethodId"]
@@ -534,9 +559,73 @@ impl SignIn {
             if let Some(flow) = slot.flow.take() {
                 flow.stopped.store(true, Ordering::Release);
             }
+            slot.consent = None;
             slot.operation = Operation::Idle;
             slot.update(json!({"phase":"cancelled","interaction":null,"authorizationUrl":null,"expiresAt":null,
                 "message":"Sign-in cancelled."}));
+            Ok::<(), Error>(())
+        })?;
+        Ok(self.view(instance, owner))
+    }
+
+    /// Node's `handleElicitation`: shows the agent's URL as a browser interaction and waits for
+    /// `provider.auth.respond`; false when declined or the flow ends.
+    fn consent(
+        &self,
+        instance: &str,
+        flow: &Arc<Flow>,
+        params: &Value,
+        active: &dyn Fn() -> bool,
+    ) -> bool {
+        let id = params["elicitationId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && id.len() <= 128);
+        let (Some(url), Some(id)) = (super::web_url(&params["url"]), id) else {
+            return false;
+        };
+        if params["mode"] != "url" {
+            return false;
+        }
+        let (sender, answer) = mpsc::sync_channel(1);
+        let shown = self.with_slot(instance, |slot| {
+            if !slot.current(flow) {
+                return false;
+            }
+            slot.consent = Some(sender);
+            slot.update(json!({"phase":"waiting","authorizationUrl":url,
+                "interaction":{"type":"browser","id":id,"url":url,"requiresConsent":true},
+                "message":"Complete sign-in to continue."}));
+            true
+        });
+        while shown && active() {
+            match answer.recv_timeout(Duration::from_millis(250)) {
+                Ok(accepted) => return accepted,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        false
+    }
+
+    /// Node's `respond`: accepts or declines the URL sign-in this client's flow shows.
+    pub(crate) fn respond(
+        &self,
+        instance: &str,
+        owner: &str,
+        flow_id: &str,
+        interaction: &str,
+        response: &Value,
+    ) -> Result<Value, Error> {
+        self.with_slot(instance, |slot| {
+            Self::require_flow(slot, owner, flow_id)?;
+            let shown = &slot.state["interaction"];
+            let consent = slot
+                .consent
+                .as_ref()
+                .filter(|_| shown["id"] == interaction && shown["type"] == response["type"])
+                .ok_or(("respond", UNAVAILABLE.to_owned()))?;
+            let _ = consent.try_send(response["action"] == "accept");
             Ok::<(), Error>(())
         })?;
         Ok(self.view(instance, owner))
@@ -587,13 +676,14 @@ impl SignIn {
                         "The ACP agent did not finish signing out in time.".to_owned(),
                     )
                 };
-                let mut agent = launch(dir, instance, "start", &active).map_err(|error| {
-                    if Instant::now() >= deadline {
-                        timed_out()
-                    } else {
-                        error
-                    }
-                })?;
+                let mut agent =
+                    launch(dir, instance, "start", &active, decline).map_err(|error| {
+                        if Instant::now() >= deadline {
+                            timed_out()
+                        } else {
+                            error
+                        }
+                    })?;
                 let refused =
                     "This ACP agent could not sign out. It may not advertise logout support.";
                 if !agent.supports("/auth/logout") {

@@ -21,8 +21,8 @@ pub(crate) struct Options {
     remote: Option<super::opencode_remote::Remote>,
     server_password: Option<String>,
     auth_method_id: Option<String>,
-    /// The state directory and instance whose agent may ask the user to sign in at a URL.
-    url_auth: Option<(std::path::PathBuf, String)>,
+    /// Who answers the agent's requests to sign in at a URL.
+    url_auth: Option<UrlConsent>,
     args: Vec<String>,
     options: Vec<Value>,
 }
@@ -60,10 +60,31 @@ impl Options {
     }
 
     /// Lets the agent ask the user to sign in at a URL, as Node's ACP Registry adapter does.
-    pub(crate) fn with_url_auth(mut self, dir: &std::path::Path, instance: &str) -> Self {
-        self.url_auth = Some((dir.to_owned(), instance.to_owned()));
+    pub(crate) fn with_url_auth(self, dir: &std::path::Path, instance: &str) -> Self {
+        let (dir, instance) = (dir.to_owned(), instance.to_owned());
+        self.with_url_consent("t3-code-provider-test", move |params, active| {
+            crate::provider_status::url_auth_action(params).is_some_and(|action| {
+                crate::provider_status::request_url_auth(&dir, &instance, action, active)
+            })
+        })
+    }
+
+    /// Lets the agent ask to sign in at a URL; `ask` gets the elicitation's params and says
+    /// whether the user accepted it. `client` is the `clientInfo` name a management agent sends.
+    pub(crate) fn with_url_consent(
+        mut self,
+        client: &'static str,
+        ask: impl Fn(&Value, &dyn Fn() -> bool) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.url_auth = Some(UrlConsent { client, ask: std::sync::Arc::new(ask) });
         self
     }
+}
+
+#[derive(Clone)]
+pub(crate) struct UrlConsent {
+    client: &'static str,
+    ask: std::sync::Arc<dyn Fn(&Value, &dyn Fn() -> bool) -> bool + Send + Sync>,
 }
 
 /// Answers a request the client does not serve: an ACP Registry agent's `url` elicitation waits
@@ -71,15 +92,12 @@ impl Options {
 fn answer(
     connection: &mut Connection,
     incoming: Incoming,
-    url_auth: Option<&(std::path::PathBuf, String)>,
+    url_auth: Option<&UrlConsent>,
     active: &dyn Fn() -> bool,
 ) -> Result<(), Failure> {
-    use crate::provider_status::{is_elicitation, request_url_auth, url_auth_action};
     match incoming {
-        Incoming::Request { id, method, params } if is_elicitation(&method) => {
-            let accepted = url_auth
-                .zip(url_auth_action(&params))
-                .is_some_and(|((dir, instance), action)| request_url_auth(dir, instance, action, active));
+        Incoming::Request { id, method, params } if crate::provider_status::is_elicitation(&method) => {
+            let accepted = url_auth.is_some_and(|consent| (consent.ask)(&params, active));
             let action = if accepted { "accept" } else { "decline" };
             connection.respond(id, Ok(json!({"action":action})))
         }
@@ -106,13 +124,13 @@ fn launch(
 /// Node's ACP management runtime: a fresh agent process, initialized without signing in, that
 /// answers management requests until it is dropped. Requests the agent makes are declined, so
 /// it gets no file or terminal access, and URL sign-in only for options `with_url_auth` (the
-/// status probe).
+/// status probe) or `with_url_consent` (sign-in).
 pub(crate) struct Agent {
     connection: Connection,
     /// The agent's `initialize` result.
     pub(crate) initialized: Value,
     deadline: Instant,
-    url_auth: Option<(std::path::PathBuf, String)>,
+    url_auth: Option<UrlConsent>,
 }
 
 impl Agent {
@@ -142,9 +160,9 @@ impl Agent {
             "terminal":false,
         });
         let mut client = "t3-code-session-manager";
-        if agent.url_auth.is_some() {
+        if let Some(consent) = &agent.url_auth {
             capabilities["elicitation"] = json!({"url":{}});
-            client = "t3-code-provider-test";
+            client = consent.client;
         }
         agent.initialized = agent.call(
             "initialize",

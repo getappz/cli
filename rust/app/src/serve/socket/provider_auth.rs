@@ -92,7 +92,19 @@ pub(super) fn mutate(
         return exit(request, None);
     };
     let operation = method.strip_prefix("provider.auth.").unwrap_or(method);
+    if operation == "respond"
+        && (operation_id(&payload["flowId"]).is_none()
+            || operation_id(&payload["interactionId"]).is_none()
+            || !valid_response(&payload["response"]))
+    {
+        return exit(request, None);
+    }
     match require(authority, instance, operation) {
+        // Only ACP Registry sign-in shows an interaction that takes a response.
+        Ok(Driver::Codex | Driver::Grok) if operation == "respond" => {
+            let detail = "This sign-in interaction is no longer available.";
+            return failure(request, setup_error(instance, operation, detail));
+        }
         Ok(Driver::Codex) => {}
         Ok(Driver::Grok) => {
             return match grok_mutate(authority, sid, payload, instance, operation) {
@@ -152,6 +164,19 @@ pub(super) fn mutate(
     match result {
         Ok(state) => exit(request, Some(state)),
         Err((operation, detail)) => failure(request, setup_error(instance, operation, detail)),
+    }
+}
+
+/// `ProviderAuthResponse`.
+fn valid_response(response: &Value) -> bool {
+    let bounded = |value: &Value, max: usize| value.as_str().is_some_and(|text| text.encode_utf16().count() <= max);
+    match response["type"].as_str() {
+        Some("browser") => matches!(response["action"].as_str(), Some("accept" | "decline")),
+        Some("terminal") => bounded(&response["data"], 4_096),
+        Some("credentials") => response["values"].as_object().is_some_and(|values| {
+            values.len() <= 16 && values.values().all(|value| bounded(value, 16_384))
+        }),
+        _ => false,
     }
 }
 
@@ -233,6 +258,12 @@ fn acp_mutate(
         "cancel" => {
             let Some(flow) = flow() else { return Ok(None) };
             sign_in.cancel(instance, sid, flow)?
+        }
+        "respond" => {
+            let (Some(flow), Some(interaction)) = (flow(), operation_id(&payload["interactionId"])) else {
+                return Ok(None);
+            };
+            sign_in.respond(instance, sid, flow, interaction, &payload["response"])?
         }
         _ => {
             let Some(flow) = flow() else { return Ok(None) };

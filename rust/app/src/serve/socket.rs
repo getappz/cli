@@ -596,7 +596,7 @@ async fn process(
                     });
                     continue;
                 }
-                if let Some(method @ ("provider.auth.logout" | "provider.auth.removeMethod" | "provider.auth.start" | "provider.auth.complete" | "provider.auth.cancel")) = input["tag"].as_str() {
+                if let Some(method @ ("provider.auth.logout" | "provider.auth.removeMethod" | "provider.auth.start" | "provider.auth.complete" | "provider.auth.cancel" | "provider.auth.respond")) = input["tag"].as_str() {
                     let a = authority.clone();
                     let session = sid.clone();
                     let request_id = id.clone();

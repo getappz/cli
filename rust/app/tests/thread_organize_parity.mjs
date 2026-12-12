@@ -1865,6 +1865,116 @@ for (const [name, native] of [
   );
 }
 
+for (const [name, native] of [
+  ["node", null],
+  ["rust", NodePath.resolve(binary)],
+]) {
+  if (selected && name !== selected) continue;
+  NodeTest.test(name + " trimmed shell", () =>
+    withServer(native, async (context) => {
+      const seen = outcomes.get(name) ?? {};
+      outcomes.set(name, seen);
+      const settled = (minute) => ({
+        settledOverride: "settled",
+        settledAt: `2026-01-01T00:${String(minute).padStart(2, "0")}:00.000Z`,
+      });
+      const child = (id, parent, root = parent) => ({
+        lineage: { rootThreadId: root, parentThreadId: parent, relationshipToParent: "subagent" },
+      });
+      for (let minute = 1; minute <= 27; minute++) {
+        seedThread(context.state, "settled-" + minute, settled(minute));
+      }
+      seedThread(context.state, "pinned", { ...settled(0), pinnedAt: seededAt });
+      seedThread(context.state, "snoozed", {
+        ...settled(0),
+        snoozedUntil: "2099-01-01T00:00:00.000Z",
+      });
+      seedThread(context.state, "running-old", settled(0));
+      seedRun(context.state, "running-old", "running");
+      seedThread(context.state, "above-side-chat", settled(0));
+      seedThread(context.state, "side", {
+        lineage: {
+          rootThreadId: "above-side-chat",
+          parentThreadId: "above-side-chat",
+          relationshipToParent: "fork",
+          sideChat: true,
+        },
+      });
+      seedThread(context.state, "open");
+      seedThread(context.state, "idle-child", child("idle-child", "open"));
+      seedThread(context.state, "live-child", child("live-child", "open"));
+      seedRun(context.state, "live-child", "running");
+      seedThread(context.state, "middle-child", child("middle-child", "open"));
+      seedThread(context.state, "leaf-child", child("leaf-child", "middle-child", "open"));
+
+      const view = (snapshot) => ({
+        threads: snapshot.threads.map((thread) => thread.id).sort(),
+        olderSettled: snapshot.olderSettled && {
+          before: snapshot.olderSettled.before,
+          counts: snapshot.olderSettled.counts,
+        },
+      });
+      for (const [label, omitIdleSubagents, omitOlderSettled] of [
+        ["whole", false, false],
+        ["no idle children", true, false],
+        ["no older settled", false, true],
+        ["trimmed", true, true],
+      ]) {
+        const query = new URLSearchParams({
+          ...(omitIdleSubagents ? { omitIdleSubagents: "1" } : {}),
+          ...(omitOlderSettled ? { omitOlderSettled: "1" } : {}),
+        });
+        const response = await context.request("/api/orchestration/shell?" + query, {
+          headers: { cookie: context.cookie, "x-t3-orchestration-protocol": "2" },
+        });
+        NodeAssert.equal(response.status, 200);
+        seen["shell " + label] = view(await response.json());
+        const item = await firstItem(context, "orchestration.subscribeShell", {
+          omitIdleSubagents,
+          omitOlderSettled,
+        });
+        NodeAssert.deepEqual(view(item.snapshot), seen["shell " + label], label);
+      }
+      const trimmed = seen["shell trimmed"];
+      NodeAssert.ok(!trimmed.threads.includes("idle-child"));
+      NodeAssert.ok(!trimmed.threads.includes("settled-1"));
+      NodeAssert.ok(trimmed.threads.includes("above-side-chat"));
+      const environment = await (await context.request("/.well-known/t3/environment")).json();
+      seen["shell capabilities"] = [
+        environment.capabilities.shellThreadFamilies,
+        environment.capabilities.shellOlderSettled,
+      ];
+    }),
+  );
+}
+
+async function firstItem({ origin, request, cookie }, tag, payload) {
+  const ticketResponse = await request("/api/auth/websocket-ticket/rpc", {
+    method: "POST",
+    headers: { cookie },
+  });
+  const { ticket } = await ticketResponse.json();
+  const socket = new WebSocket(
+    origin.replace("http:", "ws:") +
+      "/ws?orchestrationProtocol=2&wsTicket=" +
+      encodeURIComponent(ticket),
+  );
+  const signal = AbortSignal.timeout(10_000);
+  try {
+    await NodeEvents.once(socket, "open", { signal });
+    const messages = NodeEvents.on(socket, "message", { signal });
+    socket.send(JSON.stringify({ _tag: "Request", id: "1", tag, headers: [], payload }));
+    for await (const [event] of messages) {
+      const frame = JSON.parse(event.data);
+      if (frame._tag === "Ping") socket.send(JSON.stringify({ _tag: "Pong" }));
+      if (frame._tag === "Chunk") return frame.values[0];
+      if (frame._tag === "Exit") throw new Error(JSON.stringify(frame.exit));
+    }
+  } finally {
+    socket.close();
+  }
+}
+
 NodeTest.test("Node and Rust decided alike", { skip: selected !== undefined }, () => {
   const node = outcomes.get("node");
   const rust = outcomes.get("rust");

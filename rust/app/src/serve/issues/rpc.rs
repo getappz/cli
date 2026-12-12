@@ -1,4 +1,5 @@
 //! The `issues.*` RPCs on GitHub, mapped as Node's `GitHubIssueTracker` maps them.
+use super::details;
 use super::standalone::Standalone;
 use super::{Binding, TRACKER, bindings_of, valid_number, valid_scope};
 use crate::serve::pull_requests;
@@ -210,15 +211,15 @@ fn standalone_refusal(
 }
 
 /// The project an answer was read through, as every detail names it.
-fn addressed(kind: Standalone, mut detail: Value, served: &Served) -> Value {
+fn addressed(tracker: &str, capabilities: Value, mut detail: Value, served: &Served) -> Value {
     for (key, value) in [
-        ("tracker", kind.tracker().into()),
+        ("tracker", tracker.into()),
         ("host", served.host.clone().into()),
         ("scope", served.scope.clone().into()),
         ("projectId", served.project_id.clone().into()),
         ("projectTitle", served.title.clone().into()),
         ("writable", served.writable.into()),
-        ("capabilities", kind.capabilities()),
+        ("capabilities", capabilities),
     ] {
         detail[key] = value;
     }
@@ -232,6 +233,44 @@ pub(crate) fn writes(tag: &str) -> bool {
     )
 }
 
+/// One issue as one tracker account sees it; the host's credential is the server's own.
+fn detail_key(
+    dir: &Path,
+    tracker: &str,
+    account: Option<&str>,
+    served: &Served,
+    input: &Value,
+) -> String {
+    let issue = [
+        tracker,
+        &served.host,
+        account.unwrap_or_default(),
+        &served.scope,
+        input["key"].as_str().unwrap_or_default(),
+    ]
+    .join(" ")
+    .to_lowercase();
+    format!("{} {issue}", dir.display())
+}
+
+/// A detail is shared between readers; any other operation that writes drops it, however it ends.
+fn cached(
+    name: &str,
+    key: &str,
+    input: &Value,
+    run: impl FnOnce() -> Result<Value, Value>,
+) -> Result<Value, Value> {
+    if name == "detail" {
+        let refresh = input["refresh"] == true;
+        return details::read(key, refresh, std::time::Instant::now(), run);
+    }
+    let answer = run();
+    if writes(&format!("issues.{name}")) {
+        details::forget(key);
+    }
+    answer
+}
+
 pub(crate) fn handle(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Value> {
     if tag == "issues.list" {
         return super::list::handle(dir, payload);
@@ -243,12 +282,14 @@ pub(crate) fn handle(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Va
         if let Some(refused) = standalone_refusal(kind, name, &served, payload) {
             return Err(refused);
         }
-        let api = kind.api(dir, account.as_deref());
-        let answer = kind
-            .run(name, &served.scope, payload, &*api)
-            .map_err(|e| e.wire(kind.tracker(), name))?;
+        let key = detail_key(dir, kind.tracker(), account.as_deref(), &served, payload);
+        let answer = cached(name, &key, payload, || {
+            let api = kind.api(dir, account.as_deref());
+            kind.run(name, &served.scope, payload, &*api)
+                .map_err(|e| e.wire(kind.tracker(), name))
+        })?;
         return Ok(if name == "detail" {
-            addressed(kind, answer, &served)
+            addressed(kind.tracker(), kind.capabilities(), answer, &served)
         } else {
             answer
         });
@@ -257,17 +298,26 @@ pub(crate) fn handle(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Va
         load(dir, payload["projectId"].as_str().unwrap_or_default()),
         payload,
     )?;
-    let token = pull_requests::github_token(dir, &served.host).map_err(|e| translate(name, &e))?;
-    run(name, &served, payload, &|request| {
-        match request {
-            Request::Query(query, variables) => {
-                pull_requests::github_graphql(&served.host, &token, query, variables)
+    let key = detail_key(dir, TRACKER, None, &served, payload);
+    let answer = cached(name, &key, payload, || {
+        let token =
+            pull_requests::github_token(dir, &served.host).map_err(|e| translate(name, &e))?;
+        run(name, &served, payload, &|request| {
+            match request {
+                Request::Query(query, variables) => {
+                    pull_requests::github_graphql(&served.host, &token, query, variables)
+                }
+                Request::Rest(method, path, body) => {
+                    pull_requests::github_rest(method, &served.host, &token, &path, body)
+                }
             }
-            Request::Rest(method, path, body) => {
-                pull_requests::github_rest(method, &served.host, &token, &path, body)
-            }
-        }
-        .map_err(|e| translate(name, &e))
+            .map_err(|e| translate(name, &e))
+        })
+    })?;
+    Ok(if name == "detail" {
+        addressed(TRACKER, capabilities(), answer, &served)
+    } else {
+        answer
     })
 }
 

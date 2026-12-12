@@ -7,6 +7,7 @@ use standalone::Standalone;
 use std::collections::HashMap;
 use std::path::Path;
 
+mod details;
 pub(crate) mod jira;
 pub(crate) mod linear;
 mod list;

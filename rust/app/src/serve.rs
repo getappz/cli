@@ -47,6 +47,7 @@ mod otlp_check;
 pub(crate) mod preview;
 mod preview_sessions;
 mod pull_requests;
+mod mcp_apps;
 mod source_control;
 pub(crate) mod rpc_config;
 pub(crate) use rpc_config::{idle_compaction_mode, save_project_settings};

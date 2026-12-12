@@ -909,6 +909,39 @@ async fn process(
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "orchestration.searchThreads" {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, READ_SCOPE) {
+                            return read_denied(&request_id);
+                        }
+                        let search = || -> std::result::Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+                            let (matches, older) =
+                                crate::mcp_server::client_thread_search(a.dir(), &payload)?;
+                            let mut result = json!({"matches":matches});
+                            if let Some(ids) = older {
+                                let (sequence, threads) = shell::rows(a.dir(), &ids)?;
+                                result["snapshotSequence"] = sequence.into();
+                                result["threads"] = threads.into();
+                            }
+                            Ok(result)
+                        };
+                        match search() {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(_) => failure(
+                                &request_id,
+                                json!({
+                                    "_tag":"OrchestrationSearchThreadsError",
+                                    "message":"Failed to search threads"
+                                }),
+                            ),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
                 } else if input["tag"] == "orchestration.getWorkflowScript" {
                     let a = authority.clone();
                     let session = sid.clone();

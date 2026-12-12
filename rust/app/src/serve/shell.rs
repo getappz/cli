@@ -49,9 +49,25 @@ pub(super) fn family(dir: &Path, thread_id: &str) -> Result<Value> {
     with_cached_reader(dir, |db| {
         let tx = db.unchecked_transaction()?;
         let sequence = snapshot_sequence(&tx)?;
-        let threads = read_threads(&tx, false, Some(thread_id), false)?;
+        let threads = read_threads(&tx, false, Some(thread_id), false, None)?;
         tx.commit()?;
         Ok(json!({"snapshotSequence": sequence, "threads": threads}))
+    })
+}
+
+/// The active shell rows for `ids` in their order, with the snapshot sequence they were read at.
+pub(super) fn rows(dir: &Path, ids: &[String]) -> Result<(i64, Vec<Value>)> {
+    with_cached_reader(dir, |db| {
+        let tx = db.unchecked_transaction()?;
+        let sequence = snapshot_sequence(&tx)?;
+        let mut threads = if ids.is_empty() {
+            Vec::new()
+        } else {
+            read_threads(&tx, false, None, false, Some(&json!(ids).to_string()))?
+        };
+        threads.sort_by_key(|thread| ids.iter().position(|id| thread["id"] == *id));
+        tx.commit()?;
+        Ok((sequence, threads))
     })
 }
 
@@ -166,7 +182,7 @@ impl Feed {
 fn read_snapshot(db: &Connection, archived: bool, for_activity: bool) -> Result<Value> {
     let sequence = snapshot_sequence(db)?;
     let projects = crate::project_cli::shell_projects(db)?;
-    let threads = read_threads(db, archived, None, for_activity)?;
+    let threads = read_threads(db, archived, None, for_activity, None)?;
     let mut snapshot = json!({"schemaVersion":2,"snapshotSequence":sequence,"projects":projects,
         "threads":threads});
     if !archived {
@@ -190,6 +206,7 @@ fn read_threads(
     archived: bool,
     family_of: Option<&str>,
     for_activity: bool,
+    only: Option<&str>,
 ) -> Result<Vec<Value>> {
     let visibility = crate::thread_history::LOCAL_VISIBILITY;
     let has_legacy: bool = db
@@ -342,6 +359,7 @@ fn read_threads(
                  SELECT CASE WHEN json_valid(member.payload_json)
                      THEN json_extract(member.payload_json, '$.lineage.rootThreadId') END
                  FROM orchestration_v2_projection_threads member WHERE member.thread_id=?2))
+           AND (?4 IS NULL OR t.thread_id IN (SELECT value FROM json_each(?4)))
          ORDER BY CASE WHEN ?2 IS NOT NULL THEN t.updated_at END ASC,
                   t.updated_at DESC, t.thread_id ASC",
         silent_run = latest::silent("orchestration_v2_projection_runs"),
@@ -350,7 +368,7 @@ fn read_threads(
         published_message = published_message,
         item_pub_filter = item_pub_filter,
     ))?;
-    let mut rows = query.query(rusqlite::params![archived, family_of, for_activity])?;
+    let mut rows = query.query(rusqlite::params![archived, family_of, for_activity, only])?;
     let mut threads = Vec::new();
     while let Some(row) = rows.next()? {
         let mut value = thread(row)?;

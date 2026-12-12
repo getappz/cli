@@ -1,7 +1,7 @@
 //! The agent run behind a review guide: Codex or Claude reading a scratch checkout read-only.
 //! Mirrors the `investigate` mode of Node's Codex and Claude text generation.
 use super::*;
-use crate::provider_run::title_launch::Launch;
+use crate::{provider_run::title_launch::Launch, serve::parse_lenient_json};
 use std::{
     io::{Read, Seek},
     process::{Command, Stdio},
@@ -314,7 +314,7 @@ fn launch_arg_settings(launch_args: &str, root: &Path) -> Result<Option<Value>> 
         Some(path) => fs::read_to_string(path).ok(),
         None => Some(value),
     };
-    match text.and_then(|text| serde_json::from_str::<Value>(&text).ok()) {
+    match text.and_then(|text| parse_lenient_json(&text)) {
         Some(settings) if settings.is_object() => Ok(Some(settings)),
         _ => Err(format!(
             "Claude could not read the --settings launch argument{} as a JSON object. Fix it in the Claude launch arguments, then send the message again.",
@@ -354,7 +354,7 @@ fn claude_settings(launch: &Launch, root: &Path) -> Result<Value> {
         .unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join(".claude"));
     let mut settings = fs::read(config.join("settings.json"))
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|bytes| parse_lenient_json(&String::from_utf8_lossy(&bytes)))
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
     let launch_args = launch.config["launchArgs"].as_str().unwrap_or_default();
@@ -387,7 +387,8 @@ mod tests {
     #[test]
     fn launch_argument_settings_read_inline_and_project_files() {
         let root = tempfile::tempdir().unwrap();
-        fs::write(root.path().join("extra.json"), r#"{"model":"file"}"#).unwrap();
+        // Node reads it leniently: comments and trailing commas pass.
+        fs::write(root.path().join("extra.json"), "{\"model\":\"file\", // why\n}").unwrap();
         let read = |args: &str| launch_arg_settings(args, root.path());
         assert_eq!(read("--verbose").unwrap(), None);
         // The last one wins, and the system prompt may start with dashes.
@@ -407,7 +408,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         fs::write(
             root.path().join("settings.json"),
-            r#"{"env":{"A":"1","B":"1"},"permissions":{"allow":["Write"],"deny":["Edit"]}}"#,
+            r#"{"env":{"A":"1","B":"1"},/* mine */"permissions":{"allow":["Write"],"deny":["Edit"]},}"#,
         )
         .unwrap();
         let launch = Launch::new(

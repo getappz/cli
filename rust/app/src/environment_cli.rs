@@ -52,13 +52,13 @@ pub(crate) fn allowed_tool(p: &McpPrincipal, tool: &str, args: &Value) -> bool {
                 | "t3_attachment_prepare_upload"
                 | "t3_attachment_discard"
         ) || (p.scopes.iter().any(|s| s == "orchestration:operate")
-            && matches!(tool, "t3_thread_launch" | "t3_thread_send"))
+            && matches!(tool, "t3_thread_launch" | "t3_thread_send" | "t3_thread_interrupt"))
             || (p.schedule_write
             && matches!(tool, "schedule_task" | "delete_scheduled_task" | "run_scheduled_task_now")))
         && args.get("environmentId").is_none()
         && args.get("environment").is_none()
 }
-pub(super) fn enabled(dir: &Path) -> bool {
+pub(crate) fn enabled(dir: &Path) -> bool {
     let Ok(policy) = policy_cli::installed_policy() else {
         return false;
     };
@@ -220,103 +220,204 @@ fn probe(addr: &str) -> Result<Value> {
     probe_within(addr, within)
 }
 
-/// Only stored, unexpired links can receive a schedule request. Confirm the peer's
-/// identity before the credential leaves this server.
+/// A refusal from a linked environment call, as the agent that asked hears it.
+pub(crate) type PeerRefusal = (&'static str, String);
+
+const NOTHING_SENT: &str =
+    "The call did not run there. Retry once in a moment; if it fails again, tell the user instead of retrying.";
+const OUTCOME_UNKNOWN: &str = "The call may still have run there. Retry a read once. Do not repeat a send or launch unless reading there shows it did not arrive; if you cannot tell, tell the user the outcome is unknown.";
+
+/// Runs one MCP tool in the linked environment `id` and returns its MCP `result`. Only a
+/// stored, unexpired, fenced link is used, and its credential goes only to an address that
+/// still answers as that environment. `allowed` sees the link's access and label first.
+pub(crate) fn peer_tool(
+    dir: &Path,
+    id: &str,
+    tool: &str,
+    args: &Value,
+    limit: &str,
+    sender: Option<&str>,
+    allowed: impl FnOnce(&str, &str) -> std::result::Result<(), PeerRefusal>,
+) -> std::result::Result<Value, PeerRefusal> {
+    let storage = |error: &dyn std::fmt::Display| ("orchestration_error", error.to_string());
+    if !enabled(dir) {
+        return Err(("capability_denied", OFF.into()));
+    }
+    let db = Connection::open_with_flags(dir.join("statev2.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| storage(&e))?;
+    let row: Option<(String, String, String, String, String, bool)> = db
+        .query_row(
+            "SELECT label,secret_name,urls_json,access,expires_at,fenced=1 FROM peer_environment_links
+             WHERE environment_id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+        )
+        .optional()
+        .map_err(|e| storage(&e))?;
+    let Some((label, secret, urls, access, expires_at, fenced)) = row else {
+        return Err((
+            "invalid_request",
+            format!("This environment is not linked to {id}. t3_environment_links lists the linked ones."),
+        ));
+    };
+    if expires_at <= iso(current_ms()).map_err(|e| storage(&e))? {
+        return Err((
+            "capability_denied",
+            format!("The link to {label} expired. Link it again with a new pairing code from {label}."),
+        ));
+    }
+    if !fenced {
+        return Err((
+            "capability_denied",
+            format!("The link to {label} was made before linked work was held to its access. Link it again."),
+        ));
+    }
+    allowed(&access, &label)?;
+    let urls: Vec<String> = serde_json::from_str(&urls).map_err(|e| storage(&e))?;
+    let unreachable = || {
+        ("orchestration_error", format!(
+            "{label} did not answer at {}. It may be offline or asleep, or its address may have changed, and the call did not run there. Retrying right away rarely helps: go on with other work and try again later, or tell the user it is unreachable.",
+            urls.join(", ")
+        ))
+    };
+    let primary = urls.first().and_then(|url| origin(url).ok()).ok_or_else(unreachable)?;
+    let target = urls
+        .iter()
+        .filter_map(|url| origin(url).ok())
+        .filter(|url| !primary.starts_with("https://") || url.starts_with("https://"))
+        .find(|url| {
+            probe(url).is_ok_and(|v| {
+                v["environmentId"] == id
+                    && v["capabilities"]["linkFence"] == true
+                    && v["capabilities"]["mcpModeLimitHeader"] == true
+            })
+        })
+        .ok_or_else(unreachable)?;
+    let token = secret_file(dir, &secret)
+        .and_then(|path| Ok(fs::read_to_string(path)?))
+        .map_err(|_| ("invalid_request", format!("The link to {label} lost its credential. Link it again.")))?;
+    let transport = agent();
+    let version = "2025-06-18";
+    let not_started = || {
+        ("orchestration_error", format!(
+            "The linked environment answered a reachability check, then did not start a session. It may be waking up or restarting. {NOTHING_SENT}"
+        ))
+    };
+    let lost = || {
+        ("orchestration_error", format!(
+            "The connection to the linked environment dropped before its reply arrived. {OUTCOME_UNKNOWN}"
+        ))
+    };
+    let send = |message: Value, session: Option<&str>, sent: bool| {
+        let mut request = transport
+            .post(&format!("{target}/mcp"))
+            .set("Authorization", &format!("Bearer {}", token.trim()))
+            .set("Content-Type", "application/json")
+            .set("Accept", "application/json, text/event-stream")
+            .set("t3-mode-limit", limit);
+        if let Some(session) = session {
+            request = request.set("mcp-session-id", session).set("mcp-protocol-version", version);
+        }
+        if sent && let Some(sender) = sender {
+            request = request.set("t3-sender-thread", sender);
+        }
+        match request.send_bytes(message.to_string().as_bytes()) {
+            Ok(response) => Ok(response),
+            Err(ureq::Error::Status(401, _)) => Err((
+                "capability_denied",
+                format!("{label} no longer accepts this link. Link it again with a new pairing code from {label}."),
+            )),
+            Err(ureq::Error::Status(status, _)) if status >= 500 => Err((
+                "orchestration_error",
+                format!(
+                    "The linked environment's address answered HTTP {status} instead of T3 Code. That is usually a tunnel or proxy in front of it reporting that T3 Code there is down, restarting, or took too long. {}",
+                    if sent { OUTCOME_UNKNOWN } else { NOTHING_SENT }
+                ),
+            )),
+            Err(ureq::Error::Status(status, _)) => {
+                Err(("orchestration_error", format!("The linked environment answered HTTP {status}.")))
+            }
+            Err(_) if sent => Err(lost()),
+            Err(_) => Err(not_started()),
+        }
+    };
+    let initialized = send(
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":version,"capabilities":{},"clientInfo":{"name":"T3 Code","version":env!("CARGO_PKG_VERSION")}
+        }}),
+        None,
+        false,
+    )?;
+    if initialized.status() != 200 {
+        return Err(not_started());
+    }
+    let session = initialized.header("mcp-session-id").map(str::to_owned);
+    if send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}), session.as_deref(), false)?.status() != 202 {
+        return Err(not_started());
+    }
+    let response = send(
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":tool,"arguments":args}}),
+        session.as_deref(),
+        true,
+    )?;
+    if response.status() != 200 {
+        return Err(("orchestration_error", format!("The linked environment answered HTTP {}.", response.status())));
+    }
+    let shape = || ("orchestration_error", "The linked environment answered in an unexpected shape.".to_owned());
+    let event_stream = response.content_type() == "text/event-stream";
+    let mut bytes = String::new();
+    response.into_reader().take(16 * 1024 * 1024).read_to_string(&mut bytes).map_err(|_| lost())?;
+    let reply: Value = if event_stream {
+        bytes
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+            .find(|message| message["id"] == 2)
+            .ok_or_else(shape)?
+    } else {
+        serde_json::from_str(&bytes).map_err(|_| shape())?
+    };
+    if let Some(message) = reply["error"]["message"].as_str() {
+        return Err(("invalid_request", message.to_owned()));
+    }
+    if !reply["result"].is_object() {
+        return Err(("orchestration_error", "The linked environment returned no result.".into()));
+    }
+    Ok(reply["result"].clone())
+}
+
+/// A schedule request to the linked environment `id`.
 pub(crate) fn remote_schedule(
     dir: &Path, id: &str, tool: &str, args: &Value, mode: &str, plan: bool,
 ) -> std::result::Result<Value, String> {
-    let list = || -> Result<Value> {
-        if !enabled(dir) {
-            return Err(OFF.into());
-        }
-        let db = Connection::open_with_flags(
-            dir.join("statev2.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
-        let (secret, urls, access): (String, String, String) = db.query_row(
-            "SELECT secret_name,urls_json,access FROM peer_environment_links
-             WHERE environment_id=?1 AND fenced=1 AND expires_at>?2",
-            params![id, iso(current_ms())?], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        ).optional()?.ok_or("No active link to that environment.")?;
+    let mode = if mode == "read-only" { "approval-required" } else { mode };
+    let limit = format!("{mode}/{}", if plan { "plan" } else { "default" });
+    let result = peer_tool(dir, id, tool, args, &limit, None, |access, _| {
         if tool != "list_scheduled_tasks" && access != "full-access" {
-            return Err("Changing scheduled tasks in a linked environment requires a full-access link.".into());
+            return Err((
+                "capability_denied",
+                "Changing scheduled tasks in a linked environment requires a full-access link.".into(),
+            ));
         }
-        let urls: Vec<String> = serde_json::from_str(&urls)?;
-        let primary = urls.first().ok_or("The link has no address.").and_then(|url| {
-            origin(url).map_err(|_| "The link has no valid address.")
-        })?;
-        let target = urls.iter().filter_map(|url| origin(url).ok())
-            .filter(|url| !primary.starts_with("https://") || url.starts_with("https://"))
-            .find(|url| probe(url).is_ok_and(|v| {
-                v["environmentId"] == id && v["capabilities"]["linkFence"] == true
-                    && v["capabilities"]["mcpModeLimitHeader"] == true
-            }))
-            .ok_or("The linked environment could not be reached.")?;
-        let token = fs::read_to_string(secret_file(dir, &secret)?)?;
-        let transport = agent();
-        let version = "2025-06-18";
-        let mode = if mode == "read-only" { "approval-required" } else { mode };
-        let limit = format!("{mode}/{}", if plan { "plan" } else { "default" });
-        let send = |message: Value, session: Option<&str>| {
-            let mut request = transport.post(&format!("{target}/mcp"))
-                .set("Authorization", &format!("Bearer {}", token.trim()))
-                .set("Content-Type", "application/json")
-                .set("Accept", "application/json, text/event-stream")
-                .set("t3-mode-limit", &limit);
-            if let Some(session) = session {
-                request = request.set("mcp-session-id", session).set("mcp-protocol-version", version);
-            }
-            request.send_bytes(message.to_string().as_bytes()).map_err(|error| match error {
-                ureq::Error::Status(status, _) => format!("The peer refused the MCP request (HTTP {status})."),
-                _ => "The peer stopped answering.".into(),
-            })
-        };
-        let initialized = send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
-            "protocolVersion":version,"capabilities":{},"clientInfo":{"name":"T3 Code","version":env!("CARGO_PKG_VERSION")}
-        }}), None)?;
-        if initialized.status() != 200 {
-            return Err("The peer did not initialize MCP.".into());
-        }
-        let session = initialized.header("mcp-session-id").map(str::to_owned);
-        let notified = send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}), session.as_deref())?;
-        if notified.status() != 202 {
-            return Err("The peer did not accept the MCP session.".into());
-        }
-        let response = send(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
-            "name":tool,"arguments":args
-        }}), session.as_deref())?;
-        if response.status() != 200 {
-            return Err("The peer did not answer the schedule request.".into());
-        }
-        let event_stream = response.content_type() == "text/event-stream";
-        let mut bytes = String::new();
-        response.into_reader().take(1024 * 1024).read_to_string(&mut bytes)?;
-        let reply: Value = if event_stream {
-            bytes.lines().filter_map(|line| line.strip_prefix("data: "))
-                .filter_map(|data| serde_json::from_str::<Value>(data).ok())
-                .find(|message| message["id"] == 2).ok_or("The peer returned no tool result.")?
-        } else {
-            serde_json::from_str(&bytes)?
-        };
-        let result = &reply["result"];
-        if reply["id"] != 2 {
-            return Err("The peer returned an invalid schedule reply.".into());
-        }
-        if result["isError"] == true {
-            return Err(result["content"][0]["text"].as_str()
-                .unwrap_or("The linked environment refused the schedule request.").to_owned().into());
-        }
-        let data = &result["structuredContent"];
-        let valid = match tool {
-            "list_scheduled_tasks" => data["tasks"].is_array(),
-            "run_scheduled_task_now" => data["taskId"] == args["taskId"] && data["taskId"].is_string(),
-            _ => data["scheduledTaskId"].is_string(),
-        };
-        if !valid {
-            return Err("The peer returned an invalid schedule result.".into());
-        }
-        Ok(data.clone())
+        Ok(())
+    })
+    .map_err(|(_, message)| message)?;
+    if result["isError"] == true {
+        return Err(result["content"][0]["text"]
+            .as_str()
+            .unwrap_or("The linked environment refused the schedule request.")
+            .to_owned());
+    }
+    let data = &result["structuredContent"];
+    let valid = match tool {
+        "list_scheduled_tasks" => data["tasks"].is_array(),
+        "run_scheduled_task_now" => data["taskId"] == args["taskId"] && data["taskId"].is_string(),
+        _ => data["scheduledTaskId"].is_string(),
     };
-    list().map_err(|error| error.to_string())
+    if !valid {
+        return Err("The peer returned an invalid schedule result.".into());
+    }
+    Ok(data.clone())
 }
 
 pub(crate) fn access(s: &str) -> Option<Vec<&'static str>> {
@@ -570,6 +671,15 @@ fn link_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "lastReachedAt": r.get::<_, Option<String>>(6)?,
         "lastError": r.get::<_, Option<String>>(7)?,
     }))
+}
+/// Node's `PeerLinkRequests.usableLink`: an expired link needs a new pairing code.
+pub(crate) fn live_link(db: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    let sql = format!("SELECT {LINK_COLUMNS} FROM peer_environment_links WHERE environment_id=?");
+    Ok(db
+        .query_row(&sql, [id], link_row)
+        .optional()?
+        .filter(|l| l["expiresAt"].as_str() > Some(now.as_str())))
 }
 fn stored_link(db: &Connection, id: &str) -> Result<Option<Value>> {
     let sql = format!("SELECT {LINK_COLUMNS} FROM peer_environment_links WHERE environment_id=?");

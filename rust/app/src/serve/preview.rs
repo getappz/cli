@@ -1,5 +1,6 @@
 #[path = "../../../http-baseline/rust/app/src/native_preview/engine.rs"]
 mod engine;
+mod page;
 mod relay;
 
 use axum::{
@@ -41,11 +42,27 @@ const TOOLS: &[(&str, &str)] = &[
     ),
     (
         "preview_act",
-        "Click in a Preview tab at viewport coordinates x and y, or use a css= locator.",
+        "Act on a Preview tab: click, type, press, hover, select or scroll. Target with a css= locator, or x and y for click and hover. type inserts text at once, without key events; clear:true replaces the field. select takes values, by value or label. press takes one key and modifiers. scroll takes deltaX or deltaY.",
     ),
     (
         "preview_snapshot",
         "Read a tab's accessibility snapshot. Set save:true to save a PNG to disk.",
+    ),
+    (
+        "preview_evaluate",
+        "Run JavaScript in a headless tab (open:false). Visible tabs are refused. Returns {value}, up to 64 KB, within 8 seconds. Top-level await is not supported; wrap it in an async function.",
+    ),
+    (
+        "preview_wait_for",
+        "Wait until all given conditions match: a css= locator, page text (case counts), and a URL part.",
+    ),
+    (
+        "preview_resize",
+        "Resize a headless tab (open:false): {mode:'fill'}, {mode:'freeform',width,height}, or {mode:'preset',preset,orientation}. Visible tabs are refused. Changes CSS size only, not the user agent.",
+    ),
+    (
+        "preview_set_appearance",
+        "Set prefers-color-scheme in a headless tab (open:false): 'dark', 'light', or 'system' to clear the override. Visible tabs are refused.",
     ),
     (
         "t3_preview_close",
@@ -291,6 +308,18 @@ impl Preview {
             self.close(id, tab).await?;
             return Ok((json!({"tabId":id,"closed":true}), Some(backend)));
         }
+        // Scripts stay out of visible windows, and emulation there would end with this call's
+        // connection.
+        if shown
+            && matches!(
+                tool,
+                "preview_evaluate" | "preview_resize" | "preview_set_appearance"
+            )
+        {
+            return Err(
+                format!("{tool} runs in headless tabs only. Open one with open:false.").into(),
+            );
+        }
         let mut visible;
         let cdp = match tab {
             Tab::Headless { cdp, .. } => cdp.as_mut(),
@@ -304,9 +333,20 @@ impl Preview {
                 &mut visible
             }
         };
+        // These bound their own run time.
+        if tool == "preview_evaluate" {
+            return Ok((page::evaluate(cdp, args).await?, Some(backend)));
+        }
+        if tool == "preview_wait_for" {
+            return Ok((page::wait_for(cdp, id, args).await?, Some(backend)));
+        }
         let value = tokio::time::timeout(BUDGET, async {
-            if tool == "preview_status" {
-                return status(id, cdp, shown).await;
+            match tool {
+                "preview_act" if args["action"] != "click" => return page::act(cdp, args).await,
+                "preview_status" => return status(id, cdp, shown).await,
+                "preview_resize" => return page::resize(cdp, id, args).await,
+                "preview_set_appearance" => return page::set_appearance(cdp, id, args).await,
+                _ => {}
             }
             let operation = engine::operation(message)
                 .ok_or("Unsupported native Preview operation or arguments.")?;
@@ -483,13 +523,36 @@ fn schema(tool: &str) -> Value {
             vec!["tabId", "url"],
         ),
         "preview_act" => (
-            json!({"tabId":tab,"action":{"const":"click"},
+            json!({"tabId":tab,"action":{"enum":["click","type","press","hover","select","scroll"]},
             "x":{"type":"number"},"y":{"type":"number"},"locator":string,"selector":string,
-            "button":{"enum":["left","middle","right"]},"clickCount":{"type":"integer","minimum":1,"maximum":3}}),
+            "button":{"enum":["left","middle","right"]},"clickCount":{"type":"integer","minimum":1,"maximum":3},
+            "text":string,"clear":boolean,"key":string,
+            "modifiers":{"type":"array","items":{"enum":["Alt","Control","Meta","Shift"]}},
+            "values":{"type":"array","items":{"type":"string"},"maxItems":100},
+            "deltaX":{"type":"number"},"deltaY":{"type":"number"},"timeoutMs":{"type":"integer"}}),
             vec!["tabId", "action"],
         ),
         "preview_snapshot" => (
             json!({"tabId":tab,"save":boolean,"includeImage":{"const":false}}),
+            vec!["tabId"],
+        ),
+        "preview_evaluate" => (
+            json!({"tabId":tab,"expression":string,"awaitPromise":boolean}),
+            vec!["tabId", "expression"],
+        ),
+        "preview_resize" => (
+            json!({"tabId":tab,"mode":{"enum":["fill","freeform","preset"]},"preset":string,
+            "width":{"type":"integer"},"height":{"type":"integer"},
+            "orientation":{"enum":["portrait","landscape"]},"timeoutMs":{"type":"integer"}}),
+            vec!["tabId", "mode"],
+        ),
+        "preview_set_appearance" => (
+            json!({"tabId":tab,"colorScheme":{"enum":["system","light","dark"]}}),
+            vec!["tabId", "colorScheme"],
+        ),
+        "preview_wait_for" => (
+            json!({"tabId":tab,"locator":string,"selector":string,"text":string,"urlIncludes":string,
+            "timeoutMs":{"type":"integer","minimum":1,"maximum":page::MAX_WAIT_MS}}),
             vec!["tabId"],
         ),
         _ => (json!({"tabId":tab}), vec!["tabId"]),
@@ -500,6 +563,270 @@ fn schema(tool: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn headless_state() -> Arc<Preview> {
+        Arc::new(Preview {
+            url: "http://127.0.0.1/mcp".into(),
+            // Only `save:true` writes here.
+            artifacts: PathBuf::new(),
+            relay: None,
+            obscura: obscura_client::configured_executable(),
+            headless_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+            runs: Mutex::default(),
+            runtime: tokio::runtime::Handle::current(),
+        })
+    }
+
+    fn request(name: &str, arguments: Value) -> Value {
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":name,"arguments":arguments}})
+    }
+
+    #[tokio::test]
+    #[ignore = "needs T3_OBSCURA_EXE and T3_OBSCURA_ALLOW_PRIVATE_NETWORK=1"]
+    async fn headless_tabs_run_page_tools() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let page = "<title>Fixture</title><p>Ready</p><script>setTimeout(() => \
+            document.body.insertAdjacentHTML('beforeend','<b id=late>Arrived</b>'), 700)</script>";
+        tokio::spawn(
+            axum::serve(
+                listener,
+                axum::Router::new().fallback(move || async move { axum::response::Html(page) }),
+            )
+            .into_future(),
+        );
+        let state = headless_state();
+        let credential = state.authorize();
+        let run = state.run(&credential.token).unwrap();
+        let tool = async |name: &str, arguments: Value| {
+            state
+                .call(&run, &request(name, arguments))
+                .await
+                .map(|(value, _)| value)
+                .map_err(|error| error.to_string())
+        };
+        let opened = tool("preview_open", json!({"url":url,"open":false}))
+            .await
+            .unwrap();
+        let id = opened["tabId"].as_str().unwrap().to_owned();
+        let eval = async |expression: &str| {
+            tool(
+                "preview_evaluate",
+                json!({"tabId":id,"expression":expression}),
+            )
+            .await
+        };
+
+        let waited =
+            json!({"tabId":id,"locator":"css=#late","text":"Arrived","urlIncludes":"127.0.0.1"});
+        assert_eq!(
+            tool("preview_wait_for", waited).await.unwrap(),
+            json!({"tabId":id})
+        );
+        assert_eq!(
+            eval("({title:document.title,n:[1,null]})").await.unwrap(),
+            json!({"value":{"title":"Fixture","n":[1,null]}})
+        );
+        assert_eq!(eval("undefined").await.unwrap(), json!({"value":null}));
+        assert_eq!(
+            eval("new Promise(done => setTimeout(() => done(7), 100))")
+                .await
+                .unwrap(),
+            json!({"value":7})
+        );
+        assert!(
+            eval("throw new Error('boom')")
+                .await
+                .unwrap_err()
+                .contains("boom")
+        );
+        assert!(
+            eval("'x'.repeat(64000)")
+                .await
+                .unwrap_err()
+                .contains("limit is 64000")
+        );
+        assert_eq!(
+            eval("new Promise(() => {})").await.unwrap_err(),
+            "Evaluation did not finish within 8 seconds."
+        );
+        assert!(eval("while (true) {}").await.is_err());
+        assert_eq!(eval("1 + 1").await.unwrap(), json!({"value":2}));
+        assert_eq!(
+            tool(
+                "preview_wait_for",
+                json!({"tabId":id,"text":"never","timeoutMs":300})
+            )
+            .await
+            .unwrap_err(),
+            "Waited 300ms without every condition holding."
+        );
+
+        let resize = async |mut arguments: Value| {
+            arguments["tabId"] = json!(id);
+            tool("preview_resize", arguments).await.unwrap()
+        };
+        let phone = resize(json!({"mode":"preset","preset":"iphone-12-pro"})).await;
+        assert_eq!(
+            phone["setting"],
+            json!({"_tag":"preset","width":390,"height":844,"presetId":"iphone-12-pro"})
+        );
+        assert_eq!(phone["viewport"], json!({"width":390,"height":844}));
+        let turned =
+            resize(json!({"mode":"preset","preset":"iphone-12-pro","orientation":"landscape"}))
+                .await;
+        assert_eq!(turned["viewport"], json!({"width":844,"height":390}));
+        let free = resize(json!({"mode":"freeform","width":500,"height":600})).await;
+        assert_eq!(free["viewport"], json!({"width":500,"height":600}));
+        let filled = resize(json!({"mode":"fill"})).await;
+        assert_eq!(filled["viewport"], json!({"width":1280,"height":720}));
+
+        let dark = "matchMedia('(prefers-color-scheme: dark)').matches";
+        for (scheme, matches) in [("dark", true), ("system", false), ("dark", true)] {
+            tool(
+                "preview_set_appearance",
+                json!({"tabId":id,"colorScheme":scheme}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                eval(dark).await.unwrap(),
+                json!({"value":matches}),
+                "{scheme}"
+            );
+        }
+        // Both settings belong to the tab, so a new page keeps them.
+        resize(json!({"mode":"freeform","width":500,"height":600})).await;
+        tool("preview_navigate", json!({"tabId":id,"url":url}))
+            .await
+            .unwrap();
+        assert_eq!(eval(dark).await.unwrap(), json!({"value":true}));
+        assert_eq!(eval("innerWidth").await.unwrap(), json!({"value":500}));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs T3_OBSCURA_EXE and T3_OBSCURA_ALLOW_PRIVATE_NETWORK=1"]
+    async fn headless_tabs_type_press_hover_select_and_scroll() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let page = r#"<title>Form</title><form action="/sent"><input id=who value=old>
+            <label id=day>Day<input type=date></label><input id=off disabled></form>
+            <textarea id=note></textarea><div contenteditable id=rich>old</div>
+            <select id=pick><option value=a>Apple</option><option value=b>Banana</option></select>
+            <div id=over style="width:80px;height:30px" onmouseover="this.textContent='over'">no</div>
+            <div id=box style="height:40px;overflow:auto"><div style="height:400px"></div></div>
+            <div style="height:3000px"></div>
+            <script>window.log=[];for(const t of ['keydown','input','change'])
+            document.addEventListener(t,e=>log.push(t+':'+(e.key??'')+(e.ctrlKey?'+ctrl':'')),true)</script>"#;
+        tokio::spawn(
+            axum::serve(
+                listener,
+                axum::Router::new()
+                    .route(
+                        "/sent",
+                        axum::routing::get(async || axum::response::Html("<title>Sent</title>")),
+                    )
+                    .fallback(move || async move { axum::response::Html(page) }),
+            )
+            .into_future(),
+        );
+        let state = headless_state();
+        let credential = state.authorize();
+        let run = state.run(&credential.token).unwrap();
+        let tool = async |name: &str, arguments: Value| {
+            state
+                .call(&run, &request(name, arguments))
+                .await
+                .map(|(value, _)| value)
+                .map_err(|error| error.to_string())
+        };
+        let opened = tool("preview_open", json!({"url":url,"open":false}))
+            .await
+            .unwrap();
+        let id = opened["tabId"].as_str().unwrap().to_owned();
+        let act = async |mut arguments: Value| {
+            arguments["tabId"] = json!(id);
+            tool("preview_act", arguments).await
+        };
+        let read = async |expression: &str| {
+            tool(
+                "preview_evaluate",
+                json!({"tabId":id,"expression":expression}),
+            )
+            .await
+            .unwrap()["value"]
+                .clone()
+        };
+
+        act(json!({"action":"type","locator":"css=#who","text":" more"}))
+            .await
+            .unwrap();
+        assert!(read("who.value").await.as_str().unwrap().contains("more"));
+        assert!(read("who.value").await.as_str().unwrap().contains("old"));
+        act(json!({"action":"type","locator":"css=#who","text":"Ada","clear":true}))
+            .await
+            .unwrap();
+        assert_eq!(read("document.querySelector('#who').value").await, "Ada");
+        act(json!({"action":"type","locator":"css=#note","text":"one\ntwo"}))
+            .await
+            .unwrap();
+        // No locator types into the focused field.
+        act(json!({"action":"type","text":"!"})).await.unwrap();
+        assert_eq!(read("note.value").await, "one\ntwo!");
+        act(json!({"action":"type","locator":"css=#day","text":"2026-01-31","clear":true}))
+            .await
+            .unwrap();
+        assert_eq!(read("day.querySelector('input').value").await, "2026-01-31");
+        // Obscura drops text sent to `contenteditable`, so refusing it loses nothing.
+        for target in ["css=#off", "css=#rich"] {
+            assert_eq!(
+                act(json!({"action":"type","locator":target,"text":"x"}))
+                    .await
+                    .unwrap_err(),
+                "The target is not an enabled text field, so no text was typed."
+            );
+        }
+
+        assert_eq!(
+            act(json!({"action":"select","locator":"css=#pick","values":["Banana"]}))
+                .await
+                .unwrap(),
+            json!({"selected":["b"]})
+        );
+        assert_eq!(read("pick.value").await, "b");
+        assert_eq!(
+            act(json!({"action":"select","locator":"css=#pick","values":["Cherry"]}))
+                .await
+                .unwrap_err(),
+            "No option has that value or label."
+        );
+
+        act(json!({"action":"hover","locator":"css=#over"}))
+            .await
+            .unwrap();
+        assert_eq!(read("over.textContent").await, "over");
+        act(json!({"action":"scroll","deltaY":200})).await.unwrap();
+        assert_eq!(read("scrollY").await, 200);
+        act(json!({"action":"scroll","locator":"css=#box","deltaY":30}))
+            .await
+            .unwrap();
+        assert_eq!(read("box.scrollTop").await, 30);
+
+        read("log.length = 0").await;
+        act(json!({"action":"press","key":"a","modifiers":["Control"]}))
+            .await
+            .unwrap();
+        assert_eq!(read("log.join(' ')").await, "keydown:a+ctrl");
+        read("document.querySelector('#who').focus()").await;
+        act(json!({"action":"press","key":"Enter"})).await.unwrap();
+        tool(
+            "preview_wait_for",
+            json!({"tabId":id,"urlIncludes":"/sent"}),
+        )
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn run_credentials_isolate_tabs_and_expire_on_drop() {
@@ -528,6 +855,27 @@ mod tests {
             "This run does not own that Preview tab."
         );
         assert!(first_run.tabs.lock().await.contains_key("mine"));
+        let script = json!({"params":{"name":"preview_evaluate",
+            "arguments":{"tabId":"mine","expression":"1"}}});
+        assert_eq!(
+            state
+                .call(&first_run, &script)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "preview_evaluate runs in headless tabs only. Open one with open:false."
+        );
+        for name in ["preview_resize", "preview_set_appearance"] {
+            let refused = json!({"params":{"name":name,"arguments":{"tabId":"mine"}}});
+            assert_eq!(
+                state
+                    .call(&first_run, &refused)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                format!("{name} runs in headless tabs only. Open one with open:false.")
+            );
+        }
         let token = first.token.clone();
         drop(first);
         assert!(state.run(&token).is_none());

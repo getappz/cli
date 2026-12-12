@@ -12,7 +12,7 @@ mod claims;
 pub(crate) mod delivery;
 #[cfg(test)]
 mod delivery_tests;
-pub(crate) use claims::{ClaimedAttachments, provider_inputs};
+pub(crate) use claims::{ClaimedAttachments, provider_inputs, thread_segment};
 pub(crate) use claims::{pending_upload_problem, thread_attachment_is_pending};
 pub(crate) use claims::{ReferenceFile, reference_file};
 pub(super) mod inline;

@@ -131,7 +131,9 @@ fn read_denied(id: &RpcId) -> Value {
 fn scope_denied(id: &RpcId, scope: &str) -> Value {
     let legacy_scope = match scope {
         "filesystem:read" | "diagnostics:read" => READ_SCOPE,
-        "settings:write" | "providers:manage" | "preview:operate" => OPERATE_SCOPE,
+        "settings:write" | "providers:manage" | "preview:operate" | "environment:maintain" => {
+            OPERATE_SCOPE
+        }
         "terminal:read" => "terminal:operate",
         _ => scope,
     };
@@ -812,7 +814,11 @@ async fn process(
                     .unwrap_or_else(|_| exit(id, None))
                 } else if matches!(
                     input["tag"].as_str(),
-                    Some("server.updateServer" | "server.updateServerWithProgress")
+                    Some(
+                        "server.updateServer"
+                            | "server.updateServerWithProgress"
+                            | "server.commitDesktopUpdate"
+                    )
                 ) {
                     match update::Update::start(&authority, &sid, id, &input, updating.is_some())
                         .await
@@ -1672,6 +1678,29 @@ async fn process(
                         }
                         match super::source_control::handle(a.dir(), &tag, &payload) {
                             Ok(value) => exit(&request_id, Some(value)),
+                            Err(cause) => failure(&request_id, cause),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if let Some(tag) = input["tag"].as_str().filter(|t| t.starts_with("mcpApps.")) {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let tag = tag.to_owned();
+                    let payload = input["payload"].clone();
+                    let scope = if matches!(tag.as_str(), "mcpApps.callTool" | "mcpApps.updateModelContext") {
+                        OPERATE_SCOPE
+                    } else {
+                        READ_SCOPE
+                    };
+                    tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, scope) {
+                            return scope_denied(&request_id, scope);
+                        }
+                        match super::mcp_apps::handle(a.dir(), &tag, &payload) {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(Value::Null) => exit(&request_id, None),
                             Err(cause) => failure(&request_id, cause),
                         }
                     })

@@ -246,7 +246,6 @@
       "device.shutdown",
       "device.simlockIdentity",
       "device.testHost",
-      "guestShare.create",
       "issueTrackers.bindProject",
       "issueTrackers.connect",
       "issueTrackers.list",

@@ -606,6 +606,13 @@ impl Authority {
         Ok(v)
     }
     pub fn mcp_principal(&self, token: &str) -> Result<McpPrincipal> {
+        self.principal(token, true)
+    }
+    /// A peer link's session whatever the setting, for routes that answer an off setting themselves.
+    pub fn link_principal(&self, token: &str) -> Result<McpPrincipal> {
+        self.principal(token, false)
+    }
+    fn principal(&self, token: &str, links_must_be_on: bool) -> Result<McpPrincipal> {
         let v = self.verify_claims(token, "session", true)?;
         let peer = v["plk"] == 1;
         let ceiling = v["rtc"].as_str().unwrap_or("read-only");
@@ -630,7 +637,7 @@ impl Authority {
             || v["method"] != "bearer-access-token"
             || (!peer && v["mcp"] != 1 && agent.is_none() && !matches!(ceiling, "full-access" | "read-only"))
             || v["scopes"] != json!(expected)
-            || peer && !crate::environment_cli::enabled(self.dir())
+            || peer && links_must_be_on && !crate::environment_cli::enabled(self.dir())
         {
             return Err("Unsupported MCP credential".into());
         }
@@ -1080,7 +1087,7 @@ impl Authority {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1216,7 +1223,7 @@ mod tests {
         assert!(!a.has_scope(&sid, "orchestration:read"));
     }
 
-    fn linked() -> (tempfile::TempDir, Authority, String, String) {
+    pub(crate) fn linked() -> (tempfile::TempDir, Authority, String, String) {
         let (dir, a, _, _) = paired();
         fs::write(
             dir.path().join("settings.json"),

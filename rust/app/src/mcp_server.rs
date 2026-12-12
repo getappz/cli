@@ -29,6 +29,7 @@ pub(crate) mod link_origin;
 mod preview_tabs;
 mod pull_requests;
 mod queue;
+mod requests;
 mod search;
 mod threads;
 mod project;
@@ -55,6 +56,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("t3_thread_interrupt","Interrupt a top-level thread's running turn. No `runId`: newest running turn. No effect when idle. For a delegate, use `task_cancel`."),
     ("t3_workflow_stop","Stop a running Claude workflow in a thread. `subagentId`: coordinator from `t3_thread_read` 'activity'. Stops only the workflow, not the thread."),
     ("t3_thread_organize", "Pin, snooze, settle, archive, or mark a thread unread. Omit `threadId` for this thread. `snooze` needs `snoozedUntil`. Settling this thread applies at turn end. A failed turn or queued message leaves it active."),
+    ("t3_pending_request", "Pending user questions in a thread. Omit `threadId` for this thread. list: their ids; approvals are not listed. read: one by `requestId`. respond: answer one with `answers`; this cannot approve a permission request."),
     ("t3_thread_configure", "Read a thread's provider, model, and modes, or set its provider, model, and options with `modelSelection`. Omit `threadId` for this thread. Permission modes stay. Values from `orchestrator_capabilities`."),
     ("t3_thread_update", "Rename a thread (`action:'rename'` with `title`) or regenerate its title. Omit `threadId` for this thread. Workspace and branch cannot change here."),
     ("t3_submit_output", "Submit JSON matching the output schema requested for your current run."),
@@ -348,6 +350,14 @@ fn tool_schema(name: &str) -> Value {
             props["limit"] = json!({"type":"integer","minimum":1,"maximum":50});
             required.push("query");
         }
+        "t3_pending_request" => {
+            props["action"] = json!({"type":"string","enum":["list","read","respond"]});
+            for key in ["environmentId", "threadId", "requestId"] {
+                props[key] = string.clone();
+            }
+            props["answers"] = json!({"type":"object"});
+            required.push("action");
+        }
         "t3_queue" => {
             props["action"] = json!({"type":"string","enum":queue::ACTIONS});
             for key in ["threadId", "queuedRunId", "targetRunId", "text"] {
@@ -503,6 +513,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                         | "t3_workflow_stop"
                         | "t3_thread_configure"
                         | "t3_thread_update"
+                        | "t3_pending_request"
                         | "send_to_user"
                 )
                 // A forwarded call's refusal keeps the code the linked environment gave it.
@@ -567,6 +578,10 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                 }
                 if tool == "t3_thread_configure" {
                     return configure::call(&dir, &principal, &args)
+                        .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
+                if tool == "t3_pending_request" {
+                    return requests::call(&dir, &principal, &args)
                         .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
                 }
                 if tool == "t3_thread_update" {

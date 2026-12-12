@@ -1304,6 +1304,136 @@ for (const [name, native] of [
   ["rust", NodePath.resolve(binary)],
 ]) {
   if (selected && name !== selected) continue;
+  NodeTest.test(name + " pending questions", () =>
+    withServer(native, async ({ state, request }) => {
+      const seen = outcomes.get(name) ?? {};
+      outcomes.set(name, seen);
+      const questions = [
+        {
+          id: "color",
+          header: "Color",
+          question: "Which color?",
+          options: [{ label: "Red", description: "Warm" }],
+          multiSelect: false,
+        },
+      ];
+      for (const [id, runtimeMode] of [
+        ["asking", "full-access"],
+        ["answered", "full-access"],
+        ["quiet", "full-access"],
+      ]) {
+        seedThread(state, id, { runtimeMode });
+        seedRun(state, id, "completed");
+      }
+      for (const id of ["asking", "answered"]) {
+        seedQuestion(state, id, { type: "message" });
+        using db = open(state);
+        db.prepare(
+          `INSERT INTO orchestration_v2_projection_turn_items
+            (turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json)
+            VALUES (?,?,?,?,1,'user_input_request','waiting',?,?)`,
+        ).run(
+          id + "-item",
+          id,
+          id + "-run",
+          id + "-node",
+          seededAt,
+          JSON.stringify({
+            id: id + "-item",
+            threadId: id,
+            runId: id + "-run",
+            nodeId: id + "-node",
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            type: "user_input_request",
+            status: "waiting",
+            title: null,
+            startedAt: seededAt,
+            completedAt: null,
+            updatedAt: seededAt,
+            requestId: id + "-request",
+            questions,
+          }),
+        );
+      }
+      {
+        using db = open(state);
+        db.prepare(
+          "UPDATE orchestration_v2_projection_runtime_requests SET status='resolved', payload_json=json_set(payload_json,'$.status','resolved') WHERE thread_id='answered'",
+        ).run();
+      }
+      const full = await client(request, await credential(state, "full-access"));
+      const low = await client(request, await credential(state, "approval-required"));
+      const readOnly = await client(request, await credential(state, "read-only"));
+      NodeAssert.ok(
+        (await full.tools()).some((listed) => listed.name === "t3_pending_request"),
+        "t3_pending_request must be listed",
+      );
+      const answers = { color: "Red" };
+      for (const [label, args, who = full] of [
+        ["list", { action: "list", threadId: "asking" }],
+        ["list answered", { action: "list", threadId: "answered" }],
+        ["list quiet", { action: "list", threadId: "quiet" }],
+        ["list unknown thread", { action: "list", threadId: "nope" }],
+        ["list without thread", { action: "list" }],
+        ["list read-only", { action: "list", threadId: "asking" }, readOnly],
+        ["read", { action: "read", threadId: "asking", requestId: "asking-request" }],
+        ["read without id", { action: "read", threadId: "asking" }],
+        ["read unknown", { action: "read", threadId: "asking", requestId: "nope" }],
+        ["read answered", { action: "read", threadId: "answered", requestId: "answered-request" }],
+        [
+          "respond without answers",
+          { action: "respond", threadId: "asking", requestId: "asking-request" },
+        ],
+        [
+          "respond answered",
+          { action: "respond", threadId: "answered", requestId: "answered-request", answers },
+        ],
+        [
+          "respond above limits",
+          { action: "respond", threadId: "asking", requestId: "asking-request", answers },
+          low,
+        ],
+        [
+          "respond read-only",
+          { action: "respond", threadId: "asking", requestId: "asking-request", answers },
+          readOnly,
+        ],
+      ]) {
+        seen["pending " + label] = outcome(await who.call(args, "t3_pending_request"));
+      }
+      NodeAssert.deepEqual(seen["pending read"], { requestId: "asking-request", questions });
+      NodeAssert.deepEqual(seen["pending list"], { requestIds: ["asking-request"] });
+
+      if (native) {
+        // Only a live provider turn takes an answer here, and Node needs a real one for that.
+        {
+          using db = open(state);
+          db.prepare(
+            "UPDATE orchestration_v2_projection_runs SET status='running' WHERE run_id='asking-run'",
+          ).run();
+          db.prepare(`INSERT INTO native_provider_jobs
+            (run_id,thread_id,project_id,selection,mode,prompt,state)
+            VALUES ('asking-run','asking','organize-project','{}','full-access','','running')`).run();
+          db.prepare(
+            "UPDATE orchestration_v2_projection_runtime_requests SET payload_json=json_set(payload_json,'$.responseCapability',json(?),'$.nativeRequestRef',json(?)) WHERE thread_id='asking'",
+          ).run(
+            JSON.stringify({ type: "live", providerSessionId: "session" }),
+            JSON.stringify({ driver: "codex", nativeId: "native", strength: "strong" }),
+          );
+        }
+        const sent = await full.call(
+          { action: "respond", threadId: "asking", requestId: "asking-request", answers },
+          "t3_pending_request",
+        );
+        NodeAssert.ok(sent.structuredContent?.sequence >= 0, JSON.stringify(sent));
+        NodeAssert.equal(requestState(state, "asking")[0], "resolved");
+      }
+    }),
+  );
   NodeTest.test(name + " thread configure", () =>
     withServer(native, async ({ state, request }) => {
       const seen = outcomes.get(name) ?? {};

@@ -25,7 +25,7 @@ const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'(')
     .remove(b')');
 
-struct Thread {
+pub(super) struct Thread {
     project: String,
     runtime: String,
     interaction: String,
@@ -34,7 +34,7 @@ struct Thread {
     selection: Value,
 }
 
-fn load(db: &Connection, id: &str) -> Result<Option<Thread>, Failure> {
+pub(super) fn load(db: &Connection, id: &str) -> Result<Option<Thread>, Failure> {
     db.query_row(
         "SELECT project_id,runtime_mode,interaction_mode,provider_instance_id,archived_at IS NOT NULL,
                 json_extract(payload_json,'$.modelSelection')
@@ -59,7 +59,11 @@ fn load(db: &Connection, id: &str) -> Result<Option<Thread>, Failure> {
 }
 
 /// Authentication already requires a running job; the thread must still be this provider's.
-fn owns_run(db: &Connection, principal: &McpPrincipal, caller: &Thread) -> Result<(), Failure> {
+pub(super) fn owns_run(
+    db: &Connection,
+    principal: &McpPrincipal,
+    caller: &Thread,
+) -> Result<(), Failure> {
     let Some(id) = principal.thread_id.as_deref() else {
         return Ok(());
     };
@@ -83,7 +87,10 @@ fn owns_run(db: &Connection, principal: &McpPrincipal, caller: &Thread) -> Resul
 }
 
 /// The runtime and interaction modes a caller may act within.
-fn limits<'a>(principal: &'a McpPrincipal, caller: Option<&'a Thread>) -> (&'a str, &'a str) {
+pub(super) fn limits<'a>(
+    principal: &'a McpPrincipal,
+    caller: Option<&'a Thread>,
+) -> (&'a str, &'a str) {
     match caller {
         Some(caller) => (&caller.runtime, &caller.interaction),
         None => (
@@ -98,7 +105,7 @@ fn limits<'a>(principal: &'a McpPrincipal, caller: Option<&'a Thread>) -> (&'a s
 }
 
 /// The thread `threadId` names, or the calling one. `missing` is the tool's own not-found sentence.
-fn target<'a>(
+pub(super) fn target<'a>(
     db: &Connection,
     dir: &Path,
     principal: &'a McpPrincipal,
@@ -134,7 +141,7 @@ fn target<'a>(
 }
 
 /// Another thread must run within the caller's modes and belong to the same link.
-fn assert_within(
+pub(super) fn assert_within(
     db: &Connection,
     principal: &McpPrincipal,
     id: &str,

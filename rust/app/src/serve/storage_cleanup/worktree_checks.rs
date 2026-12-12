@@ -1,5 +1,4 @@
 //! Node's worktree removal safety checks. Nothing here deletes anything.
-//! Removal stays unwired while `runtime_guards` still holds every worktree.
 
 use std::{
     collections::HashSet,
@@ -23,7 +22,9 @@ pub(super) fn real(path: &Path) -> std::io::Result<PathBuf> {
 }
 
 /// Why a thread's worktree must stay; `None` when these checks pass.
-/// A check that cannot run keeps the worktree.
+/// A check that cannot run keeps the worktree. The sweep and the removal run these one by one;
+/// the tests run them together.
+#[cfg(test)]
 pub(super) fn keep_reason(
     worktree: &Path,
     branch: &str,
@@ -34,6 +35,7 @@ pub(super) fn keep_reason(
     inspect(worktree, branch, keep_when, roots, projects).unwrap_or_else(Some)
 }
 
+#[cfg(test)]
 fn inspect(
     worktree: &Path,
     branch: &str,
@@ -515,6 +517,7 @@ fn hidden_change(cwd: &Path) -> Check<Option<String>> {
 }
 
 /// The refusals Node mirrors from `git worktree remove` before deleting itself.
+#[cfg(test)]
 fn registration(worktree: &Path) -> Check<Option<&'static str>> {
     let directory = |flag: &str| run(worktree, &["rev-parse", flag]).map(line);
     let admin = resolve_path(worktree, directory("--absolute-git-dir")?);

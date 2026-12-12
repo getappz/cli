@@ -4,6 +4,7 @@ use std::process::{Command, Stdio};
 use std::io::{Read, Seek};
 use crate::serve::layout_commands::Asked;
 use std::time::Instant;
+use sha2::Digest;
 
 mod task_folder;
 
@@ -17,6 +18,38 @@ fn revision(root: &Path, reference: &str) -> Result<String> {
             &format!("{reference}^{{commit}}"),
         ],
     )
+}
+
+/// Node's `resolveWorktreesDirectory`: the setting, else `worktrees` beside the state folder.
+/// Cleanup only removes what is inside these folders.
+fn worktrees_directory(state: &Path, settings: &Value) -> Result<PathBuf> {
+    let setting = settings["worktreesDirectory"].as_str().unwrap_or("");
+    if setting.is_empty() {
+        let base = state.parent().ok_or("the state folder has no parent")?;
+        return Ok(std::path::absolute(base.join("worktrees"))?);
+    }
+    let expanded = PathBuf::from(crate::serve::provider_configuration::expand_home_path(setting));
+    if expanded.is_absolute() {
+        let resolved = std::path::absolute(&expanded)?;
+        if resolved.parent().is_some() {
+            return Ok(resolved);
+        }
+    }
+    Err(format!("The worktree location \"{setting}\" must be an absolute folder on this machine, not a drive root. Change it in Settings → Worktrees.").into())
+}
+
+/// Node's folder name: at most 23 bytes of the branch, then a hash.
+fn folder_prefix(root: &Path, branch: &str) -> String {
+    let mut prefix = String::new();
+    for character in branch.replace('/', "-").chars() {
+        if prefix.len() + character.len_utf8() > 23 {
+            break;
+        }
+        prefix.push(character);
+    }
+    let hash = sha2::Sha256::digest(format!("{}\0{branch}", root.display()));
+    let hash: String = hash[..8].iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{prefix}-{hash}-")
 }
 
 fn primary_remote(root: &Path) -> Option<String> {
@@ -343,13 +376,15 @@ impl Checkout {
             .as_str()
             .map(str::to_owned)
             .unwrap_or_else(|| format!("t3-{}", &id()[..8]));
-        let parent = std::path::absolute(dir.join("worktrees"))?;
-        fs::create_dir_all(&parent)?;
-        let container = tempfile::Builder::new()
-            .prefix("thread-")
-            .tempdir_in(parent)?;
-        let path = container.path().join("checkout");
         let config = super::settings(dir)?;
+        let parent = worktrees_directory(dir, &config)?
+            .join(root.file_name().unwrap_or("workspace".as_ref()));
+        fs::create_dir_all(&parent)?;
+        // Claimed here, not just found free: two launches must not share a folder.
+        let container = tempfile::Builder::new()
+            .prefix(&folder_prefix(&root, &branch))
+            .tempdir_in(parent)?;
+        let path = container.path().to_path_buf();
         // A project override that is present wins, even when null; null defers to t3.json.
         let submodules = config["projectSettingsOverrides"][project]
             .get("worktreeSubmodules")
@@ -597,5 +632,25 @@ impl Worktree {
                 .output();
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worktrees_go_where_cleanup_looks() {
+        let home = std::env::temp_dir().join("home");
+        let at = |setting: &str| {
+            worktrees_directory(&home.join("userdata"), &json!({"worktreesDirectory":setting}))
+        };
+        assert_eq!(at("").unwrap(), home.join("worktrees"));
+        let chosen = home.join("chosen");
+        assert_eq!(at(chosen.to_str().unwrap()).unwrap(), chosen);
+        assert!(at("relative").is_err());
+        assert!(at(if cfg!(windows) { "C:\\" } else { "/" }).is_err());
+        let prefix = folder_prefix(Path::new("repo"), "feature/a-very-long-branch-name-here");
+        assert!(prefix.starts_with("feature-a-very-long-bra-"), "{prefix}");
     }
 }

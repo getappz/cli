@@ -1,6 +1,5 @@
-//! Node's `cleanWorktrees`: which folders a sweep removes and why the rest stay. Nothing calls
-//! this yet. Not here: following a worktree's checked-out branch, measuring sizes, and saying
-//! that a later pass could succeed once a session stops.
+//! Node's `cleanWorktrees`: which folders a sweep removes and why the rest stay. Not here:
+//! measuring sizes, and sweeping again when a session stops.
 
 use super::{
     leftovers, orphans,
@@ -393,6 +392,15 @@ impl Sweep<'_> {
             return keep("contains a project checkout");
         }
         if branch_changed(&worktree, Some(branch))? {
+            // A deleted owner cannot follow, so its remaining subagents stay on its branch.
+            if !picked.deleted
+                && let Err(error) = follow_branch(state, &worktree)
+            {
+                eprintln!(
+                    "Failed to reconcile worktree branch at {}: {error}",
+                    worktree.display()
+                );
+            }
             return keep("repository or branch changed");
         }
         let head = run(&worktree, &["rev-parse", "HEAD"])?.trim().to_owned();
@@ -610,6 +618,46 @@ fn unshipped(
     Ok((!merged).then_some("has commits that are not merged or pushed"))
 }
 
+/// Node's `reconcileBranch`: nothing watches an idle worktree, so its threads still record the
+/// branch it left. Record the one checked out so the next sweep applies the rules to it.
+fn follow_branch(state: &Path, worktree: &Path) -> Result<()> {
+    let cwd = std::fs::canonicalize(worktree)?;
+    let current = || -> Result<Option<String>> {
+        let args = ["symbolic-ref", "--quiet", "--short", "HEAD"];
+        let head = output(&cwd, &args, None)?;
+        Ok(head
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&head.stdout).trim().to_owned()))
+    };
+    let Some(branch) = current()? else {
+        return Ok(());
+    };
+    let sharing: Vec<Stored> = stored(&shell::open(state)?)?
+        .into_iter()
+        .filter(|held| {
+            !held.deleted
+                && held.thread["branch"] != branch.as_str()
+                && std::fs::canonicalize(&held.path).is_ok_and(|path| path == cwd)
+        })
+        .collect();
+    if sharing.is_empty() || current()?.as_deref() != Some(branch.as_str()) {
+        return Ok(());
+    }
+    for held in sharing {
+        let update = json!({"type":"thread.metadata.update",
+            "commandId":format!("storage-cleanup-{}", uuid::Uuid::new_v4()),
+            "threadId":held.thread["id"],"branch":branch,
+            "expectedBranch":held.thread["branch"],"expectedWorktreePath":held.path});
+        if let Err(error) =
+            crate::provider_jobs::dispatch_browser_command(state, &update, || true)
+        {
+            eprintln!("Worktree branch update was rejected for {}: {error}", held.project);
+        }
+    }
+    Ok(())
+}
+
 /// The branches of the subagent chain above `thread`, nearest first.
 fn parent_branches(thread: &Value, by_id: &HashMap<&str, &Value>) -> Vec<String> {
     let mut branches = Vec::new();
@@ -725,5 +773,45 @@ mod tests {
             "{removed:?}"
         );
         assert!(!root.exists(), "{removed:?}");
+    }
+
+    #[test]
+    fn a_worktree_on_another_branch_is_kept_until_its_thread_follows() {
+        let state = state();
+        state.project();
+        // The thread update goes through the provider job tables a server creates at start.
+        let _workers = crate::provider_jobs::prepare(&state.base(), None).unwrap();
+        run(&state.tree, &["checkout", "-q", "-b", "renamed"]).unwrap();
+        assert_eq!(sweep(&state), one("kept", "Repository or branch changed"));
+        let branch: String = Connection::open(state.base().join("statev2.sqlite"))
+            .unwrap()
+            .query_row(
+                "SELECT json_extract(payload_json,'$.branch')
+                 FROM orchestration_v2_projection_threads WHERE thread_id='t'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(branch, "renamed");
+        assert!(state.tree.exists());
+        assert_eq!(sweep(&state)[0].0, "removed");
+        assert!(!state.tree.exists());
+    }
+
+    #[test]
+    fn the_served_sweep_retries_leftovers_and_removes_due_worktrees() {
+        let state = state();
+        state.project();
+        let base = state.base();
+        let gone = state.repo.join(".git").join("worktrees").join("gone");
+        std::fs::create_dir_all(&gone).unwrap();
+        std::fs::write(gone.join("gitdir"), base.join("gone").join(".git").to_str().unwrap())
+            .unwrap();
+        let entry = json!({"kind":"worktree","outcome":"kept","reason":"","path":base.join("gone"),
+            "threadId":"old"});
+        leftovers::note(&base, &gone, &entry).unwrap();
+        let report = super::super::sweep(&base, "manual", &Manager::new(&base));
+        assert_eq!(report["counts"], json!({"removed":2,"kept":0,"failed":0}), "{report}");
+        assert!(!gone.exists() && !state.tree.exists(), "{report}");
     }
 }

@@ -117,7 +117,6 @@ impl Plan {
             return Err("Missing orchestration permission".into());
         }
         let folder = checkout.path.clone();
-        fs::create_dir(&folder)?;
         let offset = self.root.strip_prefix(&self.anchor)?;
         if !offset.as_os_str().is_empty() {
             checkout.path = folder.join(offset);

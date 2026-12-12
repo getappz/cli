@@ -1,6 +1,6 @@
 //! Git deletes a checkout before its metadata under `<repository>/.git/worktrees`. When the
 //! metadata then stays, no checkout is left for a sweep to find, so it is written down and retried,
-//! as Node does. Nothing calls this yet.
+//! as Node does.
 
 use super::worktree_checks::{real, resolve_path, run};
 use serde_json::{Value, json};
@@ -11,7 +11,7 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-fn file(state: &Path) -> PathBuf {
+pub(super) fn file(state: &Path) -> PathBuf {
     state.join("storage-cleanup-leftovers.json")
 }
 

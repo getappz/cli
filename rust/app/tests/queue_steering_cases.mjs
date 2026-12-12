@@ -209,6 +209,7 @@ export async function checkQueueSteering({ build, cli, cwd, gate, home, status, 
       NodeAssert.equal(status(rejected.runId), "queued");
       changed(await queue("cancel", { queuedRunId: rejected.runId }));
     }
+    const remaining = cli("thread", "send", target.threadId, "preserve after inactive caller");
     const interrupt = (extra) =>
       call(caller.mcp, { threadId: target.threadId, ...extra }, "t3_thread_interrupt");
     NodeAssert.deepEqual(await interrupt({ runId: first.runId }), {
@@ -216,7 +217,7 @@ export async function checkQueueSteering({ build, cli, cwd, gate, home, status, 
       runId: first.runId,
       status: "cancelled",
     });
-    // `stop` ignores runId and holds the queue, so `remaining` below never starts.
+    // `stop` ignores runId and holds the queue, so `remaining` never starts.
     NodeAssert.deepEqual(
       await interrupt({ stop: true, runId: caller.runId, clientRequestId: "stop-target" }),
       { threadId: target.threadId, runId: target.runId, status: "interrupt_requested" },
@@ -227,7 +228,6 @@ export async function checkQueueSteering({ build, cli, cwd, gate, home, status, 
       runId: null,
       status: "no_active_run",
     });
-    const remaining = cli("thread", "send", target.threadId, "preserve after inactive caller");
     NodeFS.writeFileSync(gate, "");
     await waitFor(() => status(caller.runId) === "completed", "Calling run did not finish");
     denied(await queue("cancel", { queuedRunId: remaining.runId }));

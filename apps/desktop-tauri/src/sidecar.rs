@@ -487,10 +487,6 @@ fn start_native(
         command.stdin(Stdio::null());
         command
     };
-    let port = TcpListener::bind(("127.0.0.1", 0))?
-        .local_addr()?
-        .port()
-        .to_string();
     let secret = random_secret();
     let relay = crate::preview_relay::start_standalone(app.clone(), secret.clone())?;
     let gates = crate::native_preview::start(app.clone())?;
@@ -501,14 +497,9 @@ fn start_native(
             .env("T3_STANDALONE_PREVIEW_GATES", gates.to_string())
             // The server stops itself once this app is gone, like Node's launcher watch.
             .env("T3CODE_LAUNCHER_PID", std::process::id().to_string())
-            .args([
-                "serve",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                &port,
-                "--no-browser",
-            ])
+            // No `--port`: the server takes 3773, or a free one if that is in use, so a paired
+            // browser or tunnel still finds it after a restart.
+            .args(["serve", "--host", "127.0.0.1", "--no-browser"])
             .stdout(File::create(home.join("tauri-server.log"))?)
             .stderr(File::create(home.join("tauri-server.err"))?)
             .spawn()

@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 mod desktop;
 mod relay;
 mod vcs;
-pub(super) use vcs::changed as repository_changed;
+pub(in crate::serve) use vcs::changed as repository_changed;
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -22,6 +22,7 @@ enum Kind {
     ScheduledTasks,
     Shell {
         completion: bool,
+        trims: shell::Trims,
     },
     Thread {
         completion: bool,
@@ -197,6 +198,10 @@ impl Subscriptions {
             Some("scheduledTasks.subscribe") => Kind::ScheduledTasks,
             Some("orchestration.subscribeShell") => Kind::Shell {
                 completion: input["payload"]["requestCompletionMarker"] == true,
+                trims: shell::Trims {
+                    idle_subagents: input["payload"]["omitIdleSubagents"] == true,
+                    older_settled: input["payload"]["omitOlderSettled"] == true,
+                },
             },
             Some("orchestration.subscribeThread") => {
                 let Some(id) = thread_id(input) else {
@@ -321,7 +326,7 @@ impl Subscriptions {
         let mut settings = false;
         let mut automations = false;
         let mut wants_telemetry = false;
-        let mut wants_shell = false;
+        let mut shell_trims = Vec::new();
         let active_threads: BTreeSet<_> = self
             .active
             .values()
@@ -341,7 +346,11 @@ impl Subscriptions {
                 Kind::Lifecycle | Kind::Idle => {}
                 Kind::ResourceTelemetry => wants_telemetry = true,
                 Kind::ScheduledTasks => automations = true,
-                Kind::Shell { .. } => wants_shell = true,
+                Kind::Shell { trims, .. } => {
+                    if !shell_trims.contains(&trims) {
+                        shell_trims.push(trims);
+                    }
+                }
                 Kind::Thread { after_sequence, .. } => {
                     if let Some(thread) = &stream.thread {
                         let after = stream
@@ -379,9 +388,10 @@ impl Subscriptions {
             let tasks = automations
                 .then(|| scheduled_tasks::list(a.dir(), a.has_scope(&sid, OPERATE_SCOPE)).map(Arc::new).map_err(|_| ()))
                 .transpose();
-            let snapshot = wants_shell
-                .then(|| shell.read(a.dir()).map_err(|_| ()))
-                .transpose();
+            let snapshot = shell_trims
+                .into_iter()
+                .map(|trims| Ok((trims, shell.read_trimmed(a.dir(), trims).map_err(|_| ())?)))
+                .collect::<Result<Vec<_>, ()>>();
             let details = threads
                 .read(a.dir(), &active_threads, &requested_threads)
                 .map_err(|_| ());
@@ -467,7 +477,10 @@ impl Subscriptions {
                 Kind::Lifecycle => &lifecycle,
                 Kind::ResourceTelemetry => &telemetry,
                 Kind::ScheduledTasks => &tasks,
-                Kind::Shell { .. } => &snapshot,
+                Kind::Shell { trims, .. } => &snapshot
+                    .iter()
+                    .find(|entry| entry.0 == trims)
+                    .map(|entry| entry.1.clone()),
                 Kind::Thread { .. } => &thread_snapshot,
                 Kind::Idle => &None,
             };
@@ -538,7 +551,7 @@ impl Subscriptions {
             if initial
                 && matches!(
                     stream.kind,
-                    Kind::Shell { completion: true }
+                    Kind::Shell { completion: true, .. }
                         | Kind::Thread {
                             completion: true,
                             ..

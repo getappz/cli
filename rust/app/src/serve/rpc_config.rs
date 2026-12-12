@@ -94,6 +94,8 @@ pub(super) fn base(
         "providers": [],
         "providersEnabled": providers_enabled,
         "availableEditors": [],
+        "shellThreadFamilies": true,
+        "shellOlderSettled": true,
         "threadLinkMetadata": true,
         "threadFind": true,
         "threadFindProgressive": true,

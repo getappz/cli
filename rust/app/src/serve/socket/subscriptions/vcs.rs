@@ -25,6 +25,7 @@ pub(crate) fn changed() {
 struct Stamp {
     changes: u64,
     settled: u64,
+    polls: u64,
     files: [Option<(SystemTime, u64)>; 4],
 }
 
@@ -34,6 +35,7 @@ impl Stamp {
         Self {
             changes: CHANGES.load(Ordering::Relaxed),
             settled: crate::provider_jobs::settled_epoch(),
+            polls: 0,
             files: ["HEAD", "index", "FETCH_HEAD", "logs/HEAD"].map(|name| {
                 let meta = std::fs::metadata(git.as_ref()?.join(name)).ok()?;
                 Some((meta.modified().ok()?, meta.len()))
@@ -58,6 +60,15 @@ fn git_dir(cwd: &Path) -> Option<PathBuf> {
     )
 }
 
+/// Where the refs live, which linked worktrees share.
+fn common_dir(cwd: &Path) -> Option<PathBuf> {
+    let git = git_dir(cwd)?;
+    Some(match std::fs::read_to_string(git.join("commondir")) {
+        Ok(common) => git.join(common.trim()),
+        Err(_) => git,
+    })
+}
+
 fn read_branch(cwd: &Path) -> Value {
     let Some(head) = git_dir(cwd).and_then(|git| std::fs::read_to_string(git.join("HEAD")).ok())
     else {
@@ -78,8 +89,12 @@ fn read_branch(cwd: &Path) -> Value {
 }
 
 /// Splits one status read into the stream's local and remote halves.
-fn read_status(cwd: &Path) -> Result<(Value, Value), Value> {
-    let mut local = git_vcs::vcs_refresh_status(cwd, "")?;
+fn read_status(cwd: &Path, with_changes: bool) -> Result<(Value, Value), Value> {
+    let mut local = git_vcs::vcs_refresh_status(cwd, with_changes)?;
+    if with_changes {
+        let default = git_vcs::default_branch(cwd);
+        crate::serve::git_pr::apply(cwd, &mut local, default, false);
+    }
     let mut remote = serde_json::Map::new();
     if let Some(status) = local.as_object_mut() {
         for key in [
@@ -187,6 +202,13 @@ pub(super) async fn update(
     let mut frames = Vec::new();
     let mut ended = Vec::new();
     for (id, watch) in watches.iter_mut() {
+        // Like Node, only a full subscriber keeps the upstream fetched.
+        let polled = (watch.include_remote == Some(true))
+            .then(|| common_dir(&watch.cwd))
+            .flatten();
+        if let Some(common) = &polled {
+            crate::serve::git_fetch::tick(common, &watch.cwd, authority.dir());
+        }
         if watch.waiting_for_ack {
             continue;
         }
@@ -212,22 +234,39 @@ pub(super) async fn update(
                 }
             }
         } else if watch.reading.is_none() {
-            let stamp = Stamp::read(&watch.cwd);
+            let mut stamp = Stamp::read(&watch.cwd);
+            if let Some(common) = &polled {
+                stamp.polls = crate::serve::git_fetch::polls(common);
+            }
             if watch.seen.as_ref() == Some(&stamp) {
                 continue;
             }
             watch.seen = Some(stamp);
             let (authority, sid) = (authority.clone(), sid.to_owned());
-            let (cwd, branch_only) = (watch.cwd.clone(), watch.include_remote.is_none());
+            let (cwd, include_remote) = (watch.cwd.clone(), watch.include_remote);
             // Off the socket loop: a large repository takes a while to read.
             watch.reading = Some(tokio::task::spawn_blocking(move || {
                 if !authority.has_scope(&sid, READ_SCOPE) {
                     return Err(None);
                 }
-                if branch_only {
-                    Ok((read_branch(&cwd), Value::Null))
-                } else {
-                    read_status(&cwd).map_err(Some)
+                match include_remote {
+                    None => Ok((read_branch(&cwd), Value::Null)),
+                    // Like Node, only a full subscriber gets the branch's change totals.
+                    Some(full) => {
+                        let (local, mut remote) = read_status(&cwd, full).map_err(Some)?;
+                        if full
+                            && remote.is_object()
+                            && let Some(common) = common_dir(&cwd)
+                        {
+                            let (revision, moved) = crate::serve::git_fetch::revision(&common, &cwd);
+                            if moved {
+                                // A client that reloads for this must not get the older list.
+                                authority.git_refs.invalidate();
+                            }
+                            remote["refsRevision"] = revision.into();
+                        }
+                        Ok((local, remote))
+                    }
                 }
             }));
         }

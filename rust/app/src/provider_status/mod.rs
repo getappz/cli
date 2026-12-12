@@ -4,11 +4,13 @@
 //! in `STATUSES`, the catalog (`provider_jobs::catalog`) and `server.getConfig` overlay it onto
 //! their pending entries (Node's `makePendingCodexProvider` and `makePendingClaudeProvider`), and
 //! `generation` tells config subscribers to look again.
+pub(crate) mod acp_auth_state;
 mod acp_registry;
 mod antigravity;
 mod claude;
 mod codex;
 mod codex_models;
+mod cursor;
 mod fx;
 mod kiro;
 pub(crate) mod semver;
@@ -73,6 +75,7 @@ enum Probed {
     Kiro(KiroStatus),
     Fx(FxStatus),
     Antigravity(AntigravityStatus),
+    Cursor(cursor::Status),
     /// The entry's fields, or nothing when the agent could not be launched.
     AcpRegistry(Option<Value>),
     ConfigurationError(String),
@@ -260,7 +263,7 @@ pub(crate) fn refresh(dir: &Path, selected: Option<&str>) {
                     i.provider,
                     Provider::Codex | Provider::Claude | Provider::Kiro | Provider::Fx | Provider::Antigravity
                         | Provider::LocalAcp
-                )
+                ) || (i.provider == Provider::Cursor && crate::provider_run::cursor::worker_available())
             })
             .map(|instance| {
                 let environment = if instance.provider == Provider::LocalAcp {
@@ -386,6 +389,9 @@ fn probe_instance(
         let config = &instance.settings["config"];
         return Ok(Probed::AcpRegistry(acp_registry::probe(dir, &instance.id, config)));
     }
+    if instance.provider == Provider::Cursor {
+        return Ok(Probed::Cursor(cursor::probe(dir, &instance.id, environment)));
+    }
     if instance.provider == Provider::Antigravity {
         let config = provider_configuration::antigravity_config(
             dir,
@@ -498,6 +504,17 @@ pub(crate) fn overlay(dir: &Path, providers: &mut [Value]) {
                 };
                 apply(entry, fields);
             }
+            (Some("cursor"), Probed::Cursor(status)) => {
+                let models = status.models(&crate::provider_jobs::custom_models(dir, id));
+                let Some(entry) = provider.as_object_mut() else {
+                    continue;
+                };
+                apply(entry, status.fields());
+                entry.insert("checkedAt".into(), checked_at.clone().into());
+                if let Some(models) = models {
+                    entry.insert("models".into(), models.into());
+                }
+            }
             (Some("fx"), Probed::Fx(status)) => {
                 let models = status.models(&crate::provider_jobs::custom_models(dir, id));
                 let Some(entry) = provider.as_object_mut() else {
@@ -510,6 +527,7 @@ pub(crate) fn overlay(dir: &Path, providers: &mut [Value]) {
                 if let Some(entry) = provider.as_object_mut() {
                     apply(entry, fields.clone());
                     entry.insert("checkedAt".into(), checked_at.clone().into());
+                    acp_auth_state::apply(dir, &key.1, entry);
                 }
             }
             (_, Probed::ConfigurationError(message)) => {

@@ -86,9 +86,11 @@ fn targets(dir: &Path) -> rusqlite::Result<HashMap<PathBuf, Wanted>> {
         let thread: String = row.get(0)?;
         let mut wanted = vec![format!(
             "refs/t3/checkpoints/{}/turn/",
-            URL_SAFE_NO_PAD.encode(thread)
+            URL_SAFE_NO_PAD.encode(&thread)
         )];
-        if let Some(scope) = row.get::<_, Option<String>>(1)? {
+        // This server's baseline is taken before its scope row, which a failed turn never writes.
+        let baseline_scope = format!("rust-checkpoint-scope:{thread}");
+        for scope in row.get::<_, Option<String>>(1)?.into_iter().chain([baseline_scope]) {
             let key = format!("{:x}", sha2::Sha256::digest(scope.as_bytes()));
             wanted.push(format!(
                 "refs/t3/orchestration-v2/checkpoints/{}/ordinal/",

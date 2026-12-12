@@ -243,6 +243,11 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
         }
         "thread.metadata.update" => {
             update_metadata(&tx, thread_id, &mut next, input)?;
+            if input["regenerateTitle"] == true {
+                let request = command.command_id.as_str();
+                next["titleRegeneration"] = json!({"requestId":request,"startedAt":at});
+                super::title::regeneration::queue(&tx, thread_id, request)?;
+            }
             next["updatedAt"] = at.clone().into();
             "thread.metadata-updated"
         }
@@ -404,7 +409,6 @@ fn check_metadata(input: &Value) -> Result<()> {
     if ["continuation", "limitRecovery", "linkedPullRequest"]
         .iter()
         .any(|field| input.get(field).is_some())
-        || input["regenerateTitle"] == true
     {
         return Err("This thread update is not supported by the native server yet.".into());
     }

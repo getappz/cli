@@ -28,6 +28,7 @@ pub(crate) mod auth;
 pub(crate) mod acp_registry;
 mod agent_sessions;
 mod activity;
+pub(crate) mod html_preview_theme;
 mod connect_activity;
 mod database_storage;
 mod desktop_providers;
@@ -39,6 +40,9 @@ mod development;
 pub(crate) mod diagnostics;
 pub(crate) mod editors;
 mod gc;
+mod git_branch;
+mod git_fetch;
+mod git_pr;
 pub(crate) mod git_vcs;
 mod keybindings;
 mod lifecycle;
@@ -62,6 +66,7 @@ pub(crate) mod pull_request_review;
 pub(crate) mod pull_request_update;
 mod preview_sessions;
 mod pull_requests;
+pub(crate) use pull_requests::create as pull_request_create;
 pub(crate) mod managed_projects;
 mod mcp_apps;
 pub(crate) mod project_clones;
@@ -860,7 +865,14 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
                                 .ok_or(StatusCode::BAD_REQUEST)?;
                             attachments::delivery::list(&a, sid, &thread).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
                         }
-                        None => shell::snapshot(a.dir(), false).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR),
+                        None => {
+                            let omits = |name: &str| url::form_urlencoded::parse(query.as_bytes())
+                                .any(|(key, value)| key == name && value == "1");
+                            shell::trimmed_snapshot(a.dir(), shell::Trims {
+                                idle_subagents: omits("omitIdleSubagents"),
+                                older_settled: omits("omitOlderSettled"),
+                            }).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+                        }
                     };
                     if !a.has_scope(sid, "orchestration:read") {
                         return Err(StatusCode::FORBIDDEN);
@@ -1269,8 +1281,9 @@ async fn run(config: Config) -> Result<()> {
     } else {
         format!("t3_session_{}_{}", address.port(), &hash[..12])
     };
-    let mut descriptor = json!({"environmentId":id,"label":crate::host_label::label(&env::current_dir().unwrap_or_default()),"platform":{"os":match env::consts::OS {"macos"=>"darwin",os=>os},"arch":match env::consts::ARCH {"x86_64"=>"x64","aarch64"=>"arm64",_=>"other"}},"serverVersion":env!("CARGO_PKG_VERSION"),"orchestrationProtocolVersion":2,"databaseMigration":head,"capabilities":{"repositoryIdentity":true,"pullRequestChecks":true,"linkFence":true,"mcpModeLimitHeader":true,"projectCloneTracking":true}});
+    let mut descriptor = json!({"environmentId":id,"label":crate::host_label::label(&env::current_dir().unwrap_or_default()),"platform":{"os":match env::consts::OS {"macos"=>"darwin",os=>os},"arch":match env::consts::ARCH {"x86_64"=>"x64","aarch64"=>"arm64",_=>"other"}},"serverVersion":env!("CARGO_PKG_VERSION"),"orchestrationProtocolVersion":2,"databaseMigration":head,"capabilities":{"repositoryIdentity":true,"pullRequestChecks":true,"linkFence":true,"mcpModeLimitHeader":true,"projectCloneTracking":true,"threadTitleRegeneration":true,"shellThreadFamilies":true,"shellOlderSettled":true}});
     let session = json!({"authenticated":false,"auth":{"policy":if remote {"remote-reachable"}else{"loopback-browser"},"bootstrapMethods":["one-time-token"],"sessionMethods":["browser-session-cookie","bearer-access-token","dpop-access-token"],"sessionCookieName":cookie,"serverUpdateScope":"environment:maintain"}});
+    descriptor["capabilities"]["htmlPreviewTheme"] = true.into();
     descriptor["capabilities"]["usageLimitSources"] = true.into();
     descriptor["capabilities"]["linkThreadStream"] = true.into();
     descriptor["capabilities"]["linkClientPairing"] = true.into();

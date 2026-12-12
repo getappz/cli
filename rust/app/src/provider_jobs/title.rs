@@ -1,3 +1,5 @@
+pub(super) mod regeneration;
+
 use super::*;
 use crate::provider_run::title_launch as launch;
 use std::{
@@ -43,13 +45,12 @@ pub(super) fn run(dir: &Path, tid: &str, rid: &str, stop: &AtomicBool) -> Result
     let Some((seed, project, project_title, cwd, raw)) = row else {
         return Ok(());
     };
+    let message: Value = serde_json::from_str(&raw)?;
     let generated = generate(
         dir,
-        tid,
         &project,
-        &project_title,
         Path::new(&cwd),
-        &serde_json::from_str(&raw)?,
+        &|instructions| initial_prompt(dir, tid, &project_title, instructions, &message),
         stop,
     );
     let generated = generated.map_err(|error| error.to_string());
@@ -109,13 +110,40 @@ fn finish(
     Ok(true)
 }
 
-fn generate(
+/// The first title's prompt and images, from the message that started the thread.
+fn initial_prompt(
     dir: &Path,
     tid: &str,
-    project: &str,
     project_title: &str,
-    cwd: &Path,
+    instructions: &str,
     message: &Value,
+) -> Result<(String, Vec<PathBuf>)> {
+    let attachments = message["attachments"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let text = message["text"].as_str().unwrap_or("").to_owned();
+    let (text, images) = provider_inputs(dir, tid, text, attachments, None)?;
+    let text = &text[..text.floor_char_boundary(text.len().min(32 * 1024))];
+    let prompt = format!(
+        "Generate a short thread title describing the subject and outcome of the request. Return a compact phrase. Avoid repeating the project name, claiming completion, or copying the opening sentence.
+
+Project: {project_title}
+Title instructions: {instructions}
+
+User request:
+{text}"
+    );
+    Ok((prompt, images))
+}
+
+/// Builds the prompt and its images from the title instructions.
+type Prompt<'a> = &'a dyn Fn(&str) -> Result<(String, Vec<PathBuf>)>;
+
+fn generate(
+    dir: &Path,
+    project: &str,
+    cwd: &Path,
+    request: Prompt,
     stop: &AtomicBool,
 ) -> Result<String> {
     if crate::policy_cli::installed_policy()?.is_some() {
@@ -137,21 +165,7 @@ fn generate(
         .as_str()
         .or_else(|| config["threadTitleInstructions"].as_str())
         .unwrap_or("");
-    let attachments = message["attachments"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice);
-    let text = message["text"].as_str().unwrap_or("").to_owned();
-    let (text, images) = provider_inputs(dir, tid, text, attachments, None)?;
-    let text = &text[..text.floor_char_boundary(text.len().min(32 * 1024))];
-    let prompt = format!(
-        "Generate a short thread title describing the subject and outcome of the request. Return a compact phrase. Avoid repeating the project name, claiming completion, or copying the opening sentence.
-
-Project: {project_title}
-Title instructions: {instructions}
-
-User request:
-{text}"
-    );
+    let (prompt, images) = request(instructions)?;
     let command = || launch.command();
     if driver == "opencode" {
         return parse_title(&provider_run::opencode_title::generate(
@@ -491,17 +505,47 @@ fn structured_prompt(prompt: &str) -> String {
     )
 }
 
+/// Node's `sanitizeThreadTitle`.
 fn parse_title(payload: &Value) -> Result<String> {
-    payload["title"]
+    let raw = payload["title"]
         .as_str()
-        .map(str::trim)
-        .filter(|title| {
-            !title.is_empty()
-                && title.chars().count() <= 120
-                && !title.chars().any(char::is_control)
+        .ok_or("The provider returned an invalid thread title")?;
+    // Unwrap a JSON-formatted title before truncation can cut off the closing brace.
+    let decoded: Option<Value> = serde_json::from_str(raw.trim()).ok();
+    let raw = decoded
+        .as_ref()
+        .and_then(|value| value["title"].as_str())
+        .unwrap_or(raw);
+    let mut line = raw.trim().split('\n').next().unwrap_or("").trim();
+    for quote in ['\'', '"', '`'] {
+        if let Some(inner) = line
+            .strip_prefix(quote)
+            .and_then(|rest| rest.strip_suffix(quote))
+            .filter(|inner| !inner.contains(quote))
+        {
+            line = inner;
+            break;
+        }
+    }
+    let title = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.is_empty() {
+        return Ok("New thread".into());
+    }
+    if title.to_lowercase() == "title" {
+        return Err("The model returned the placeholder title \"title\".".into());
+    }
+    if title.encode_utf16().count() <= 120 {
+        return Ok(title);
+    }
+    let mut used = 0;
+    let head: String = title
+        .chars()
+        .take_while(|character| {
+            used += character.len_utf16();
+            used <= 117
         })
-        .map(str::to_owned)
-        .ok_or_else(|| "The provider returned an invalid thread title".into())
+        .collect();
+    Ok(format!("{}...", head.trim_end()))
 }
 
 fn read(path: &Path) -> Result<String> {

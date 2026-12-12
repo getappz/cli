@@ -649,10 +649,12 @@ fn follow_branch(state: &Path, worktree: &Path) -> Result<()> {
             "commandId":format!("storage-cleanup-{}", uuid::Uuid::new_v4()),
             "threadId":held.thread["id"],"branch":branch,
             "expectedBranch":held.thread["branch"],"expectedWorktreePath":held.path});
-        if let Err(error) =
-            crate::provider_jobs::dispatch_browser_command(state, &update, || true)
+        if let Err(error) = crate::provider_jobs::dispatch_browser_command(state, &update, || true)
         {
-            eprintln!("Worktree branch update was rejected for {}: {error}", held.project);
+            eprintln!(
+                "Worktree branch update was rejected for {}: {error}",
+                held.project
+            );
         }
     }
     Ok(())
@@ -799,19 +801,66 @@ mod tests {
     }
 
     #[test]
+    fn a_merged_pull_request_removes_its_worktree_only_at_the_merged_head() {
+        let state = state();
+        state.project();
+        let base = state.base();
+        let settings = json!({"storageCleanup":{"worktreeOnMerge":true},
+            "worktreesDirectory":state.roots[0]});
+        std::fs::write(base.join("settings.json"), settings.to_string()).unwrap();
+        let origin = base.join("origin.git");
+        let origin = origin.to_str().unwrap();
+        run(&state.repo, &["init", "-q", "--bare", "-b", "main", origin]).unwrap();
+        run(&state.repo, &["remote", "add", "origin", origin]).unwrap();
+        run(&state.repo, &["push", "-q", "origin", "main"]).unwrap();
+        run(&state.repo, &["remote", "set-head", "origin", "main"]).unwrap();
+        let commit = |message: &str| {
+            let identity = ["-c", "user.name=t", "-c", "user.email=t@t"];
+            let args = ["commit", "-q", "--allow-empty", "-m", message];
+            run(&state.tree, &[&identity[..], &args].concat()).unwrap();
+            run(&state.tree, &["rev-parse", "HEAD"])
+                .unwrap()
+                .trim()
+                .to_owned()
+        };
+        let merged = commit("merged");
+        let lookup = |head: &str, state_name: &str| {
+            let found =
+                json!({"state":state_name,"headRef":"task","baseRef":"main","headSha":head});
+            let mut fake = move |_: &Path, _: &str, _: &str| Ok(found.clone());
+            let entries = worktrees(&base, &Manager::new(&base), &mut fake, NOW).unwrap();
+            entries[0]["reason"].as_str().unwrap().to_owned()
+        };
+        assert_eq!(lookup(&merged, "open"), "Not merged");
+        // A commit after the merge is not part of it.
+        let later = commit("later");
+        assert_eq!(lookup(&merged, "merged"), "Not merged");
+        assert!(state.tree.exists());
+        assert_eq!(lookup(&later, "merged"), "Pull request was merged");
+        assert!(!state.tree.exists());
+    }
+
+    #[test]
     fn the_served_sweep_retries_leftovers_and_removes_due_worktrees() {
         let state = state();
         state.project();
         let base = state.base();
         let gone = state.repo.join(".git").join("worktrees").join("gone");
         std::fs::create_dir_all(&gone).unwrap();
-        std::fs::write(gone.join("gitdir"), base.join("gone").join(".git").to_str().unwrap())
-            .unwrap();
+        std::fs::write(
+            gone.join("gitdir"),
+            base.join("gone").join(".git").to_str().unwrap(),
+        )
+        .unwrap();
         let entry = json!({"kind":"worktree","outcome":"kept","reason":"","path":base.join("gone"),
             "threadId":"old"});
         leftovers::note(&base, &gone, &entry).unwrap();
         let report = super::super::sweep(&base, "manual", &Manager::new(&base));
-        assert_eq!(report["counts"], json!({"removed":2,"kept":0,"failed":0}), "{report}");
+        assert_eq!(
+            report["counts"],
+            json!({"removed":2,"kept":0,"failed":0}),
+            "{report}"
+        );
         assert!(!gone.exists() && !state.tree.exists(), "{report}");
     }
 }

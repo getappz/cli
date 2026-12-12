@@ -1,7 +1,7 @@
 //! Node's one-click provider update (`providerMaintenanceRunner`) for the installs whose updater
 //! Node runs without a package manager of its own: the Claude and Codex native updaters and
-//! global npm installs. mise, Homebrew, bun, pnpm, yarn, Vite+, Volta and the other installers
-//! Node knows stay manual-only here.
+//! global npm, bun, pnpm, yarn and Volta installs. mise, Homebrew, Vite+ and the other
+//! installers Node knows stay manual-only here.
 use super::{Key, version};
 use serde_json::{Value, json};
 use std::{
@@ -16,6 +16,8 @@ use std::{
 };
 
 const OUTPUT_MAX_BYTES: usize = 10_000;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const PROBE_MAX_BYTES: usize = 256 * 1_024;
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 const PROGRESS_MAX_LENGTH: usize = 200;
 const PARTIAL_LINE_MAX_LENGTH: usize = 4_096;
@@ -168,12 +170,35 @@ fn owned_elsewhere(driver: &str, path: &str, environment: &[(String, String)]) -
         // MacPorts; Node asks `port provides`.
         || normalized.starts_with("/opt/local/")
         || regex::Regex::new(r"/(?:\.vite-plus|\.local/share/vite-plus|appdata/local/vite-plus)/bin/").is_ok_and(|pattern| pattern.is_match(&normalized))
-        || normalized.contains("/.bun/bin/")
         || normalized.contains("/.bun/install/")
-        || normalized.contains("/pnpm/")
-        || regex::Regex::new(r"/yarn/(?:data/)?global/node_modules/").is_ok_and(|pattern| pattern.is_match(&normalized))
+        || (normalized.contains("/pnpm/") && !pnpm_global(&normalized))
         || normalized.contains("/volta/tools/")
         || normalized.contains("/.volta/")
+}
+
+/// `isPnpmGlobalCommandPath`, on a normalized path.
+fn pnpm_global(normalized: &str) -> bool {
+    ["/.local/share/pnpm/", "/library/pnpm/", "/local/share/pnpm/", "/appdata/local/pnpm/", "/pnpm/global/"]
+        .iter()
+        .any(|segment| normalized.contains(segment))
+}
+
+/// `isVoltaPackageInstall`: Volta's bin entries only identify its shim; the package image proves
+/// ownership. POSIX links point at `volta-shim`; Windows Volta 2 writes `volta run` scripts.
+fn volta_install(resolved: &Path, real: &Path, package: &str) -> bool {
+    let Some(home) = resolved.parent().and_then(Path::parent) else { return false };
+    let image = package.split('/').fold(home.join("tools").join("image").join("packages"), |path, part| path.join(part));
+    if !image.exists() {
+        return false;
+    }
+    let name = real.file_name().map(|name| name.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if name == "volta-shim" || name == "volta-shim.exe" {
+        return true;
+    }
+    let mut script = String::new();
+    let read = fs::File::open(real).and_then(|file| file.take(16 * 1_024).read_to_string(&mut script));
+    let script = script.replace("\r\n", "\n");
+    read.is_ok() && matches!(script.strip_suffix('\n').unwrap_or(&script), "@echo off\nvolta run %~n0 %*" | "#!/bin/bash\nvolta run \"$(basename $0)\" \"$@\"")
 }
 
 /// `resolvePackageManagedProviderMaintenance` for the updaters this server runs: `None` is a
@@ -181,7 +206,8 @@ fn owned_elsewhere(driver: &str, path: &str, environment: &[(String, String)]) -
 pub(crate) fn resolve(driver: &str, resolved: &Path, real: &Path, environment: &[(String, String)]) -> Option<Updater> {
     let package = version::package(driver)?;
     let paths = [resolved.display().to_string(), real.display().to_string()];
-    if paths.iter().any(|path| owned_elsewhere(driver, path, environment)) {
+    let volta = volta_install(resolved, real, package);
+    if paths.iter().any(|path| owned_elsewhere(driver, path, environment)) && !volta {
         return None;
     }
     if paths.iter().any(|path| native_path(driver, path)) && npm_prefix_from_path(&paths[1], package).is_none() {
@@ -198,6 +224,30 @@ pub(crate) fn resolve(driver: &str, resolved: &Path, real: &Path, environment: &
             environment,
             npm_prefix: None,
         });
+    }
+    let global = |executable: &str, args: Vec<String>| Updater {
+        executable: executable.into(),
+        args,
+        lock_key: format!("{executable}-global"),
+        environment: environment.to_vec(),
+        npm_prefix: None,
+    };
+    if paths.iter().any(|path| normalize(path).contains("/.bun/bin/")) {
+        return Some(global("bun", vec!["i".into(), "-g".into(), format!("{package}@latest")]));
+    }
+    if paths.iter().any(|path| pnpm_global(&normalize(path))) {
+        // pnpm 10 skips unapproved scripts; the approval flag requires 10.4+.
+        let allow_build = probe(environment, "pnpm", &["--version"], &[0], &[]).is_some_and(|version| super::semver::satisfies_range(version.trim(), ">=10.4.0"));
+        let mut args = vec!["add".into(), "-g".into()];
+        args.extend(allow_build.then(|| format!("--allow-build={package}")));
+        args.push(format!("{package}@latest"));
+        return Some(global("pnpm", args));
+    }
+    if paths.iter().any(|path| regex::Regex::new(r"/yarn/(?:data/)?global/node_modules/").is_ok_and(|pattern| pattern.is_match(&normalize(path)))) {
+        return Some(global("yarn", vec!["global".into(), "add".into(), format!("{package}@latest")]));
+    }
+    if volta {
+        return Some(Updater { lock_key: "volta".into(), ..global("volta", vec!["install".into(), format!("{package}@latest")]) });
     }
     // Both drivers' updaters only find installs on their own paths, so the rest stay manual.
     let prefix = npm_prefix(resolved, real, package)?;
@@ -233,6 +283,26 @@ pub(crate) fn latest(dir: &Path, driver: &str, updater: Option<&Updater>, enviro
         let host: Vec<(String, String)> = env::vars().collect();
         return version::latest(dir, package, &host, version::REGISTRY);
     };
+    let cache = |key: String, lookup: Box<dyn FnOnce() -> Option<String> + '_>| {
+        if fresh {
+            version::invalidate(&key);
+            return version::cached_fresh(&key, lookup);
+        }
+        version::cached(&key, lookup)
+    };
+    type Lookup = fn(&str, &[(String, String)]) -> Option<String>;
+    let installer: Option<Lookup> = match updater.lock_key.as_str() {
+        "bun-global" => Some(bun_global_latest),
+        "pnpm-global" => Some(pnpm_global_latest),
+        _ => None,
+    };
+    // `installerLatestVersionKey`; a missing installer answer falls through to the registry.
+    if let Some(installer) = installer {
+        let key = [updater.lock_key.as_str(), &updater.executable].into_iter().chain(updater.args.iter().map(String::as_str)).collect::<Vec<_>>().join("\0");
+        if let Some(found) = cache(key, Box::new(move || installer(package, environment))) {
+            return Some(found);
+        }
+    }
     let (key, lookup): (String, Box<dyn FnOnce() -> Option<String> + '_>) = match (&updater.npm_prefix, driver) {
         (Some(prefix), _) => (
             format!("npm-global\0{}\0{package}", normalize(prefix)),
@@ -247,11 +317,7 @@ pub(crate) fn latest(dir: &Path, driver: &str, updater: Option<&Updater>, enviro
             Box::new(|| version::registry_latest(version::REGISTRY, package)),
         ),
     };
-    if fresh {
-        version::invalidate(&key);
-        return version::cached_fresh(&key, lookup);
-    }
-    version::cached(&key, lookup)
+    cache(key, lookup)
 }
 
 fn releases_base() -> String {
@@ -331,11 +397,99 @@ fn npm_global_latest(prefix: &str, package: &str, environment: &[(String, String
     listed["dependencies"][package]["version"].as_str().map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned)
 }
 
-/// The advisory fields an updater adds: `canUpdate`, `updateCommand` and the message.
+/// `runProbe`: the stdout of a package manager on the instance's PATH when it exits with one of
+/// the `ok` codes within `PROBE_TIMEOUT`; a hung or oversized probe is no answer.
+fn probe(environment: &[(String, String)], name: &str, args: &[&str], ok: &[i32], extra: &[(&str, &str)]) -> Option<String> {
+    probe_with(&version::tool(environment, name)?, environment, args, ok, extra, PROBE_TIMEOUT)
+}
+
+fn probe_with(executable: &Path, environment: &[(String, String)], args: &[&str], ok: &[i32], extra: &[(&str, &str)], timeout: Duration) -> Option<String> {
+    let mut command = Command::new(executable);
+    crate::provider_run::apply_environment(&mut command, environment);
+    let mut child = command.args(args).envs(extra.iter().copied()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (sent, read) = mpsc::channel();
+    thread::spawn(move || {
+        let mut kept = Vec::new();
+        let complete = (&mut stdout).take(PROBE_MAX_BYTES as u64 + 1).read_to_end(&mut kept).is_ok() && kept.len() <= PROBE_MAX_BYTES;
+        let _ = sent.send(complete.then_some(kept));
+    });
+    let Some(stdout) = read.recv_timeout(timeout).ok().flatten() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    let code = child.wait().ok()?.code()?;
+    ok.contains(&code).then(|| String::from_utf8_lossy(&stdout).into_owned())
+}
+
+fn trimmed(value: &Value) -> Option<String> {
+    value.as_str().map(str::trim).filter(|value| !value.is_empty()).map(str::to_owned)
+}
+
+/// `resolvePnpmGlobalLatestVersion`: pnpm outdated respects `minimumReleaseAge`, unlike the
+/// registry's latest tag, and an empty answer means the installed version is the eligible one.
+fn pnpm_global_latest(package: &str, environment: &[(String, String)]) -> Option<String> {
+    // pnpm outdated exits 1 when updates are available.
+    let outdated = probe(environment, "pnpm", &["outdated", "-g", "--reporter=silent", "--format", "json", package], &[0, 1], &[])?;
+    let outdated: Value = serde_json::from_str(&outdated).ok()?;
+    if !outdated.is_object() {
+        return None;
+    }
+    if let Some(latest) = trimmed(&outdated[package]["latest"]) {
+        return Some(latest);
+    }
+    let listed = probe(environment, "pnpm", &["ls", "-g", "--reporter=silent", "--depth", "0", "--json", package], &[0], &[])?;
+    trimmed(&serde_json::from_str::<Value>(&listed).ok()?[0]["dependencies"][package]["version"])
+}
+
+/// `parseBunOutdatedLatestVersion`: `bun outdated` has no JSON; its `Latest` column is what
+/// `@latest` installs under `minimumReleaseAge`, marked `*`.
+pub(super) fn bun_outdated_latest(output: &str, package: &str) -> Option<String> {
+    output.lines().find_map(|line| {
+        let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+        (cells.len() == 6 && cells[1] == package).then(|| cells[4].trim_end_matches(" *").trim().to_owned()).filter(|version| !version.is_empty())
+    })
+}
+
+/// `resolveBunGlobalLatestVersion`; a missing row reads the same whether bun is current or its
+/// registry failed, so the registry decides.
+fn bun_global_latest(package: &str, environment: &[(String, String)]) -> Option<String> {
+    // Colour draws the table with box characters and splits versions with ANSI codes.
+    let outdated = probe(environment, "bun", &["outdated", "-g", package], &[0], &[("FORCE_COLOR", "0")])?;
+    bun_outdated_latest(&outdated, package)
+}
+
+/// `resolveLatestProviderUpdateAction`: pnpm 11 resolves `@latest` to the newest release older
+/// than `minimumReleaseAge`, so a pnpm update names the release it advertised.
+pub(super) fn pinned(updater: &Updater, latest: Option<&str>) -> Updater {
+    latest
+        .filter(|_| updater.lock_key == "pnpm-global")
+        .and_then(|version| targeted(updater, version))
+        .unwrap_or_else(|| updater.clone())
+}
+
+/// `makeTargetedProviderUpdateAction`: the package-manager installs that can name an exact
+/// release install `version` instead of `@latest`.
+pub(super) fn targeted(updater: &Updater, version: &str) -> Option<Updater> {
+    let exact = regex::Regex::new(r"^\d+\.\d+\.\d+$").is_ok_and(|pattern| pattern.is_match(version));
+    let installer = updater.lock_key.starts_with("npm-global:") || ["bun-global", "pnpm-global", "yarn-global", "volta"].contains(&updater.lock_key.as_str());
+    if !exact || !installer {
+        return None;
+    }
+    let mut updater = updater.clone();
+    let arg = updater.args.iter_mut().rfind(|arg| arg.ends_with("@latest"))?;
+    *arg = format!("{}@{version}", arg.trim_end_matches("@latest"));
+    Some(updater)
+}
+
+/// The advisory fields an updater adds: `canUpdate`, `canInstallVersion`, `updateCommand` and
+/// the message.
 pub(super) fn apply_to_advisory(advisory: &mut Value, updater: Option<&Updater>) {
     let Some(updater) = updater else { return };
     advisory["canUpdate"] = true.into();
-    advisory["updateCommand"] = updater.command().into();
+    advisory["canInstallVersion"] = targeted(updater, "0.0.0").is_some().into();
+    advisory["updateCommand"] = pinned(updater, advisory["latestVersion"].as_str()).command().into();
     if advisory["status"] == "behind_latest" {
         advisory["message"] = UPDATE_ACTION_MESSAGE.into();
     }
@@ -502,8 +656,9 @@ pub(super) fn progress_line(line: &str) -> Option<String> {
 /// Runs the updater to its end: killing an installer mid-install leaves the provider half
 /// replaced, so there is no timeout. `progress` gets the newest output line at most once a second.
 fn run_updater(updater: &Updater, progress: &(dyn Fn(&str) + Sync)) -> Result<Output, String> {
-    let executable = if updater.npm_prefix.is_some() {
-        version::npm(&updater.environment).ok_or("Failed to run update command npm: npm was not found.")?
+    let name = updater.npm_prefix.as_ref().map_or(updater.executable.as_str(), |_| "npm");
+    let executable = if !name.contains(['/', '\\']) {
+        version::tool(&updater.environment, name).ok_or_else(|| format!("Failed to run update command {name}: {name} was not found."))?
     } else {
         PathBuf::from(&updater.executable)
     };
@@ -718,22 +873,33 @@ fn run(request: &Request, updater: &Updater, sharing: &[String], set: &(dyn Fn(V
     let Some(fresh) = fresh.filter(|fresh| fresh.lock_key == updater.lock_key) else {
         return failed("Provider installation changed. Refresh and try again.", None);
     };
-    if request.target_version.is_some() {
-        return failed("This version is no longer recommended or this installer cannot install a specific version. Refresh provider settings.", None);
-    }
+    let target = request.target_version.as_deref();
     let lookup = || latest(&request.dir, &request.driver, Some(&fresh), &fresh.environment, true);
-    let candidate = lookup();
+    let candidate = target.map(str::to_owned).or_else(lookup);
     let rating = version::compatibility(&request.driver, candidate.as_deref());
-    if rating.is_some_and(|rating| rating["status"] == "broken" || rating["status"] == "unsupported") {
-        return failed("The latest provider version is incompatible with this Appz Studio release. Review provider settings.", None);
-    }
+    let command = match target {
+        // Only the release the compatibility policy recommends installs by name.
+        Some(target) => targeted(&fresh, target).filter(|_| {
+            rating.as_ref().is_some_and(|rating| rating["recommendedVersion"] == target && rating["status"] == "supported")
+        }),
+        None => Some(pinned(&fresh, candidate.as_deref())),
+    };
+    let Some(command) = command.filter(|_| {
+        target.is_some() || rating.as_ref().is_none_or(|rating| rating["status"] != "broken" && rating["status"] != "unsupported")
+    }) else {
+        return failed(match target {
+            Some(_) => "This version is no longer recommended or this installer cannot install a specific version. Refresh provider settings.",
+            None => "The latest provider version is incompatible with this Appz Studio release. Review provider settings.",
+        }, None);
+    };
     let current = |fields: &Value, latest: Option<&str>| {
         let advisory = version::advisory(installed_version(fields), latest.map(|version| version::Latest {
             version: Some(version.to_owned()), checked_at: String::new(), install_path: None,
         }).as_ref(), "");
         advisory["status"] == "current"
     };
-    if let Some(fields) = probed(&request.dir, &request.instance)
+    if target.is_none()
+        && let Some(fields) = probed(&request.dir, &request.instance)
         && fields["status"] != "error"
         && current(&fields, lookup().as_deref())
     {
@@ -742,8 +908,8 @@ fn run(request: &Request, updater: &Updater, sharing: &[String], set: &(dyn Fn(V
 
     running("Waiting for running provider work to finish.");
     let output = drain(sharing, || {
-        running(&format!("Running {}", describe(&fresh)));
-        run_updater(&fresh, &|line| running(line))
+        running(&format!("Running {}", describe(&command)));
+        run_updater(&command, &|line| running(line))
     });
     let output = match output {
         Ok(output) => output,
@@ -766,9 +932,10 @@ fn run(request: &Request, updater: &Updater, sharing: &[String], set: &(dyn Fn(V
     let could_not_verify = fields.as_ref().is_none_or(|fields| {
         fields["installed"] != true
             || (fields["status"] == "error" && (fields["auth"]["status"] != "unauthenticated" || installed_version(fields).is_none()))
+            || target.is_some_and(|target| installed_version(fields).map(|version| version.strip_prefix('v').unwrap_or(version)) != Some(target))
     });
     let startup_failure = fields.as_ref().filter(|fields| fields["status"] == "error").and_then(|fields| fields["message"].as_str()).map(str::trim).filter(|message| !message.is_empty());
-    let still_outdated = fields.as_ref().is_some_and(|fields| {
+    let still_outdated = target.is_none() && fields.as_ref().is_some_and(|fields| {
         let advisory = version::advisory(installed_version(fields), latest.as_ref().map(|version| version::Latest {
             version: Some(version.clone()), checked_at: String::new(), install_path: None,
         }).as_ref(), "");

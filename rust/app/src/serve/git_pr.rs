@@ -43,6 +43,8 @@ struct Entry {
     expires: Instant,
     failures: u32,
     loading: bool,
+    /// Git actions seen; a lookup that started before one does not outlive it.
+    actions: u32,
 }
 
 static CACHE: LazyLock<Mutex<HashMap<String, Entry>>> = LazyLock::new(Default::default);
@@ -117,6 +119,7 @@ fn cached(cwd: &Path, lookup: &Lookup, key: &str) -> Found {
         expires: Instant::now(),
         failures: 0,
         loading: false,
+        actions: 0,
     });
     if !entry.loading && entry.expires <= Instant::now() {
         entry.loading = true;
@@ -131,13 +134,33 @@ fn cached(cwd: &Path, lookup: &Lookup, key: &str) -> Found {
     entry.found.clone()
 }
 
+/// A git action ran in `cwd`: the next read asks again. Readers keep the old answer until then.
+pub(super) fn forget(cwd: &str) {
+    let Ok(mut cache) = CACHE.lock() else {
+        return;
+    };
+    let now = Instant::now();
+    for (key, entry) in cache.iter_mut() {
+        if key.split('\0').next() == Some(cwd) {
+            entry.expires = now;
+            entry.actions = entry.actions.wrapping_add(1);
+        }
+    }
+}
+
 /// Looks the pull request up and caches it. A failure keeps what was last known and backs off.
 fn load(cwd: &Path, lookup: &Lookup, key: &str) -> Found {
+    let seen = CACHE
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(key).map(|entry| entry.actions))
+        .unwrap_or(0);
     let read = find(cwd, lookup);
     let Ok(mut cache) = CACHE.lock() else {
         return read.unwrap_or_default();
     };
     let held = cache.remove(key);
+    let actions = held.as_ref().map_or(0, |entry| entry.actions);
     let (found, ttl, failures) = match read {
         Ok(found) => {
             let ttl = if found.pr["state"] == "open" {
@@ -160,9 +183,10 @@ fn load(cwd: &Path, lookup: &Lookup, key: &str) -> Found {
         key.to_owned(),
         Entry {
             found: found.clone(),
-            expires: Instant::now() + ttl,
+            expires: Instant::now() + if actions == seen { ttl } else { Duration::ZERO },
             failures,
             loading: false,
+            actions,
         },
     );
     found
@@ -632,6 +656,25 @@ fn find(cwd: &Path, lookup: &Lookup) -> Result<Found, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_git_action_expires_what_that_folder_holds() {
+        let later = Instant::now() + NO_OPEN_TTL;
+        for key in ["forget/here\0main\0\0", "forget/there\0main\0\0"] {
+            let entry = Entry {
+                found: Found::default(),
+                expires: later,
+                failures: 0,
+                loading: false,
+                actions: 0,
+            };
+            CACHE.lock().unwrap().insert(key.to_owned(), entry);
+        }
+        forget("forget/here");
+        let cache = CACHE.lock().unwrap();
+        assert!(cache["forget/here\0main\0\0"].expires < later);
+        assert_eq!(cache["forget/there\0main\0\0"].expires, later);
+    }
 
     fn node(number: u64, state: &str, updated: &str, repository: &str, cross: bool) -> Candidate {
         let owner = repository.split('/').next().unwrap();

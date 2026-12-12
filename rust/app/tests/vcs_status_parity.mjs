@@ -348,9 +348,6 @@ async function scenario(client) {
 
   git(project, "checkout", "-q", "--detach");
   await record("detached head", () => held(status).local?.refName === null);
-  // Known difference: Node holds the remote half at null until its next remote read,
-  // Rust answers with the detached head's at once.
-  delete answers.at(-1).status.remote;
 
   if (liveRepository) {
     git(project, "remote", "set-url", "origin", `https://github.com/${liveRepository}.git`);

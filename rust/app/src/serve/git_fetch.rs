@@ -1,12 +1,15 @@
 //! The background fetch behind a full VCS status subscription, and the refs counter a client
 //! reloads its branch list on.
 
-use super::git_vcs::{git_cmd, refs_digest};
+use super::{
+    auth::Authority,
+    git_vcs::{git_cmd, refs_digest, vcs_refresh_status},
+};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
 
@@ -59,20 +62,42 @@ pub(super) fn polls(common: &Path) -> u64 {
         .map_or(0, |repository| repository.polls)
 }
 
-/// Fetches the current branch's upstream when one is due. Cheap enough for every socket tick.
-pub(super) fn tick(common: &Path, cwd: &Path, settings_dir: &Path) {
-    {
+/// Fetches the current branch's upstream when one is due, and pulls it if the project asks.
+/// Cheap enough for every socket tick.
+pub(super) fn tick(common: &Path, cwd: &Path, authority: &Arc<Authority>) {
+    let first = {
         let mut repositories = repositories();
         let repository = repositories.entry(common.to_owned()).or_default();
         if repository.running || repository.next.is_some_and(|next| next > Instant::now()) {
             return;
         }
         repository.running = true;
-    }
-    let (common, cwd, settings_dir) = (common.to_owned(), cwd.to_owned(), settings_dir.to_owned());
+        repository.next.is_none()
+    };
+    let (common, cwd, authority) = (common.to_owned(), cwd.to_owned(), authority.clone());
     std::thread::spawn(move || {
-        let interval = interval(&super::limit_sources::settings(&settings_dir));
+        let settings = super::limit_sources::settings(authority.dir());
+        let interval = interval(&settings);
+        // Like Node, the first read always runs; later ones only while a client is looking.
+        // Node also pauses on host power, which this server does not read.
+        let (performance, pause_low_power) = client_rules(&settings);
+        let folder = cwd.to_string_lossy();
+        if !first
+            && !authority
+                .activity
+                .watches_status(&folder, performance, pause_low_power)
+        {
+            let mut repositories = repositories();
+            let repository = repositories.entry(common).or_default();
+            repository.running = false;
+            repository.next = Some(Instant::now() + interval.max(MIN_INTERVAL));
+            return;
+        }
         let fetched = (!interval.is_zero()).then(|| fetch(&cwd)).flatten();
+        if fetched == Some(true) && authority.auto_pull(&folder, &settings) && pull(&cwd) {
+            authority.git_refs.invalidate();
+            super::git_pr::forget(&folder);
+        }
         let mut repositories = repositories();
         let repository = repositories.entry(common).or_default();
         repository.running = false;
@@ -96,14 +121,51 @@ pub(super) fn tick(common: &Path, cwd: &Path, settings_dir: &Path) {
     });
 }
 
-/// `automaticGitFetchInterval` as the background activity profile resolves it; zero is off.
-fn interval(settings: &serde_json::Value) -> Duration {
+/// Fast-forwards a clean default branch that is only behind. Whether it moved.
+fn pull(cwd: &Path) -> bool {
+    let Ok(status) = vcs_refresh_status(cwd, false) else {
+        return false;
+    };
+    if status["isDefaultRef"] != true
+        || status["hasWorkingTreeChanges"] != false
+        || status["hasUpstream"] != true
+        || status["aheadCount"] != 0
+        || status["behindCount"].as_u64().unwrap_or(0) == 0
+    {
+        return false;
+    }
+    // No deadline: killing Git mid-checkout would strand a half-updated tree.
+    let pulled = quiet_git(cwd, &["pull", "--quiet", "--ff-only"])
+        .status()
+        .is_ok_and(|status| status.success());
+    if !pulled {
+        eprintln!("Automatic project pull failed");
+    }
+    pulled
+}
+
+fn profile(settings: &serde_json::Value) -> Option<&str> {
     let background = &settings["backgroundActivity"];
-    let profile = match background["profile"].as_str() {
+    match background["profile"].as_str() {
         Some("custom") => background["baseProfile"].as_str(),
         profile => profile,
     }
-    .or_else(|| settings["backgroundActivityProfile"].as_str());
+    .or_else(|| settings["backgroundActivityProfile"].as_str())
+}
+
+/// Whether unfocused clients count, and whether a client saving power is passed over.
+fn client_rules(settings: &serde_json::Value) -> (bool, bool) {
+    let performance = profile(settings) == Some("performance");
+    let pause_low_power = settings["backgroundActivity"]["overrides"]["pauseWhenClientLowPower"]
+        .as_bool()
+        .unwrap_or(!performance);
+    (performance, pause_low_power)
+}
+
+/// `automaticGitFetchInterval` as the background activity profile resolves it; zero is off.
+fn interval(settings: &serde_json::Value) -> Duration {
+    let background = &settings["backgroundActivity"];
+    let profile = profile(settings);
     background["overrides"]["automaticGitFetchInterval"]
         .as_u64()
         .or_else(|| settings["automaticGitFetchInterval"].as_u64())
@@ -113,6 +175,30 @@ fn interval(settings: &serde_json::Value) -> Duration {
             Some("battery-saver") => Duration::ZERO,
             _ => DEFAULT_INTERVAL,
         })
+}
+
+/// Git with nobody there to answer a prompt.
+fn quiet_git(cwd: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new("git");
+    command
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for (key, value) in [
+        ("GCM_INTERACTIVE", "never"),
+        ("GIT_ASKPASS", ""),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("SSH_ASKPASS", ""),
+        ("SSH_ASKPASS_REQUIRE", "never"),
+    ] {
+        command.env(key, value);
+    }
+    for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"] {
+        command.env_remove(key);
+    }
+    command
 }
 
 /// `None` when the branch has no remote upstream, else whether the fetch worked.
@@ -126,28 +212,18 @@ pub(super) fn fetch(cwd: &Path) -> Option<bool> {
     let head = read(&["symbolic-ref", "--quiet", "HEAD"])?;
     let remote = read(&["for-each-ref", "--format=%(upstream:remotename)", &head])
         .filter(|remote| remote != ".")?;
-    let mut command = Command::new("git");
     // No FETCH_HEAD: it is written without a lock, and a user's own `git pull` reads it.
-    command
-        .args(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--"])
-        .arg(remote)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    // Nobody is there to answer a prompt.
-    for (key, value) in [
-        ("GCM_INTERACTIVE", "never"),
-        ("GIT_ASKPASS", ""),
-        ("GIT_TERMINAL_PROMPT", "0"),
-        ("SSH_ASKPASS", ""),
-        ("SSH_ASKPASS_REQUIRE", "never"),
-    ] {
-        command.env(key, value);
-    }
-    for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"] {
-        command.env_remove(key);
-    }
+    let mut command = quiet_git(
+        cwd,
+        &[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--",
+        ],
+    );
+    command.arg(remote);
     let Ok(mut child) = command.spawn() else {
         return Some(false);
     };
@@ -178,5 +254,56 @@ mod tests {
         let custom = json!({"backgroundActivity":{"profile":"custom","baseProfile":"battery-saver",
             "overrides":{"automaticGitFetchInterval":90_000}}});
         assert_eq!(interval(&custom), Duration::from_secs(90));
+    }
+
+    fn git(cwd: &Path, args: &[&str]) -> String {
+        let (code, out, error) = git_cmd(cwd, args).unwrap();
+        assert_eq!(code, 0, "git {args:?}: {error}");
+        out.trim().to_owned()
+    }
+
+    #[test]
+    fn only_a_clean_default_branch_that_is_behind_is_pulled() {
+        let root = tempfile::tempdir().unwrap();
+        let at = |name: &str| root.path().join(name);
+        let commit = |repository: &Path, message: &str| {
+            git(
+                repository,
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.invalid",
+                    "commit",
+                    "-qm",
+                    message,
+                    "--allow-empty",
+                ],
+            );
+        };
+        git(
+            root.path(),
+            &["init", "-q", "--bare", "-b", "main", "origin.git"],
+        );
+        git(root.path(), &["clone", "-q", "origin.git", "theirs"]);
+        commit(&at("theirs"), "first");
+        git(&at("theirs"), &["push", "-q", "origin", "HEAD:main"]);
+        git(root.path(), &["clone", "-q", "origin.git", "mine"]);
+        let mine = at("mine");
+        assert!(!pull(&mine), "nothing to pull");
+        commit(&at("theirs"), "second");
+        git(&at("theirs"), &["push", "-q", "origin", "HEAD:main"]);
+        assert_eq!(fetch(&mine), Some(true));
+        std::fs::write(mine.join("draft"), "x").unwrap();
+        assert!(!pull(&mine), "uncommitted work");
+        std::fs::remove_file(mine.join("draft")).unwrap();
+        git(&mine, &["switch", "-qc", "side", "--track", "origin/main"]);
+        assert!(!pull(&mine), "not the default branch");
+        git(&mine, &["switch", "-q", "main"]);
+        assert!(pull(&mine));
+        assert_eq!(
+            git(&mine, &["rev-parse", "HEAD"]),
+            git(&at("theirs"), &["rev-parse", "HEAD"])
+        );
     }
 }

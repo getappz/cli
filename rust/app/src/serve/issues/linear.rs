@@ -1,6 +1,6 @@
 //! Node's `packages/issue-tracker-linear`: Linear's GraphQL API and the tracker over it. A scope is
 //! a team key (`ENG`) and an issue key its identifier (`ENG-123`).
-use super::{Refusal, Target};
+use super::{Refusal, Target, standalone::Standalone};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -36,7 +36,7 @@ const REACTIONS: [(&str, &str, &str); 8] = [
     ("eyes", "👀", "eyes"),
 ];
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Failure {
     pub reason: &'static str,
     pub detail: String,
@@ -64,13 +64,13 @@ fn not_found() -> Failure {
 
 impl Failure {
     /// Node's `toIssueError`.
-    pub(crate) fn wire(&self, operation: &str) -> Value {
+    pub(crate) fn wire(&self, tracker: &str, operation: &str) -> Value {
         if self.reason == "unauthenticated" {
             return json!({"_tag":"IssueUnavailableError","reason":"unauthenticated",
-                "tracker":TRACKER,"detail":self.detail});
+                "tracker":tracker,"detail":self.detail});
         }
         let mut error = json!({"_tag":"IssueOperationError","operation":operation,
-            "detail":self.detail,"tracker":TRACKER});
+            "detail":self.detail,"tracker":tracker});
         if matches!(self.reason, "not-found" | "rate-limited") {
             error["reason"] = self.reason.into();
         }
@@ -485,6 +485,11 @@ pub(crate) fn probe(api: &Api) -> Result<Value, Failure> {
         "scopes":list_of(&data["teams"]).iter()
             .map(|team| json!({"key":team["key"],"name":team["name"]}))
             .collect::<Vec<_>>()}))
+}
+
+/// The handle listings name the signed-in person by.
+pub(crate) fn viewer(api: &Api) -> Result<String, Failure> {
+    api("T3Viewer", json!({})).map(|data| login(&data["viewer"]).to_owned())
 }
 
 fn viewer_id(api: &Api) -> Option<String> {
@@ -950,17 +955,20 @@ pub(crate) struct Lender {
 /// Reads one issue's detail with a saved account.
 pub(crate) type Read<'a> = dyn Fn(Option<&str>, &str) -> Result<Value, Failure> + 'a;
 
-/// Node's `resolveUrl` for Linear. Team keys repeat across workspaces and each account reaches
-/// one, so the accounts are tried in order and the issue's own URL must name the link's workspace.
+/// Node's `resolveUrl` for a standalone tracker. Keys repeat across workspaces and each account
+/// reaches one, so the accounts are tried in order and the issue's own URL must name the link's
+/// workspace.
 pub(crate) fn resolve_url(
+    kind: Standalone,
     url: &str,
     lenders: &[Lender],
     preferred: &str,
     read: &Read,
 ) -> Result<Target, Refusal> {
     let refused = |detail: String| -> Refusal { ("IssueOperationError", detail) };
-    let (workspace, team, key) =
-        parse_url(url).ok_or_else(|| refused("This is not a recognised issue URL.".into()))?;
+    let (workspace, team, key) = kind
+        .parse_url(url)
+        .ok_or_else(|| refused("This is not a recognised issue URL.".into()))?;
     let exact = |l: &&Lender| l.scope.eq_ignore_ascii_case(&team);
     let mine = |l: &&Lender| l.project_id == preferred;
     let mut ordered: Vec<&Lender> = lenders.iter().filter(exact).collect();
@@ -990,11 +998,12 @@ pub(crate) fn resolve_url(
         }
         match read(lender.account.as_deref(), &key) {
             Ok(found) => {
-                if parse_url(text(&found["url"])).is_some_and(|own| own.0 == workspace) {
+                let own = kind.parse_url(text(&found["url"]));
+                if own.is_some_and(|own| own.0 == workspace) {
                     return Ok(Target {
-                        tracker: TRACKER,
+                        tracker: kind.tracker(),
                         project_id: lender.project_id.clone(),
-                        host: HOST.to_owned(),
+                        host: kind.host().to_owned(),
                         scope: if lender.scope.eq_ignore_ascii_case(&team) {
                             lender.scope.clone()
                         } else {

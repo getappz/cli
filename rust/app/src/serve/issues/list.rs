@@ -1,6 +1,7 @@
 //! `issues.list`: one search per repository or team the live projects track, merged newest first.
 use super::rpc::{actor, capabilities, message, nodes, state, translate, trimmed};
-use super::{Binding, TRACKER, bound, linear, project_bindings, valid_scope};
+use super::standalone::{Api, Failure, Standalone};
+use super::{Binding, TRACKER, bound, project_bindings, valid_scope};
 use crate::serve::pull_requests;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -60,9 +61,9 @@ pub(super) fn handle(dir: &Path, input: &Value) -> Result<Value, Value> {
                 "detail":"The project list could not be read."})
         })?;
     Ok(list(&projects, input, &|binding, query, variables| {
-        if binding.tracker == linear::TRACKER {
-            return linear::api(dir, binding.account.as_deref())(query, variables)
-                .map_err(|error| error.wire("list"));
+        if let Some(kind) = Standalone::of(binding.tracker) {
+            return kind.api(dir, binding.account.as_deref())(query, variables)
+                .map_err(|error| error.wire(kind.tracker(), "list"));
         }
         let host = &binding.host;
         pull_requests::github_token(dir, host)
@@ -88,19 +89,39 @@ fn cursor_key(binding: &Binding) -> String {
     }
 }
 
+/// Runs a standalone adapter over the injected reads, keeping the wire error a read failed
+/// with, which the adapter's own failure type cannot carry.
+fn standalone<T>(
+    kind: Standalone,
+    binding: &Binding,
+    query: &Query,
+    run: impl FnOnce(&Api) -> Result<T, Failure>,
+) -> Result<T, Value> {
+    let refused = std::cell::RefCell::new(None);
+    let api = |operation: &str, variables: Value| {
+        query(binding, operation, variables).map_err(|error| {
+            refused.replace(Some(error));
+            Failure {
+                reason: "failed",
+                detail: String::new(),
+                retry_at: None,
+            }
+        })
+    };
+    run(&api).map_err(|error| {
+        refused
+            .take()
+            .unwrap_or_else(|| error.wire(kind.tracker(), "list"))
+    })
+}
+
 fn viewer_of(binding: &Binding, query: &Query) -> Result<String, Value> {
-    if binding.tracker != linear::TRACKER {
-        let data = query(binding, VIEWER, json!({}))?;
-        return Ok(data["viewer"]["login"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned());
+    if let Some(kind) = Standalone::of(binding.tracker) {
+        return standalone(kind, binding, query, |api| kind.viewer(api));
     }
-    let data = query(binding, "T3Viewer", json!({}))?;
-    Ok(data["viewer"]["displayName"]
+    let data = query(binding, VIEWER, json!({}))?;
+    Ok(data["viewer"]["login"]
         .as_str()
-        .filter(|name| !name.is_empty())
-        .or_else(|| data["viewer"]["id"].as_str())
         .unwrap_or_default()
         .to_owned())
 }
@@ -114,21 +135,10 @@ fn page(
     limit: u64,
     query: &Query,
 ) -> Result<(Vec<Value>, Value), Value> {
-    if binding.tracker == linear::TRACKER {
-        // Keeps the wire error, which the tracker's own failure type cannot carry.
-        let refused = std::cell::RefCell::new(None);
-        let api = |operation: &str, variables: Value| {
-            query(binding, operation, variables).map_err(|error| {
-                refused.replace(Some(error));
-                linear::Failure {
-                    reason: "failed",
-                    detail: String::new(),
-                    retry_at: None,
-                }
-            })
-        };
-        return linear::list(&api, &binding.scope, input, viewer, cursor, limit)
-            .map_err(|error| refused.take().unwrap_or_else(|| error.wire("list")));
+    if let Some(kind) = Standalone::of(binding.tracker) {
+        return standalone(kind, binding, query, |api| {
+            kind.list(api, &binding.scope, input, viewer, cursor, limit)
+        });
     }
     let variables = json!({"q":search(input, &binding.scope, viewer),
         "cursor":cursor,"rows":limit});
@@ -331,11 +341,8 @@ fn list(projects: &[Project], input: &Value, query: &Query) -> Value {
             let detail = details
                 .filter(|_| !usable.contains(host))
                 .and_then(|details| details.first().copied());
-            let capabilities = if *tracker == linear::TRACKER {
-                linear::capabilities()
-            } else {
-                capabilities()
-            };
+            let capabilities =
+                Standalone::of(tracker).map_or_else(capabilities, Standalone::capabilities);
             json!({"tracker":tracker,"host":host,"projectCount":projects.len(),
                 "capabilities":capabilities,"configured":detail.is_none(),"detail":detail})
         })
@@ -369,6 +376,7 @@ const SEARCH: &str = "query($q: String!, $cursor: String, $rows: Int!) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::serve::issues::linear;
 
     fn project(id: &str, scope: &str) -> Project {
         Project {

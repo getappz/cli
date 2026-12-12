@@ -1,15 +1,18 @@
-//! Node's `issue/IssueService.ts` for GitHub and Linear: which repositories and teams a project's
+//! Node's `issue/IssueService.ts` for GitHub, Linear and Jira: which repositories and teams a project's
 //! issues come from, which project reads a given issue, and the reads on it.
 use crate::forge_urls::{self, Forge};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
+use standalone::Standalone;
 use std::collections::HashMap;
 use std::path::Path;
 
+pub(crate) mod jira;
 pub(crate) mod linear;
 mod list;
 pub(crate) mod mcp;
 pub(crate) mod rpc;
+pub(crate) mod standalone;
 mod templates;
 pub(crate) mod trackers;
 
@@ -94,25 +97,28 @@ fn bindings(upstream: Option<&str>, origin: Option<&str>) -> Vec<Binding> {
     std::iter::once(primary).chain(fork).collect()
 }
 
-/// The Linear teams each project is bound to in settings. A binding to a tracker this server has
-/// no adapter for is listed in settings and reads nothing.
+/// The standalone tracker scopes each project is bound to in settings. A binding to a tracker
+/// this server has no adapter for is listed in settings and reads nothing.
 fn bound(db: &Connection) -> rusqlite::Result<HashMap<String, Vec<Binding>>> {
     let mut statement = db.prepare(
-        "SELECT project_id,account_id,scope,additional_scopes FROM issue_tracker_bindings
-         WHERE tracker=?1",
+        "SELECT project_id,account_id,scope,additional_scopes,tracker FROM issue_tracker_bindings",
     )?;
-    let rows = statement.query_map([linear::TRACKER], |row| {
+    let rows = statement.query_map([], |row| {
         let additional: Vec<String> =
             serde_json::from_str(&row.get::<_, String>(3)?).unwrap_or_default();
         let account: Option<String> = row.get(1)?;
+        let kind = Standalone::of(&row.get::<_, String>(4)?);
         let scopes = std::iter::once(row.get::<_, String>(2)?).chain(additional);
-        let teams = scopes.map(|scope| Binding {
-            tracker: linear::TRACKER,
-            host: linear::HOST.to_owned(),
-            scope,
-            account: account.clone(),
+        let bindings = scopes.filter_map(|scope| {
+            let kind = kind?;
+            Some(Binding {
+                tracker: kind.tracker(),
+                host: kind.host().to_owned(),
+                scope,
+                account: account.clone(),
+            })
         });
-        Ok((row.get::<_, String>(0)?, teams.collect()))
+        Ok((row.get::<_, String>(0)?, bindings.collect()))
     })?;
     rows.collect()
 }
@@ -247,14 +253,17 @@ pub(crate) fn resolve(
     let failed = |_| operation("Could not read this environment's projects.");
     if let Some(url) = args["url"].as_str() {
         let projects = projects(db).map_err(failed)?;
-        if linear::parse_url(url).is_none() {
+        let Some(kind) = Standalone::ALL
+            .into_iter()
+            .find(|kind| kind.parse_url(url).is_some())
+        else {
             return resolve_url(url, &projects, project_id);
-        }
+        };
         let lenders: Vec<linear::Lender> = projects
             .iter()
             .flat_map(|(id, all)| {
                 all.iter()
-                    .filter(|b| b.tracker == linear::TRACKER)
+                    .filter(|b| b.tracker == kind.tracker())
                     .map(|b| linear::Lender {
                         project_id: id.clone(),
                         scope: b.scope.clone(),
@@ -262,8 +271,8 @@ pub(crate) fn resolve(
                     })
             })
             .collect();
-        return linear::resolve_url(url, &lenders, project_id, &|account, key| {
-            linear::detail(&linear::api(dir, account), key)
+        return linear::resolve_url(kind, url, &lenders, project_id, &|account, key| {
+            kind.detail(&*kind.api(dir, account), key)
         });
     }
     let key = args["key"].as_str().ok_or_else(|| {
@@ -294,9 +303,9 @@ pub(crate) fn resolve(
 /// Reading the issue proves it exists and names it for the thread's row.
 pub(crate) fn read_metadata(dir: &Path, target: &Target) -> Result<Metadata, Refusal> {
     let missing = || operation(format!("Issue {} was not found.", target.key));
-    if target.tracker == linear::TRACKER {
-        let api = linear::api(dir, target.account.as_deref());
-        let issue = linear::detail(&api, &target.key).map_err(|error| {
+    if let Some(kind) = Standalone::of(target.tracker) {
+        let api = kind.api(dir, target.account.as_deref());
+        let issue = kind.detail(&*api, &target.key).map_err(|error| {
             if error.reason == "unauthenticated" {
                 ("IssueUnavailableError", error.detail)
             } else {

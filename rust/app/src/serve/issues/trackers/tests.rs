@@ -16,6 +16,17 @@ fn linear_api(token: &str, operation: &str, _: Value) -> Result<Value, linear::F
     )
 }
 
+/// Jira as these settings see it: one project, reached with any credential that names a site.
+fn jira_api(stored: &str, operation: &str) -> Result<Value, linear::Failure> {
+    jira::connected(Ok(stored.to_owned()))("origin", Value::Null).map(|origin| {
+        Ok(match operation {
+            "origin" => origin,
+            "GET /rest/api/3/myself" => json!({"accountId":"1","displayName":"Ada"}),
+            _ => json!({"values":[{"key":"OPS","name":"Operations"}]}),
+        })
+    })
+}
+
 fn environment() -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();
     crate::migrations::startup::standalone(&tmp.path().join("statev2.sqlite"), |_| Ok(())).unwrap();
@@ -23,7 +34,15 @@ fn environment() -> tempfile::TempDir {
 }
 
 fn call(dir: &Path, tag: &str, payload: Value) -> Result<Value, Value> {
-    dispatch(dir, tag, &payload, &linear_api)
+    dispatch(
+        dir,
+        tag,
+        &payload,
+        &|kind, stored, operation, variables| match kind {
+            Standalone::Linear => linear_api(stored, operation, variables),
+            Standalone::Jira => jira_api(stored, operation),
+        },
+    )
 }
 
 fn connect_with(dir: &Path, token: &str, add: bool) -> Result<Value, Value> {
@@ -117,21 +136,42 @@ fn saved_bindings_are_listed_and_removed_only_by_their_account() {
 }
 
 #[test]
+fn jira_needs_its_site_and_email_and_keeps_them_beside_the_token() {
+    let tmp = environment();
+    let dir = tmp.path();
+    let connect = |fields: Value| {
+        let payload = json!({"tracker":"jira","token":"jira-test","fields":fields});
+        call(dir, "issueTrackers.connect", payload)
+    };
+    let missing = connect(json!({"site":"acme"})).unwrap_err();
+    assert_eq!(missing["detail"], "Jira needs its account email too.");
+    let fields = json!({"site":"acme","email":"ada@example.com"});
+    let connected = connect(fields.clone()).unwrap();
+    assert_eq!(connected["account"], "Ada");
+    assert_eq!(connected["workspace"], "acme.atlassian.net");
+    assert_eq!(connected["fields"], fields);
+    let listed = call(dir, "issueTrackers.list", json!({})).unwrap();
+    assert_eq!(listed["trackers"][1]["scopes"][0]["key"], "OPS");
+    assert_eq!(listed["trackers"][1]["fields"], fields);
+    assert_eq!(listed["trackers"][0]["connected"], false);
+}
+
+#[test]
 fn a_tracker_without_an_adapter_is_refused() {
     let dir = Path::new("unused");
     for (tag, payload) in [
         (
             "issueTrackers.connect",
-            json!({"tracker":"jira","token":"good"}),
+            json!({"tracker":"asana","token":"good"}),
         ),
         (
             "issueTrackers.bindProject",
-            json!({"projectId":"a","binding":{"tracker":"jira","scope":"OPS"}}),
+            json!({"projectId":"a","binding":{"tracker":"asana","scope":"OPS"}}),
         ),
     ] {
         assert!(writes(tag));
         let refused = call(dir, tag, payload).unwrap_err();
         assert_eq!(refused["reason"], "unknown-tracker");
-        assert_eq!(refused["tracker"], "jira");
+        assert_eq!(refused["tracker"], "asana");
     }
 }

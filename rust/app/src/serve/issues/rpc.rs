@@ -1,5 +1,6 @@
 //! The `issues.*` RPCs on GitHub, mapped as Node's `GitHubIssueTracker` maps them.
-use super::{Binding, TRACKER, bindings_of, linear, valid_number, valid_scope};
+use super::standalone::Standalone;
+use super::{Binding, TRACKER, bindings_of, valid_number, valid_scope};
 use crate::serve::pull_requests;
 use serde_json::{Map, Value, json};
 use std::path::Path;
@@ -46,7 +47,7 @@ fn not_found(name: &str) -> Value {
 
 /// What a listing says about a repository or team it could not read.
 pub(super) fn message(error: &Value) -> String {
-    if error["tracker"] == linear::TRACKER
+    if error["tracker"].as_str().and_then(Standalone::of).is_some()
         && let Some(detail) = error["detail"].as_str()
     {
         return detail.to_owned();
@@ -138,9 +139,10 @@ fn load(dir: &Path, project_id: &str) -> Option<Project> {
     })
 }
 
-/// The team a Linear reference is served on, and the account to read it with. A project bound to
-/// no team still serves it with the first account.
-fn serve_linear(
+/// The scope a standalone reference is served on, and the account to read it with. A project
+/// bound to none still serves it with the first account.
+fn serve_standalone(
+    kind: Standalone,
     project: Option<Project>,
     input: &Value,
 ) -> Result<(Served, Option<String>), Value> {
@@ -148,7 +150,7 @@ fn serve_linear(
     let project = project.ok_or_else(unsupported)?;
     if input["host"]
         .as_str()
-        .is_some_and(|host| host.trim().to_lowercase() != linear::HOST)
+        .is_some_and(|host| host.trim().to_lowercase() != kind.host())
     {
         return Err(unsupported());
     }
@@ -160,14 +162,14 @@ fn serve_linear(
     let mut teams = project
         .bindings
         .iter()
-        .filter(|b| b.tracker == linear::TRACKER);
+        .filter(|b| b.tracker == kind.tracker());
     let own = teams.clone().find(|b| b.scope.eq_ignore_ascii_case(&scope));
     let first = teams.next();
     let account = own.or(first).and_then(|b| b.account.clone());
     let served = Served {
         project_id: input["projectId"].as_str().unwrap_or_default().to_owned(),
         title: project.title,
-        host: linear::HOST.to_owned(),
+        host: kind.host().to_owned(),
         scope,
         writable: own.is_some() || first.is_none(),
     };
@@ -183,7 +185,12 @@ fn read_only(name: &str) -> Value {
 }
 
 /// The checks Node's `IssueService` makes before a write reaches any tracker.
-fn linear_refusal(name: &str, served: &Served, input: &Value) -> Option<Value> {
+fn standalone_refusal(
+    kind: Standalone,
+    name: &str,
+    served: &Served,
+    input: &Value,
+) -> Option<Value> {
     if writes(&format!("issues.{name}")) && !served.writable {
         return Some(read_only(name));
     }
@@ -193,7 +200,7 @@ fn linear_refusal(name: &str, served: &Served, input: &Value) -> Option<Value> {
         .all(|key| input[*key].is_null());
     let detail = match name {
         "comment" if blank => "A comment needs some text.",
-        "comment" if input["audience"] == "internal" => {
+        "comment" if input["audience"] == "internal" && kind == Standalone::Linear => {
             "This tracker does not support internal notes."
         }
         "update" if unchanged => "Nothing to change.",
@@ -203,15 +210,15 @@ fn linear_refusal(name: &str, served: &Served, input: &Value) -> Option<Value> {
 }
 
 /// The project an answer was read through, as every detail names it.
-fn addressed(mut detail: Value, served: &Served) -> Value {
+fn addressed(kind: Standalone, mut detail: Value, served: &Served) -> Value {
     for (key, value) in [
-        ("tracker", linear::TRACKER.into()),
+        ("tracker", kind.tracker().into()),
         ("host", served.host.clone().into()),
         ("scope", served.scope.clone().into()),
         ("projectId", served.project_id.clone().into()),
         ("projectTitle", served.title.clone().into()),
         ("writable", served.writable.into()),
-        ("capabilities", linear::capabilities()),
+        ("capabilities", kind.capabilities()),
     ] {
         detail[key] = value;
     }
@@ -230,16 +237,18 @@ pub(crate) fn handle(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Va
         return super::list::handle(dir, payload);
     }
     let name = tag.strip_prefix("issues.").unwrap_or(tag);
-    if payload["tracker"] == linear::TRACKER {
+    if let Some(kind) = payload["tracker"].as_str().and_then(Standalone::of) {
         let project = load(dir, payload["projectId"].as_str().unwrap_or_default());
-        let (served, account) = serve_linear(project, payload)?;
-        if let Some(refused) = linear_refusal(name, &served, payload) {
+        let (served, account) = serve_standalone(kind, project, payload)?;
+        if let Some(refused) = standalone_refusal(kind, name, &served, payload) {
             return Err(refused);
         }
-        let api = linear::api(dir, account.as_deref());
-        let answer = linear::run(name, &served.scope, payload, &api).map_err(|e| e.wire(name))?;
+        let api = kind.api(dir, account.as_deref());
+        let answer = kind
+            .run(name, &served.scope, payload, &*api)
+            .map_err(|e| e.wire(kind.tracker(), name))?;
         return Ok(if name == "detail" {
-            addressed(answer, &served)
+            addressed(kind, answer, &served)
         } else {
             answer
         });

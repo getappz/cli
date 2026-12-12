@@ -1,4 +1,5 @@
 use super::*;
+use crate::serve::issues::standalone::Standalone;
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Read, Write};
 
@@ -237,11 +238,11 @@ fn a_url_is_read_with_the_account_whose_workspace_it_names() {
         let workspace = if account.is_some() { "acme" } else { "other" };
         Ok(json!({"url":format!("https://linear.app/{workspace}/issue/{key}")}))
     };
-    let target = resolve_url(url, &lenders, "", &read).unwrap();
+    let target = resolve_url(Standalone::Linear, url, &lenders, "", &read).unwrap();
     assert_eq!(
         (target.project_id.as_str(), target.account.as_deref()),
         ("b", Some("2"))
     );
-    assert!(resolve_url(url, &lenders[..1], "", &read).is_err());
-    assert!(resolve_url(url, &[], "", &read).is_err());
+    assert!(resolve_url(Standalone::Linear, url, &lenders[..1], "", &read).is_err());
+    assert!(resolve_url(Standalone::Linear, url, &[], "", &read).is_err());
 }

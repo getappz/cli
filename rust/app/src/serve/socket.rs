@@ -1526,6 +1526,28 @@ async fn process(
                         .ok()
                         .flatten();
                     exit(id, result)
+                } else if let Some(tag @ ("projects.ensureScratch" | "projects.createNew")) =
+                    input["tag"].as_str()
+                {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let tag = tag.to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, OPERATE_SCOPE) {
+                            return scope_denied(&request_id, OPERATE_SCOPE);
+                        }
+                        match super::managed_projects::handle(a.dir(), &tag, &payload) {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(message) => failure(
+                                &request_id,
+                                json!({"_tag":"OrchestrationDispatchCommandError","message":message}),
+                            ),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
                 } else if let Some(tag) = input["tag"]
                     .as_str()
                     .filter(|t| matches!(*t, "peerLinks.list" | "peerLinks.link" | "peerLinks.unlink"))

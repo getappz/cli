@@ -358,6 +358,8 @@ mod tests {
             driver(&settings(dir).unwrap(), "custom-claude").unwrap().1,
             binary
         );
+        // A turn waits out whatever holds its folder, such as a worktree removal.
+        let lease = crate::workspace_lease::acquire(dir);
         let mut epoch = worker::settled_epoch();
         workers.activate();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -367,6 +369,9 @@ mod tests {
             })
             .unwrap()
         };
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!(state().0, "running");
+        drop(lease);
         while matches!(state().0.as_str(), "queued" | "running")
             && std::time::Instant::now() < deadline
         {

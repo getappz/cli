@@ -1579,6 +1579,10 @@ mod tests {
         }).unwrap();
         assert_eq!(large_items, 17);
         assert_eq!(completed.text, "Codex response");
+        // The app server idles in the pool after its turn, still running in the folder.
+        let folder = fs::canonicalize(&turn.cwd).unwrap();
+        let live = || crate::workspace_lease::any_live(|cwd| cwd == folder);
+        assert!(live());
         turn.prompt = "fixture malformed".into();
         assert_eq!(
             run(&turn, (&pool, "codex", "fixture", 1), || true, || false, |_| Ok(None), || Ok(None), |_| Ok(())).err().as_deref(),
@@ -1597,6 +1601,8 @@ mod tests {
             "Codex App Server protocol operation 'decode-wire-message' failed."
         );
         fs::remove_file(fixture_mode).unwrap();
+        drop(pool);
+        assert!(!live());
         turn.prompt = "fixture cancellation".into();
         assert!(
             run_exec(&turn, || !dir.path().join("started").exists(), |_| Ok(()))

@@ -3,6 +3,7 @@ use axum::extract::{
     FromRequestParts, WebSocketUpgrade,
     ws::{Message, WebSocket},
 };
+mod guest_share;
 mod provider_auth;
 mod provider_install;
 mod subscriptions;
@@ -33,6 +34,7 @@ pub(super) async fn upgrade(
     config: Arc<Value>,
     lifecycle: lifecycle::Lifecycle,
     codex: Arc<crate::provider_run::CodexPool>,
+    connector: Arc<crate::connect_cli::reachability::ConnectorState>,
     request: Request,
 ) -> Response {
     let deny = rejection(&request);
@@ -103,6 +105,7 @@ pub(super) async fn upgrade(
                 &span,
                 http_sources,
                 codex,
+                connector,
             )
             .await;
             span.set_attribute("http.response.status_code", 101);
@@ -405,6 +408,7 @@ async fn process(
     connection: &Span,
     http_sources: bool,
     codex: Arc<crate::provider_run::CodexPool>,
+    connector: Arc<crate::connect_cli::reachability::ConnectorState>,
 ) {
     let activity = authority.activity.connect();
     let mut pending: Option<Pending> = None;
@@ -1553,6 +1557,17 @@ async fn process(
                             Some(Err(error)) => failure(&request_id, error),
                             None => exit(&request_id, None),
                         }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "guestShare.create" && input["payload"].is_object() {
+                    let host = connector.hostname().await;
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        guest_share::create(&a, &session, &request_id, &payload, host.as_deref())
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))

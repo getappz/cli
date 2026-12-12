@@ -226,7 +226,7 @@ fn parse_port(text: &str) -> Result<u16> {
 
 struct Ready {
     connect_dir: PathBuf,
-    connector: crate::connect_cli::reachability::ConnectorState,
+    connector: Arc<crate::connect_cli::reachability::ConnectorState>,
     descriptor: Value,
     session: Value,
     rpc_config: Arc<Value>,
@@ -929,6 +929,7 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
                 ready.rpc_config.clone(),
                 ready.lifecycle.clone(),
                 codex.clone(),
+                ready.connector.clone(),
                 request,
             )
             .await;

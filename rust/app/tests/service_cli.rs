@@ -1000,14 +1000,19 @@ setInterval(() => {}, 1000);
     fs::write(&selection, state.to_string()).unwrap();
     let record = f.base.join("userdata/server-runtime.json");
     let mut launcher = launch(&f);
-    await_launch_within(&f, &mut launcher, Duration::from_secs(60), || record.is_file());
+    // writeFileSync creates the record before it writes it, so wait for the contents.
+    await_launch_within(&f, &mut launcher, Duration::from_secs(60), || {
+        fs::read_to_string(&record).is_ok_and(|text| !text.is_empty())
+    });
     assert_eq!(fs::read_to_string(&record).unwrap(), "pending");
     drop(launcher);
     fs::remove_file(&record).unwrap();
     fs::remove_file(&companion).unwrap();
 
     let mut restarted = launch(&f);
-    await_launch_within(&f, &mut restarted, Duration::from_secs(60), || record.is_file());
+    await_launch_within(&f, &mut restarted, Duration::from_secs(60), || {
+        fs::read_to_string(&record).is_ok_and(|text| !text.is_empty())
+    });
     assert_eq!(fs::read_to_string(&record).unwrap(), "committed");
     drop(restarted);
     fs::remove_file(&record).unwrap();

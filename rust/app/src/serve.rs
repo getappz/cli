@@ -1348,9 +1348,10 @@ async fn run(config: Config) -> Result<()> {
         codex: provider_workers.as_ref().map(|workers| workers.codex.clone()),
         preview,
     };
+    shared.set(ready).map_err(|_| "Server ready twice")?;
+    // Clients take the runtime file as the sign that requests are served.
     tmp.persist(&state)?;
     let _published = Published(state);
-    shared.set(ready).map_err(|_| "Server ready twice")?;
     if staged {
         let (accepted, wait_for_http) = tokio::sync::oneshot::channel();
         if allow_http.send(accepted).is_err() {

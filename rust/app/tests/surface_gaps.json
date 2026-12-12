@@ -392,7 +392,6 @@
       "t3_mcp_server_update",
       "t3_mcp_servers_read",
       "t3_pending_request",
-      "t3_preview_list",
       "t3_project_clone",
       "t3_project_create",
       "t3_project_delete",

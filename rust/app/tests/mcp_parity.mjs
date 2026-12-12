@@ -90,7 +90,12 @@ async function withServer(native, run) {
         credential: native
           ? NodeChildProcess.execFileSync(
               native,
-              ["pair", "--base-dir", home, "--scope", read, "--scope", operate],
+              [
+                "pair",
+                "--base-dir",
+                home,
+                ...[read, operate, "preview:operate"].flatMap((s) => ["--scope", s]),
+              ],
               { cwd: root, env, encoding: "utf8", timeout: 30_000, windowsHide: true },
             ).match(/^Token: (\S+)/m)[1]
           : devCredential,

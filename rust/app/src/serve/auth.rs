@@ -662,6 +662,31 @@ impl Authority {
     pub(crate) fn close_idle_terminals(&self, thread: &str) {
         self.terminals.close_on_settle(thread);
     }
+    pub(crate) fn preview_tabs(&self, thread: &str) -> Value {
+        self.previews
+            .call("preview.list", &json!({"threadId":thread}))
+            .unwrap_or_default()
+    }
+    pub(crate) fn close_preview_tab(&self, thread: &str, tab: &str) {
+        self.previews.close(thread, Some(tab));
+    }
+    /// The thread's `enableAgentBrowserAccess`; its project's override wins.
+    pub(crate) fn agent_browser_access(&self, thread: &str) -> std::result::Result<bool, String> {
+        let settings = super::rpc_config::effective_saved_settings(self.dir());
+        let project: Option<String> = db(&self.path)
+            .map_err(|e| e.to_string())?
+            .query_row(
+                "SELECT project_id FROM orchestration_v2_projection_threads WHERE thread_id=?1",
+                [thread],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let key = "enableAgentBrowserAccess";
+        let overridden = project
+            .and_then(|project| settings["projectSettingsOverrides"][project][key].as_bool());
+        Ok(overridden.or_else(|| settings[key].as_bool()).unwrap_or(true))
+    }
     pub fn redeem(
         &self,
         code: &str,

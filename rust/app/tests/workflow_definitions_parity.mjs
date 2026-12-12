@@ -194,12 +194,6 @@ try {
     NodeAssert.default.equal(exit._tag, "Success", `${tag}: ${JSON.stringify(exit)}`);
     return exit.value ?? null;
   };
-  const failed = async (tag, payload) => {
-    const exit = await rpc(tag, payload);
-    NodeAssert.default.equal(exit._tag, "Failure", `${tag}: ${JSON.stringify(exit)}`);
-    NodeAssert.default.equal(exit.cause[0]._tag, "Fail", `${tag}: ${JSON.stringify(exit)}`);
-    return exit.cause[0].error;
-  };
 
   const results = {};
   const loadBy = Date.now() + 60_000;

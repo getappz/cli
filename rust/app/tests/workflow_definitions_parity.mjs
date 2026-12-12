@@ -46,7 +46,9 @@ const original = NodePath.resolve(
   process.env.T3_CLI_PARITY_ORIGINAL ??
     NodeURL.fileURLToPath(new URL("../../../apps/server/src/bin.ts", import.meta.url)),
 );
-const base = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-workflow-definitions-parity-"));
+const base = await NodeFSP.mkdtemp(
+  NodePath.join(NodeOS.tmpdir(), "t3-workflow-definitions-parity-"),
+);
 const reservation = NodeNet.createServer().listen(0, "127.0.0.1");
 await NodeEvents.once(reservation, "listening");
 const { port } = reservation.address();
@@ -58,7 +60,10 @@ const workflow = (name) =>
   `export default T3.workflow("${name}", { version: 1, payload: Schema.Struct({}), returns: Schema.Number }, Effect.fn(function* () { return 1; }));\n`;
 await NodeFSP.mkdir(NodePath.join(base, "userdata"), { recursive: true });
 await NodeFSP.mkdir(definitions);
-await NodeFSP.writeFile(NodePath.join(base, "userdata", "settings.json"), JSON.stringify({ workflowsEnabled: true }));
+await NodeFSP.writeFile(
+  NodePath.join(base, "userdata", "settings.json"),
+  JSON.stringify({ workflowsEnabled: true }),
+);
 await NodeFSP.writeFile(NodePath.join(definitions, "first.ts"), workflow("first"));
 await NodeFSP.writeFile(NodePath.join(definitions, "Bad Name.ts"), workflow("ignored"));
 let credential = "preview-parity-fixture-credential-0000";
@@ -196,20 +201,31 @@ try {
     return exit.cause[0].error;
   };
 
-
   const results = {};
   const loadBy = Date.now() + 60_000;
   while (true) {
     results.loaded = await ok("workflows.getDefinition", {});
     if (JSON.stringify(results.loaded.files?.[0]?.workflows) === '["first@1"]') break;
-    NodeAssert.default.ok(Date.now() < loadBy, `definitions did not load: ${JSON.stringify(results.loaded)}`);
+    NodeAssert.default.ok(
+      Date.now() < loadBy,
+      `definitions did not load: ${JSON.stringify(results.loaded)}`,
+    );
     await NodeTimersPromises.setTimeout(200);
   }
   results.outside = await ok("workflows.saveDefinition", { name: "../x.ts", source: "" });
-  results.broken = await ok("workflows.saveDefinition", { name: "second.ts", source: "export default nope(;" });
-  results.clash = await ok("workflows.saveDefinition", { name: "second.ts", source: workflow("first") });
+  results.broken = await ok("workflows.saveDefinition", {
+    name: "second.ts",
+    source: "export default nope(;",
+  });
+  results.clash = await ok("workflows.saveDefinition", {
+    name: "second.ts",
+    source: workflow("first"),
+  });
   results.leftovers = (await NodeFSP.readdir(definitions)).sort();
-  results.saved = await ok("workflows.saveDefinition", { name: "second.ts", source: workflow("second") });
+  results.saved = await ok("workflows.saveDefinition", {
+    name: "second.ts",
+    source: workflow("second"),
+  });
   results.afterSave = await ok("workflows.getDefinition", {});
   results.removed = await ok("workflows.deleteDefinition", { name: "second.ts" });
   results.removedAgain = await rpc("workflows.deleteDefinition", { name: "second.ts" });

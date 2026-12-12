@@ -78,8 +78,8 @@ fn read_branch(cwd: &Path) -> Value {
 }
 
 /// Splits one status read into the stream's local and remote halves.
-fn read_status(cwd: &Path) -> Result<(Value, Value), Value> {
-    let mut local = git_vcs::vcs_refresh_status(cwd, "")?;
+fn read_status(cwd: &Path, with_changes: bool) -> Result<(Value, Value), Value> {
+    let mut local = git_vcs::vcs_refresh_status(cwd, with_changes)?;
     let mut remote = serde_json::Map::new();
     if let Some(status) = local.as_object_mut() {
         for key in [
@@ -218,16 +218,16 @@ pub(super) async fn update(
             }
             watch.seen = Some(stamp);
             let (authority, sid) = (authority.clone(), sid.to_owned());
-            let (cwd, branch_only) = (watch.cwd.clone(), watch.include_remote.is_none());
+            let (cwd, include_remote) = (watch.cwd.clone(), watch.include_remote);
             // Off the socket loop: a large repository takes a while to read.
             watch.reading = Some(tokio::task::spawn_blocking(move || {
                 if !authority.has_scope(&sid, READ_SCOPE) {
                     return Err(None);
                 }
-                if branch_only {
-                    Ok((read_branch(&cwd), Value::Null))
-                } else {
-                    read_status(&cwd).map_err(Some)
+                match include_remote {
+                    None => Ok((read_branch(&cwd), Value::Null)),
+                    // Like Node, only a full subscriber gets the branch's change totals.
+                    Some(full) => read_status(&cwd, full).map_err(Some),
                 }
             }));
         }

@@ -1,3 +1,4 @@
+use super::git_branch;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use std::{
@@ -26,6 +27,16 @@ pub(super) fn git_cmd_input(
     args: &[&str],
     input: Option<&[u8]>,
 ) -> std::result::Result<(i32, String, String), String> {
+    git_cmd_env(cwd, args, input, None)
+}
+
+/// `index` replaces the repository's index for this command.
+pub(super) fn git_cmd_env(
+    cwd: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+    index: Option<&Path>,
+) -> std::result::Result<(i32, String, String), String> {
     // A file, so that a large input cannot deadlock against the output pipes.
     let input = match input {
         None => Stdio::null(),
@@ -46,6 +57,9 @@ pub(super) fn git_cmd_input(
         .env("GIT_TERMINAL_PROMPT", "0");
     for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"] {
         cmd.env_remove(key);
+    }
+    if let Some(index) = index {
+        cmd.env("GIT_INDEX_FILE", index);
     }
     let mut child = cmd
         .spawn()
@@ -168,51 +182,16 @@ fn default_branch(cwd: &Path) -> Option<String> {
     None
 }
 
-/// Commits on `branch` since the base it was most likely cut from: the one T3 or
-/// `gh` recorded for it, else the default branch.
+/// Commits on `branch` since the base it was most likely cut from.
 fn ahead_of_base(cwd: &Path, branch: &str) -> u64 {
-    let output = |args: &[&str]| {
-        git_cmd(cwd, args)
-            .ok()
-            .filter(|(code, _, _)| *code == 0)
-            .map(|(_, out, _)| out.trim().to_owned())
-    };
-    let config = |key: &str| {
-        output(&["config", "--get", &format!("branch.{branch}.{key}")]).unwrap_or_default()
-    };
-    let exists = |name: &str| output(&["show-ref", "--verify", "--quiet", name]).is_some();
-    let recorded = config("t3-merge-base-ref");
-    let base = Some(recorded)
-        .filter(|name| name.starts_with("refs/") && exists(name))
-        .or_else(|| {
-            [
-                config("gh-merge-base"),
-                default_branch(cwd).unwrap_or_default(),
-                "main".to_owned(),
-                "master".to_owned(),
-            ]
-            .iter()
-            .map(|name| name.strip_prefix("origin/").unwrap_or(name))
-            .filter(|name| !name.is_empty() && *name != branch)
-            .find_map(|name| {
-                [
-                    format!("refs/remotes/origin/{name}"),
-                    format!("refs/heads/{name}"),
-                ]
-                .into_iter()
-                .find(|name| exists(name))
-            })
-        });
-    base.and_then(|base| {
-        output(&[
-            "rev-list",
-            "--count",
-            "--end-of-options",
-            &format!("{base}..HEAD"),
-        ])
-    })
-    .and_then(|count| count.parse().ok())
-    .unwrap_or(0)
+    git_branch::base(cwd, branch, false)
+        .and_then(|base| {
+            let range = format!("{}..HEAD", base.reference);
+            git_cmd(cwd, &["rev-list", "--count", "--end-of-options", &range]).ok()
+        })
+        .filter(|(code, _, _)| *code == 0)
+        .and_then(|(_, out, _)| out.trim().parse().ok())
+        .unwrap_or(0)
 }
 
 fn has_primary_remote(cwd: &Path) -> bool {
@@ -257,7 +236,7 @@ pub(super) fn handle(
     match tag {
         "vcs.init" => vcs_init(cwd, cwd_str),
         "vcs.refreshBranch" => Ok(Value::Null),
-        "vcs.refreshStatus" => vcs_refresh_status(cwd, cwd_str),
+        "vcs.refreshStatus" => vcs_refresh_status(cwd, true),
         "vcs.listRefs" => vcs_list_refs(cwd, payload, ref_cache),
         "vcs.createRef" => vcs_create_ref(cwd, cwd_str, payload),
         "vcs.switchRef" => vcs_switch_ref(cwd, cwd_str, payload),
@@ -292,7 +271,8 @@ fn vcs_init(cwd: &Path, cwd_str: &str) -> std::result::Result<Value, Value> {
     Ok(Value::Null)
 }
 
-pub(super) fn vcs_refresh_status(cwd: &Path, _cwd_str: &str) -> std::result::Result<Value, Value> {
+/// `with_changes` adds the branch's totals since its base, which costs more Git processes.
+pub(super) fn vcs_refresh_status(cwd: &Path, with_changes: bool) -> std::result::Result<Value, Value> {
     // No optional locks: rewriting the index would look like a change to a status stream.
     let Ok((0, status_out, _)) = git_cmd(
         cwd,
@@ -399,6 +379,10 @@ pub(super) fn vcs_refresh_status(cwd: &Path, _cwd_str: &str) -> std::result::Res
         files.push(json!({ "path": path, "insertions": ins, "deletions": del }));
     }
     let has_changes = !files.is_empty();
+    let branch_changes = root
+        .as_deref()
+        .filter(|_| with_changes)
+        .and_then(|root| git_branch::changes(Path::new(root), branch.as_deref()));
 
     let mut working_tree = json!({
         "files": files,
@@ -409,7 +393,7 @@ pub(super) fn vcs_refresh_status(cwd: &Path, _cwd_str: &str) -> std::result::Res
         working_tree["rootPath"] = json!(r);
     }
 
-    Ok(json!({
+    let mut status = json!({
         "isRepo": true,
         "hasPrimaryRemote": has_remote,
         "isDefaultRef": is_default,
@@ -421,7 +405,11 @@ pub(super) fn vcs_refresh_status(cwd: &Path, _cwd_str: &str) -> std::result::Res
         "behindCount": behind,
         "aheadOfDefaultCount": ahead_of_default,
         "pr": null
-    }))
+    });
+    if let Some(changes) = branch_changes {
+        status["branchChanges"] = changes;
+    }
+    Ok(status)
 }
 
 pub(crate) fn loose_head_stamp(git: &Path) -> Option<(String, Option<String>)> {

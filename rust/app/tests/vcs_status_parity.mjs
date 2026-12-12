@@ -210,7 +210,7 @@ async function settled(stream, done, label) {
 }
 
 // Fields Node adds that Rust does not report yet.
-const extra = ["sourceControlProvider", "branchChanges", "pr", "refsRevision"];
+const extra = ["sourceControlProvider", "pr", "refsRevision", "refsDigest"];
 
 function tidy(half) {
   if (half === null) return null;
@@ -274,16 +274,40 @@ async function scenario(client) {
     switchRef: true,
   });
   NodeAssert.equal(created._tag, "Success", JSON.stringify(created));
-  await record("switch through the server", () => held(status).local?.refName === "feature");
+  await record(
+    "switch through the server",
+    () => held(status).local?.refName === "feature" && held(status).remote !== null,
+  );
 
   git(project, "commit", "-qam", "second");
-  await record("commit outside the server", () => branch.values.at(-1)?.refName === "feature");
+  await record("commit outside the server", () => held(status).remote?.aheadCount === 1);
 
   git(project, "switch", "-q", "main");
-  await record("switch outside the server", () => held(status).local?.refName === "main");
+  await record(
+    "switch outside the server",
+    () => held(status).local?.refName === "main" && held(status).remote !== null,
+  );
+
+  // Committed, staged, modified and untracked lines since the branch left main.
+  git(project, "switch", "-q", "feature");
+  await NodeFSP.writeFile(NodePath.join(project, "a.txt"), "one\nthree\nfour\n");
+  await NodeFSP.writeFile(NodePath.join(project, "new.txt"), "a\nb\n");
+  await client.call("vcs.refreshStatus", { cwd: project });
+  await record("branch totals", () => held(status).local?.branchChanges?.insertions === 4);
+
+  git(project, "config", "branch.feature.t3-merge-base", "feature");
+  git(project, "add", "-A");
+  git(project, "commit", "-qm", "third");
+  const refreshed = await client.call("vcs.refreshStatus", { cwd: project });
+  answers.push({ step: "refresh answer", status: tidy(refreshed.value) });
+  await record("committed totals", () => held(status).local?.hasWorkingTreeChanges === false);
+  git(project, "switch", "-q", "main");
 
   git(project, "checkout", "-q", "--detach");
   await record("detached head", () => held(status).local?.refName === null);
+  // Known difference: Node holds the remote half at null until its next remote read,
+  // Rust answers with the detached head's at once.
+  delete answers.at(-1).status.remote;
 
   return answers;
 }

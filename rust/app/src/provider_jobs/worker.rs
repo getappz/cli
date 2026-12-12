@@ -85,6 +85,7 @@ fn wait_for_work(stop: &AtomicBool, seen_epoch: &mut u64, until: Instant) {
 pub(super) const REBASE_ABORT_NOTICE: &str = "The rebase ended without integrating the fetched base. The pending turn was stopped. Any remaining messages are held until you resume the queue.";
 
 const SCHEMA:&str="
+ CREATE TABLE IF NOT EXISTS native_title_jobs(request_id TEXT PRIMARY KEY,thread_id TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS native_provider_threads(thread_id TEXT PRIMARY KEY,native_session TEXT);
  CREATE TABLE IF NOT EXISTS native_provider_owner(thread_id TEXT PRIMARY KEY,instance TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS native_provider_context(thread_id TEXT PRIMARY KEY,session TEXT NOT NULL,tokens INTEGER NOT NULL);
@@ -202,6 +203,7 @@ pub(crate) fn prepare(
                 let (completed, completion_events) = std::sync::mpsc::channel();
                 let mut compactions = idle_compaction::Timers::default();
                 let mut turns: Vec<thread::JoinHandle<()>> = Vec::new();
+                let mut titles = Vec::new();
                 let mut load_gate = crate::auto_router::LoadGate::with_dispatch_cooldown(
                     Duration::from_secs(45),
                     Duration::from_secs(3),
@@ -224,6 +226,7 @@ pub(crate) fn prepare(
                         compactions.insert(timer);
                     }
                     turns.retain(|turn| !turn.is_finished());
+                    start_title_regenerations(&dir, &stop, &mut titles);
                     ACTIVE_TURNS.store(turns.len(), Ordering::Release);
                     let resources = crate::auto_router::SystemResources::sample(turns.len());
                     let allowed = load_gate.can_dispatch(&resources, Instant::now());
@@ -281,6 +284,9 @@ pub(crate) fn prepare(
                 LOAD_GATED.store(false, Ordering::Release);
                 for turn in turns {
                     let _ = turn.join();
+                }
+                for (_, title) in titles {
+                    let _ = title.join();
                 }
             })
             .map_err(|e| e.to_string())?,
@@ -427,6 +433,9 @@ fn run_turn(
     completed: &std::sync::mpsc::Sender<idle_compaction::Timer>,
 ) {
     const MAX_FAILOVERS: usize = 2;
+    if let Err(error) = checkpoint::capture_baseline(dir, rid) {
+        eprintln!("Could not capture checkpoint baseline for {rid}: {error}");
+    }
     let mut result = execute(dir, rid, tid, stop, preview, codex);
     for _ in 0..MAX_FAILOVERS {
         let Err(ref err) = result else { break };
@@ -541,6 +550,38 @@ fn check_rebases(dir: &Path) -> Result<()> {
         tx.commit()?;
     }
     Ok(())
+}
+
+/// Starts waiting title regenerations, one per thread and a few at once. They run no turn, so the
+/// load gate does not hold them.
+fn start_title_regenerations(
+    dir: &Path,
+    stop: &Arc<AtomicBool>,
+    running: &mut Vec<(String, thread::JoinHandle<()>)>,
+) {
+    running.retain(|(_, title)| !title.is_finished());
+    let Ok(waiting) = title::regeneration::pending(dir) else {
+        return;
+    };
+    for (rid, tid) in waiting {
+        if running.len() >= 4 {
+            break;
+        }
+        if running.iter().any(|(thread, _)| *thread == tid) {
+            continue;
+        }
+        let (dir, stop, thread_id) = (dir.to_owned(), stop.clone(), tid.clone());
+        let spawned = thread::Builder::new()
+            .name("t3-title".into())
+            .spawn(move || {
+                if let Err(error) = title::regeneration::run(&dir, &thread_id, &rid, &stop) {
+                    eprintln!("Could not regenerate the title for {thread_id}: {error}");
+                }
+            });
+        if let Ok(spawned) = spawned {
+            running.push((tid, spawned));
+        }
+    }
 }
 
 fn take(dir: &Path) -> Result<Option<(String, String, bool)>> {

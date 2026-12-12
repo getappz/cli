@@ -120,6 +120,18 @@ fn parse(href: &str) -> Option<Citation> {
     valid.then_some(citation)
 }
 
+/// Node's `assistantCitationsToPlainText`: each valid quote link becomes its text.
+pub(super) fn plain(prompt: &str) -> String {
+    LINK.replace_all(prompt, |found: &regex::Captures| match parse(&found[1]) {
+        Some(citation) => match citation.comment {
+            Some(comment) => format!("{}\nComment: {comment}", citation.text),
+            None => citation.text,
+        },
+        None => found[0].to_owned(),
+    })
+    .into_owned()
+}
+
 /// The prompt a provider receives for assistant quotes.
 pub(super) fn expand(prompt: &str) -> String {
     let mut entries: Vec<Entry> = Vec::new();

@@ -1,6 +1,7 @@
 //! What the ACP turns of Kiro and fx (`kiro.rs`, `fx.rs`) share: the prompt, the session
 //! updates a prompt streams, and how the agent's own permission requests are answered.
 mod items;
+pub(in super::super) use items::display_text;
 
 use super::super::{Event, Turn};
 use base64::{Engine, engine::general_purpose::STANDARD};

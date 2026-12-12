@@ -76,6 +76,8 @@ jobs:
           [[ "$RUNNER_OS" == Windows ]] && binary=appz-code.exe
           cp "rust/app/target/release/$binary" "$stem/"
           cp -R web-client "$stem/client"
+          # Source maps are a fifth of the download and nothing installed reads them.
+          find "$stem/client" -name '*.map' -delete
           "$stem/$binary" --version
           if [[ "$RUNNER_OS" == Windows ]]; then
             7z a -tzip "release/$stem.zip" "$stem" >/dev/null

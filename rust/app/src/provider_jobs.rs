@@ -17,6 +17,8 @@ use std::{
     thread,
     time::Duration,
 };
+mod acp_import;
+pub(crate) use acp_import::{create_imported_thread, native_history_pending, write_native_history};
 pub(crate) mod catalog;
 mod control;
 pub(crate) mod interactive;

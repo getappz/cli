@@ -17,10 +17,7 @@ fn now_iso() -> String {
     DateTime::<Utc>::from(SystemTime::now()).to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-pub(crate) fn git_cmd(
-    cwd: &Path,
-    args: &[&str],
-) -> std::result::Result<(i32, String, String), String> {
+pub(crate) fn git_cmd(cwd: &Path, args: &[&str]) -> std::result::Result<(i32, String, String), String> {
     git_cmd_input(cwd, args, None)
 }
 
@@ -47,12 +44,7 @@ pub(super) fn git_cmd_input(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("GIT_TERMINAL_PROMPT", "0");
-    for key in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-    ] {
+    for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"] {
         cmd.env_remove(key);
     }
     let mut child = cmd
@@ -109,13 +101,7 @@ pub(super) fn git_cmd_input(
     Ok((code, stdout, stderr))
 }
 
-pub(crate) fn git_error(
-    operation: &str,
-    command: &str,
-    cwd: &str,
-    detail: &str,
-    code: Option<i32>,
-) -> Value {
+pub(crate) fn git_error(operation: &str, command: &str, cwd: &str, detail: &str, code: Option<i32>) -> Value {
     let lower = detail.to_ascii_lowercase();
     let reason = if lower.contains("not a git repository") {
         Some("not_a_repository")
@@ -166,26 +152,15 @@ fn current_branch(cwd: &Path) -> Option<String> {
 }
 
 fn default_branch(cwd: &Path) -> Option<String> {
-    if let Ok((0, out, _)) = git_cmd(
-        cwd,
-        &["symbolic-ref", "refs/remotes/origin/HEAD", "--short"],
-    ) {
+    if let Ok((0, out, _)) = git_cmd(cwd, &["symbolic-ref", "refs/remotes/origin/HEAD", "--short"]) {
         let trimmed = out.trim().strip_prefix("origin/").unwrap_or(out.trim());
         if !trimmed.is_empty() {
             return Some(trimmed.to_owned());
         }
     }
     for candidate in ["main", "master"] {
-        if git_cmd(
-            cwd,
-            &[
-                "show-ref",
-                "--verify",
-                "--quiet",
-                &format!("refs/heads/{candidate}"),
-            ],
-        )
-        .is_ok_and(|(c, _, _)| c == 0)
+        if git_cmd(cwd, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{candidate}")])
+            .is_ok_and(|(c, _, _)| c == 0)
         {
             return Some(candidate.to_owned());
         }
@@ -312,13 +287,7 @@ fn vcs_init(cwd: &Path, cwd_str: &str) -> std::result::Result<Value, Value> {
     let (code, _, stderr) = git_cmd(cwd, &["init"])
         .map_err(|e| git_error("vcs.init", "git init", cwd_str, &e, None))?;
     if code != 0 {
-        return Err(git_error(
-            "vcs.init",
-            "git init",
-            cwd_str,
-            &stderr,
-            Some(code),
-        ));
+        return Err(git_error("vcs.init", "git init", cwd_str, &stderr, Some(code)));
     }
     Ok(Value::Null)
 }
@@ -402,8 +371,7 @@ pub(super) fn vcs_refresh_status(cwd: &Path, _cwd_str: &str) -> std::result::Res
     }
 
     if has_tracked_changes {
-        let has_head =
-            git_cmd(cwd, &["rev-parse", "--verify", "HEAD"]).is_ok_and(|(c, _, _)| c == 0);
+        let has_head = git_cmd(cwd, &["rev-parse", "--verify", "HEAD"]).is_ok_and(|(c, _, _)| c == 0);
         let diff_args: &[&str] = if has_head {
             &["--no-optional-locks", "diff", "--numstat", "HEAD"]
         } else {
@@ -412,14 +380,8 @@ pub(super) fn vcs_refresh_status(cwd: &Path, _cwd_str: &str) -> std::result::Res
         if let Ok((0, out, _)) = git_cmd(cwd, diff_args) {
             for line in out.lines() {
                 let mut parts = line.splitn(3, '\t');
-                let ins = parts
-                    .next()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(0);
-                let del = parts
-                    .next()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(0);
+                let ins = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                let del = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
                 if let Some(path) = parts.next() {
                     let entry = files_map.entry(path.to_owned()).or_insert((0, 0));
                     entry.0 += ins;
@@ -560,9 +522,7 @@ impl RefCache {
             if cache.entries.len() >= 64 {
                 cache.entries.pop_front();
             }
-            cache
-                .entries
-                .push_back((cwd.to_owned(), Arc::clone(&snapshot)));
+            cache.entries.push_back((cwd.to_owned(), Arc::clone(&snapshot)));
         }
         Ok(Some(snapshot))
     }
@@ -585,9 +545,7 @@ fn read_refs(cwd: &Path) -> Result<Option<RefSnapshot>, Value> {
     let head_path = git_dir.join("HEAD");
     // Check this again on a hit so an external checkout is visible immediately.
     let head = fs::read(&head_path).ok();
-    let loose_head_target = head
-        .as_deref()
-        .and_then(|head| cached_head_target(&git_dir, head));
+    let loose_head_target = head.as_deref().and_then(|head| cached_head_target(&git_dir, head));
     let is_at_root = Path::new(root.trim_end_matches('\r'))
         .canonicalize()
         .ok()
@@ -769,13 +727,7 @@ fn vcs_list_refs(cwd: &Path, payload: &Value, cache: &RefCache) -> Result<Value,
 fn vcs_create_ref(cwd: &Path, cwd_str: &str, payload: &Value) -> std::result::Result<Value, Value> {
     let ref_name = payload["refName"].as_str().unwrap_or("").trim();
     if ref_name.is_empty() {
-        return Err(git_error(
-            "vcs.createRef",
-            "git branch",
-            cwd_str,
-            "Missing refName",
-            None,
-        ));
+        return Err(git_error("vcs.createRef", "git branch", cwd_str, "Missing refName", None));
     }
     let switch = payload["switchRef"].as_bool().unwrap_or(false);
     let args: Vec<&str> = if switch {
@@ -786,13 +738,7 @@ fn vcs_create_ref(cwd: &Path, cwd_str: &str, payload: &Value) -> std::result::Re
     let (code, _, stderr) = git_cmd(cwd, &args)
         .map_err(|e| git_error("vcs.createRef", "git branch", cwd_str, &e, None))?;
     if code != 0 {
-        return Err(git_error(
-            "vcs.createRef",
-            "git branch",
-            cwd_str,
-            &stderr,
-            Some(code),
-        ));
+        return Err(git_error("vcs.createRef", "git branch", cwd_str, &stderr, Some(code)));
     }
     Ok(json!({ "refName": ref_name }))
 }
@@ -800,56 +746,29 @@ fn vcs_create_ref(cwd: &Path, cwd_str: &str, payload: &Value) -> std::result::Re
 fn vcs_switch_ref(cwd: &Path, cwd_str: &str, payload: &Value) -> std::result::Result<Value, Value> {
     let ref_name = payload["refName"].as_str().unwrap_or("").trim();
     if ref_name.is_empty() {
-        return Err(git_error(
-            "vcs.switchRef",
-            "git checkout",
-            cwd_str,
-            "Missing refName",
-            None,
-        ));
+        return Err(git_error("vcs.switchRef", "git checkout", cwd_str, "Missing refName", None));
     }
     let (code, _, stderr) = git_cmd(cwd, &["checkout", ref_name])
         .map_err(|e| git_error("vcs.switchRef", "git checkout", cwd_str, &e, None))?;
     if code != 0 {
-        return Err(git_error(
-            "vcs.switchRef",
-            "git checkout",
-            cwd_str,
-            &stderr,
-            Some(code),
-        ));
+        return Err(git_error("vcs.switchRef", "git checkout", cwd_str, &stderr, Some(code)));
     }
     Ok(json!({ "refName": current_branch(cwd).unwrap_or_else(|| ref_name.to_owned()) }))
 }
 
 fn vcs_pull(cwd: &Path, cwd_str: &str) -> std::result::Result<Value, Value> {
     let branch = current_branch(cwd).ok_or_else(|| {
-        git_error(
-            "vcs.pull",
-            "git pull",
-            cwd_str,
-            "Cannot pull while HEAD is detached",
-            None,
-        )
+        git_error("vcs.pull", "git pull", cwd_str, "Cannot pull while HEAD is detached", None)
     })?;
-    let upstream = git_cmd(
-        cwd,
-        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-    )
-    .ok()
-    .filter(|(c, _, _)| *c == 0)
-    .map(|(_, o, _)| o.trim().to_owned())
-    .filter(|s| !s.is_empty());
+    let upstream = git_cmd(cwd, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+        .ok()
+        .filter(|(c, _, _)| *c == 0)
+        .map(|(_, o, _)| o.trim().to_owned())
+        .filter(|s| !s.is_empty());
     let (code, stdout, stderr) = git_cmd(cwd, &["pull", "--ff-only"])
         .map_err(|e| git_error("vcs.pull", "git pull", cwd_str, &e, None))?;
     if code != 0 {
-        return Err(git_error(
-            "vcs.pull",
-            "git pull",
-            cwd_str,
-            &stderr,
-            Some(code),
-        ));
+        return Err(git_error("vcs.pull", "git pull", cwd_str, &stderr, Some(code)));
     }
     let status = if stdout.contains("Already up to date") || stdout.contains("Already up-to-date") {
         "skipped_up_to_date"
@@ -863,50 +782,25 @@ fn vcs_pull(cwd: &Path, cwd_str: &str) -> std::result::Result<Value, Value> {
     }))
 }
 
-fn vcs_create_worktree(
-    cwd: &Path,
-    cwd_str: &str,
-    payload: &Value,
-) -> std::result::Result<Value, Value> {
+fn vcs_create_worktree(cwd: &Path, cwd_str: &str, payload: &Value) -> std::result::Result<Value, Value> {
     let ref_name = payload["refName"].as_str().unwrap_or("").trim();
-    let new_ref = payload["newRefName"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let base_ref = payload["baseRefName"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let new_ref = payload["newRefName"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let base_ref = payload["baseRefName"].as_str().map(str::trim).filter(|s| !s.is_empty());
     let target_branch = new_ref.unwrap_or(ref_name);
     if target_branch.is_empty() {
-        return Err(git_error(
-            "vcs.createWorktree",
-            "git worktree add",
-            cwd_str,
-            "Missing refName",
-            None,
-        ));
+        return Err(git_error("vcs.createWorktree", "git worktree add", cwd_str, "Missing refName", None));
     }
-    let repo_name = cwd.file_name().and_then(|n| n.to_str()).unwrap_or("repo");
+    let repo_name = cwd
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("repo");
     let sanitized: String = target_branch
         .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                c
-            } else {
-                '-'
-            }
-        })
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '-' })
         .collect();
     let base_dir = std::env::temp_dir().join("t3-worktrees").join(repo_name);
     fs::create_dir_all(&base_dir).map_err(|e| {
-        git_error(
-            "vcs.createWorktree",
-            "git worktree add",
-            cwd_str,
-            &e.to_string(),
-            None,
-        )
+        git_error("vcs.createWorktree", "git worktree add", cwd_str, &e.to_string(), None)
     })?;
     let wt_path = base_dir.join(sanitized);
     let wt_str = wt_path.to_string_lossy().into_owned();
@@ -919,13 +813,7 @@ fn vcs_create_worktree(
     let (code, _, stderr) = git_cmd(cwd, &args)
         .map_err(|e| git_error("vcs.createWorktree", "git worktree add", cwd_str, &e, None))?;
     if code != 0 {
-        return Err(git_error(
-            "vcs.createWorktree",
-            "git worktree add",
-            cwd_str,
-            &stderr,
-            Some(code),
-        ));
+        return Err(git_error("vcs.createWorktree", "git worktree add", cwd_str, &stderr, Some(code)));
     }
     Ok(json!({
         "worktree": {
@@ -935,20 +823,10 @@ fn vcs_create_worktree(
     }))
 }
 
-fn vcs_remove_worktree(
-    cwd: &Path,
-    cwd_str: &str,
-    payload: &Value,
-) -> std::result::Result<Value, Value> {
+fn vcs_remove_worktree(cwd: &Path, cwd_str: &str, payload: &Value) -> std::result::Result<Value, Value> {
     let path = payload["path"].as_str().unwrap_or("").trim();
     if path.is_empty() {
-        return Err(git_error(
-            "vcs.removeWorktree",
-            "git worktree remove",
-            cwd_str,
-            "Missing path",
-            None,
-        ));
+        return Err(git_error("vcs.removeWorktree", "git worktree remove", cwd_str, "Missing path", None));
     }
     let force = payload["force"].as_bool().unwrap_or(false);
     let args: Vec<&str> = if force {
@@ -956,38 +834,17 @@ fn vcs_remove_worktree(
     } else {
         vec!["worktree", "remove", path]
     };
-    let (code, _, stderr) = git_cmd(cwd, &args).map_err(|e| {
-        git_error(
-            "vcs.removeWorktree",
-            "git worktree remove",
-            cwd_str,
-            &e,
-            None,
-        )
-    })?;
+    let (code, _, stderr) = git_cmd(cwd, &args)
+        .map_err(|e| git_error("vcs.removeWorktree", "git worktree remove", cwd_str, &e, None))?;
     if code != 0 {
-        return Err(git_error(
-            "vcs.removeWorktree",
-            "git worktree remove",
-            cwd_str,
-            &stderr,
-            Some(code),
-        ));
+        return Err(git_error("vcs.removeWorktree", "git worktree remove", cwd_str, &stderr, Some(code)));
     }
     Ok(Value::Null)
 }
 
-fn review_branch_commits(
-    cwd: &Path,
-    cwd_str: &str,
-    payload: &Value,
-) -> std::result::Result<Value, Value> {
+fn review_branch_commits(cwd: &Path, cwd_str: &str, payload: &Value) -> std::result::Result<Value, Value> {
     let limit = payload["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
-    let Some(base_ref) = payload["baseRef"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
+    let Some(base_ref) = payload["baseRef"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(json!({
             "commits": [],
             "truncated": false,
@@ -999,13 +856,7 @@ fn review_branch_commits(
     let (code, out, stderr) = git_cmd(cwd, &args)
         .map_err(|e| git_error("review.getBranchCommits", "git log", cwd_str, &e, None))?;
     if code != 0 {
-        return Err(git_error(
-            "review.getBranchCommits",
-            "git log",
-            cwd_str,
-            &stderr,
-            Some(code),
-        ));
+        return Err(git_error("review.getBranchCommits", "git log", cwd_str, &stderr, Some(code)));
     }
     let mut commits = Vec::new();
     for line in out.lines() {
@@ -1031,11 +882,7 @@ fn review_branch_commits(
     }))
 }
 
-fn review_diff_preview(
-    cwd: &Path,
-    cwd_str: &str,
-    payload: &Value,
-) -> std::result::Result<Value, Value> {
+fn review_diff_preview(cwd: &Path, cwd_str: &str, payload: &Value) -> std::result::Result<Value, Value> {
     if !is_git_repo(cwd) {
         return Err(json!({
             "_tag": "VcsError",
@@ -1043,35 +890,16 @@ fn review_diff_preview(
         }));
     }
     let ignore_ws = payload["ignoreWhitespace"].as_bool().unwrap_or(false);
-    let commit_sha = payload["commitSha"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let base_ref = payload["baseRef"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let commit_sha = payload["commitSha"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let base_ref = payload["baseRef"].as_str().map(str::trim).filter(|s| !s.is_empty());
 
     let mut sources = Vec::new();
     if let Some(sha) = commit_sha {
         let parent_spec = format!("{sha}^!");
         let num_args: Vec<&str> = if ignore_ws {
-            vec![
-                "diff-tree",
-                "--no-commit-id",
-                "--numstat",
-                "-r",
-                "-w",
-                &parent_spec,
-            ]
+            vec!["diff-tree", "--no-commit-id", "--numstat", "-r", "-w", &parent_spec]
         } else {
-            vec![
-                "diff-tree",
-                "--no-commit-id",
-                "--numstat",
-                "-r",
-                &parent_spec,
-            ]
+            vec!["diff-tree", "--no-commit-id", "--numstat", "-r", &parent_spec]
         };
         if let Ok((0, out, _)) = git_cmd(cwd, &num_args) {
             let files = parse_numstat(&out);
@@ -1106,8 +934,7 @@ fn review_diff_preview(
                 }));
             }
         }
-        let has_head =
-            git_cmd(cwd, &["rev-parse", "--verify", "HEAD"]).is_ok_and(|(c, _, _)| c == 0);
+        let has_head = git_cmd(cwd, &["rev-parse", "--verify", "HEAD"]).is_ok_and(|(c, _, _)| c == 0);
         let wt_args: Vec<&str> = match (has_head, ignore_ws) {
             (true, true) => vec!["diff", "--numstat", "-w", "HEAD"],
             (true, false) => vec!["diff", "--numstat", "HEAD"],
@@ -1123,13 +950,10 @@ fn review_diff_preview(
             .iter()
             .filter_map(|f| f["path"].as_str().map(str::to_owned))
             .collect();
-        if let Ok((0, untracked, _)) = git_cmd(cwd, &["ls-files", "--others", "--exclude-standard"])
-        {
+        if let Ok((0, untracked, _)) = git_cmd(cwd, &["ls-files", "--others", "--exclude-standard"]) {
             for p in untracked.lines().map(str::trim).filter(|l| !l.is_empty()) {
                 if seen.insert(p.to_owned()) {
-                    files.push(
-                        json!({ "path": p, "insertions": 0, "deletions": 0, "status": "added" }),
-                    );
+                    files.push(json!({ "path": p, "insertions": 0, "deletions": 0, "status": "added" }));
                 }
             }
         }
@@ -1191,13 +1015,7 @@ fn review_diff_file_contents(
         .unwrap_or("")
         .trim();
     if old_path.is_empty() && new_path.is_empty() {
-        return Err(git_error(
-            "review.getDiffFileContents",
-            "git show",
-            cwd_str,
-            "Missing path",
-            None,
-        ));
+        return Err(git_error("review.getDiffFileContents", "git show", cwd_str, "Missing path", None));
     }
     let base_ref = payload["baseRef"]
         .as_str()
@@ -1295,15 +1113,8 @@ fn git_prepare_pull_request_thread(
             "isOnPullRequestHead": true,
         }))
     } else {
-        let (code, _, stderr) = git_cmd(cwd, &["checkout", &head_branch]).map_err(|e| {
-            git_error(
-                "git.preparePullRequestThread",
-                "git checkout",
-                cwd_str,
-                &e,
-                None,
-            )
-        })?;
+        let (code, _, stderr) = git_cmd(cwd, &["checkout", &head_branch])
+            .map_err(|e| git_error("git.preparePullRequestThread", "git checkout", cwd_str, &e, None))?;
         if code != 0 {
             return Err(git_error(
                 "git.preparePullRequestThread",

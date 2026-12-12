@@ -218,9 +218,9 @@ fn manage_vault_with(
         return Ok(json!({"status":"unavailable"}));
     };
     let response = std::thread::spawn(move || call_vault(executable, file, request.to_string()))
-        .join()
-        .ok()
-        .flatten();
+    .join()
+    .ok()
+    .flatten();
     Ok(response
         .filter(vault_status)
         .unwrap_or_else(|| json!({"status":"unavailable"})))
@@ -235,11 +235,9 @@ fn vault_status(value: &Value) -> bool {
         Some("missing" | "locked" | "unavailable") => object.len() == 1,
         Some("ready") => {
             object.len() == 2
-                && value["names"].as_array().is_some_and(|names| {
-                    names
-                        .iter()
-                        .all(|name| name.as_str().is_some_and(vault_name))
-                })
+                && value["names"]
+                    .as_array()
+                    .is_some_and(|names| names.iter().all(|name| name.as_str().is_some_and(vault_name)))
         }
         Some("error") => object.len() == 2 && value["message"].is_string(),
         _ => false,
@@ -289,10 +287,7 @@ fn instance_references(instance: &Value) -> Vec<(String, String)> {
 }
 
 /// `(instance, its references)` for enabled instances, or only `selected`, that read any secret.
-fn referencing_instances(
-    dir: &Path,
-    selected: Option<&str>,
-) -> Vec<(String, Vec<(String, String)>)> {
+fn referencing_instances(dir: &Path, selected: Option<&str>) -> Vec<(String, Vec<(String, String)>)> {
     let enabled: std::collections::HashSet<_> = crate::provider_jobs::instances(dir)
         .into_iter()
         .filter(|instance| instance.enabled)
@@ -331,10 +326,7 @@ fn refresh_using(dir: &Path, changed: &[(String, String)], forget: bool) {
         invalidate(dir, Some(changed));
     }
     for (id, references) in referencing_instances(dir, None) {
-        if references
-            .iter()
-            .any(|reference| changed.contains(reference))
-        {
+        if references.iter().any(|reference| changed.contains(reference)) {
             crate::provider_status::refresh(dir, Some(&id));
         }
     }
@@ -591,10 +583,7 @@ process.stdout.write(JSON.stringify({status: "ready", names: ["fixture.key", "ot
         );
         let operation = json!({"action":"set","name":"fixture.key","value":"secret","extra":1});
         let status = manage(&set, operation.clone()).unwrap();
-        assert_eq!(
-            status,
-            json!({"status":"ready","names":["fixture.key","other"]})
-        );
+        assert_eq!(status, json!({"status":"ready","names":["fixture.key","other"]}));
         assert_eq!(
             vault_references(&operation, &status),
             [(VAULT_PROVIDER.to_owned(), "vault://fixture.key".to_owned())]
@@ -626,28 +615,12 @@ process.stdout.write(JSON.stringify({status: "ready", names: ["fixture.key", "ot
             "not json",
         ] {
             let script = vault("answer.cjs", &format!("process.stdout.write({answer:?});"));
-            assert_eq!(
-                manage(&script, status.clone()).unwrap(),
-                json!({"status":"unavailable"}),
-                "{answer}"
-            );
+            assert_eq!(manage(&script, status.clone()).unwrap(), json!({"status":"unavailable"}), "{answer}");
         }
-        let failed = vault(
-            "failed.cjs",
-            r#"process.stdout.write('{"status":"missing"}'); process.exit(1);"#,
-        );
-        assert_eq!(
-            manage(&failed, status.clone()).unwrap(),
-            json!({"status":"unavailable"})
-        );
-        let error = vault(
-            "error.cjs",
-            r#"process.stdout.write('{"status":"error","message":"wrong passphrase"}');"#,
-        );
-        assert_eq!(
-            manage(&error, status).unwrap()["message"],
-            "wrong passphrase"
-        );
+        let failed = vault("failed.cjs", r#"process.stdout.write('{"status":"missing"}'); process.exit(1);"#);
+        assert_eq!(manage(&failed, status.clone()).unwrap(), json!({"status":"unavailable"}));
+        let error = vault("error.cjs", r#"process.stdout.write('{"status":"error","message":"wrong passphrase"}');"#);
+        assert_eq!(manage(&error, status).unwrap()["message"], "wrong passphrase");
     }
 
     #[test]
@@ -655,12 +628,7 @@ process.stdout.write(JSON.stringify({status: "ready", names: ["fixture.key", "ot
         let dir = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
         let key = |dir: &Path, reference: &str| {
-            (
-                dir.to_owned(),
-                VAULT_PROVIDER.to_owned(),
-                reference.to_owned(),
-                "null".to_owned(),
-            )
+            (dir.to_owned(), VAULT_PROVIDER.to_owned(), reference.to_owned(), "null".to_owned())
         };
         {
             let mut cache = CACHE.lock().unwrap();
@@ -669,10 +637,7 @@ process.stdout.write(JSON.stringify({status: "ready", names: ["fixture.key", "ot
                 cache.insert(key(other.path(), reference), None);
             }
         }
-        invalidate(
-            dir.path(),
-            Some(&[(VAULT_PROVIDER.to_owned(), "vault://a".to_owned())]),
-        );
+        invalidate(dir.path(), Some(&[(VAULT_PROVIDER.to_owned(), "vault://a".to_owned())]));
         let held = |dir: &Path, reference| CACHE.lock().unwrap().contains_key(&key(dir, reference));
         assert!(!held(dir.path(), "vault://a"));
         assert!(held(dir.path(), "vault://b"));
@@ -685,16 +650,12 @@ process.stdout.write(JSON.stringify({status: "ready", names: ["fixture.key", "ot
 
     #[test]
     fn instance_references_cover_environment_and_secret_fields() {
-        let reference =
-            |name: &str| json!({"provider":VAULT_PROVIDER,"reference":format!("vault://{name}")});
+        let reference = |name: &str| json!({"provider":VAULT_PROVIDER,"reference":format!("vault://{name}")});
         let instance = json!({
             "environment":[{"name":"A","secret":reference("env")},{"name":"B","value":"plain"}],
             "config":{"apiKey":reference("key"),"serverPassword":"literal"},
         });
-        let names: Vec<_> = instance_references(&instance)
-            .into_iter()
-            .map(|(_, name)| name)
-            .collect();
+        let names: Vec<_> = instance_references(&instance).into_iter().map(|(_, name)| name).collect();
         assert_eq!(names, ["vault://env", "vault://key"]);
     }
 

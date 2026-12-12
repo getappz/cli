@@ -63,19 +63,10 @@ fn first_line_title(title: &str) -> Option<&str> {
 fn summary(t: &Value) -> Value {
     json!({"scheduledTaskId":t["id"],"title":t["title"],"prompt":t["prompt"],"enabled":t["enabled"],"projectId":t["projectId"],"boundThreadId":t["threadId"],"freshSession":t["threadMode"]=="fresh_session","schedule":t["schedule"],"nextRunAt":t["nextRunAt"],"lastRunStatus":t["lastRunStatus"]})
 }
-pub(crate) fn route(
-    dir: &Path,
-    user: &McpPrincipal,
-    name: &str,
-    input: &Value,
-) -> McpResult<Value> {
+pub(crate) fn route(dir: &Path, user: &McpPrincipal, name: &str, input: &Value) -> McpResult<Value> {
     if let Some(target) = input.get("environmentId").filter(|value| !value.is_null()) {
-        let target = target
-            .as_str()
-            .filter(|value| !value.is_empty())
-            .ok_or("Invalid environmentId")?;
-        let local = crate::environment_id::load(&dir.join("environment-id"))
-            .map_err(|error| error.to_string())?;
+        let target = target.as_str().filter(|value| !value.is_empty()).ok_or("Invalid environmentId")?;
+        let local = crate::environment_id::load(&dir.join("environment-id")).map_err(|error| error.to_string())?;
         if target != local {
             if user.peer_link {
                 return Err("A linked environment cannot use this server's links.".into());
@@ -87,25 +78,16 @@ pub(crate) fn route(
                 return Err("Access denied.".into());
             }
             if name == "run_scheduled_task_now" && (ceiling != "full-access" || plan) {
-                return Err(
-                    "Running a scheduled task requires full access and default interaction mode."
-                        .into(),
-                );
+                return Err("Running a scheduled task requires full access and default interaction mode.".into());
             }
             let mut args = input.clone();
-            args.as_object_mut()
-                .ok_or("Invalid schedule request")?
-                .remove("environmentId");
-            if name == "schedule_task"
-                && let Some(key) = args["clientRequestId"].as_str()
-            {
+            args.as_object_mut().ok_or("Invalid schedule request")?.remove("environmentId");
+            if name == "schedule_task" && let Some(key) = args["clientRequestId"].as_str() {
                 use sha2::{Digest, Sha256};
                 let hash = Sha256::digest(format!("{}\n{key}", user.session_id));
                 args["clientRequestId"] = format!("fwd:{hash:x}").into();
             }
-            return crate::environment_cli::remote_schedule(
-                dir, target, name, &args, ceiling, plan,
-            );
+            return crate::environment_cli::remote_schedule(dir, target, name, &args, ceiling, plan);
         }
     }
     call(dir, user, name, input)
@@ -136,20 +118,11 @@ pub(crate) fn call(dir: &Path, user: &McpPrincipal, name: &str, input: &Value) -
     let (ceiling, plan_only) = limits(user, caller.as_ref())?;
     if name == "run_scheduled_task_now" {
         if ceiling != "full-access" || plan_only {
-            return Err(
-                "Running a scheduled task requires full access and default interaction mode."
-                    .into(),
-            );
+            return Err("Running a scheduled task requires full access and default interaction mode.".into());
         }
         let id = string(input, "taskId")?;
-        if !tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM scheduled_tasks WHERE task_id=?)",
-                [id],
-                |row| row.get::<_, bool>(0),
-            )
-            .map_err(|error| error.to_string())?
-        {
+        if !tx.query_row("SELECT EXISTS(SELECT 1 FROM scheduled_tasks WHERE task_id=?)",
+            [id], |row| row.get::<_, bool>(0)).map_err(|error| error.to_string())? {
             return Err("The scheduled task was not found.".into());
         }
         drop(tx);
@@ -158,8 +131,7 @@ pub(crate) fn call(dir: &Path, user: &McpPrincipal, name: &str, input: &Value) -
         let mut result = json!({"taskId":id,"threadId":thread,"lastRunStatus":task["lastRunStatus"],
             "lastRunError":task["lastRunError"],"runCount":task["runCount"],"nextRunAt":task["nextRunAt"]});
         if let Some(thread) = thread {
-            let environment = crate::environment_id::load(&dir.join("environment-id"))
-                .map_err(|error| error.to_string())?;
+            let environment = crate::environment_id::load(&dir.join("environment-id")).map_err(|error| error.to_string())?;
             result["link"] = format!("https://app.t3.codes/threads/{environment}/{thread}").into();
         }
         return Ok(result);
@@ -335,19 +307,10 @@ fn within_limits(db: &Connection, t: &Value, ceiling: &str, plan_only: bool) -> 
 
 fn limits<'a>(user: &'a McpPrincipal, parent: Option<&'a Value>) -> McpResult<(&'a str, bool)> {
     let credential = user.runtime_mode_ceiling.as_str();
-    let Some(parent) = parent else {
-        return Ok((credential, user.plan_only));
-    };
+    let Some(parent) = parent else { return Ok((credential, user.plan_only)); };
     let live = string(parent, "runtimeMode")?;
-    let ceiling = if rank(live)? < rank(credential)? {
-        live
-    } else {
-        credential
-    };
-    Ok((
-        ceiling,
-        user.plan_only || parent["interactionMode"] == "plan",
-    ))
+    let ceiling = if rank(live)? < rank(credential)? { live } else { credential };
+    Ok((ceiling, user.plan_only || parent["interactionMode"] == "plan"))
 }
 fn caller(db: &Connection, session: &str) -> McpResult<Option<Value>> {
     // Agent sessions are bound by the native MCP bridge, never by tool arguments.
@@ -595,30 +558,15 @@ mod tests {
         let mut agent = principal("full-access");
         agent.session_id = "plan-session".into();
         let edit = json!({"scheduledTaskId":task["scheduledTaskId"],"prompt":"Revised"});
-        assert!(
-            call(dir.path(), &agent, "schedule_task", &edit)
-                .unwrap_err()
-                .contains("runtime mode exceeds")
-        );
-        db.execute(
-            "UPDATE scheduled_tasks SET runtime_mode='approval-required' WHERE task_id=?",
-            [task["scheduledTaskId"].as_str()],
-        )
-        .unwrap();
-        assert!(
-            call(dir.path(), &agent, "schedule_task", &edit)
-                .unwrap_err()
-                .contains("interaction mode exceeds")
-        );
-        db.execute(
-            "UPDATE scheduled_tasks SET interaction_mode='plan' WHERE task_id=?",
-            [task["scheduledTaskId"].as_str()],
-        )
-        .unwrap();
-        assert_eq!(
-            call(dir.path(), &agent, "schedule_task", &edit).unwrap()["prompt"],
-            "Revised"
-        );
+        assert!(call(dir.path(), &agent, "schedule_task", &edit)
+            .unwrap_err().contains("runtime mode exceeds"));
+        db.execute("UPDATE scheduled_tasks SET runtime_mode='approval-required' WHERE task_id=?",
+            [task["scheduledTaskId"].as_str()]).unwrap();
+        assert!(call(dir.path(), &agent, "schedule_task", &edit)
+            .unwrap_err().contains("interaction mode exceeds"));
+        db.execute("UPDATE scheduled_tasks SET interaction_mode='plan' WHERE task_id=?",
+            [task["scheduledTaskId"].as_str()]).unwrap();
+        assert_eq!(call(dir.path(), &agent, "schedule_task", &edit).unwrap()["prompt"], "Revised");
     }
 
     #[test]

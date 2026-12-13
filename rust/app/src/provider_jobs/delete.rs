@@ -31,7 +31,18 @@ pub(crate) fn dispatch(
         return Ok(result);
     }
     let thread_id = command.thread_id.as_str();
-    organize::read_thread(&tx, thread_id)?;
+    // A thread that is already gone takes another delete, as in Node.
+    let deleted: Option<bool> = tx
+        .query_row(
+            "SELECT deleted_at IS NOT NULL FROM orchestration_v2_projection_threads
+             WHERE thread_id=?1",
+            [thread_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(deleted) = deleted else {
+        return Err(format!("No orchestration projection exists for thread {thread_id}.").into());
+    };
     // A message sent since the client looked keeps the thread.
     let used: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id=?1)
@@ -39,7 +50,7 @@ pub(crate) fn dispatch(
         [thread_id],
         |row| row.get(0),
     )?;
-    let threads: Vec<String> = if command.only_if_unused == Some(true) && used {
+    let threads: Vec<String> = if deleted || (command.only_if_unused == Some(true) && used) {
         Vec::new()
     } else {
         tx.prepare(
@@ -183,5 +194,9 @@ mod tests {
         };
         assert_eq!(state("child-run"), ("interrupted".into(), "cancelled".into()));
         assert_eq!(state("used-run"), ("queued".into(), "queued".into()));
+        let again = json!({"type":"thread.delete", "commandId":"again", "threadId":"parent"});
+        assert_eq!(dispatch_browser_command(dir, &again, || true).unwrap(), first);
+        let unknown = json!({"type":"thread.delete", "commandId":"unknown", "threadId":"nope"});
+        assert!(dispatch_browser_command(dir, &unknown, || true).is_err());
     }
 }

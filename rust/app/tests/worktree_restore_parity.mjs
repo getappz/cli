@@ -1,0 +1,347 @@
+// Paired Node/Rust cases for what a send and a terminal do with a removed worktree, and for
+// `thread.delete`, over disposable repositories. The only provider is a fixture Codex. Needs rustc.
+//
+//   node rust/app/tests/worktree_restore_parity.mjs <Rust binary> [node|rust]
+import * as NodeAssert from "node:assert/strict";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeEvents from "node:events";
+import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeTest from "node:test";
+
+import { withParent } from "./fixtures/paired_parent.mjs";
+import { buildFixtureCodex, waitFor } from "./fixtures/paired_server.mjs";
+
+const [binary, selected] = process.argv.slice(2);
+NodeAssert.ok(binary, "Usage: node worktree_restore_parity.mjs <Rust binary> [node|rust]");
+const scratch = await NodeFSP.realpath(
+  await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-restore-")),
+);
+const codex = await buildFixtureCodex(scratch);
+const outcomes = new Map();
+NodeTest.after(() =>
+  NodeFSP.rm(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }),
+);
+
+const git = (cwd, ...args) =>
+  NodeChildProcess.execFileSync(
+    "git",
+    ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args],
+    { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+  ).trim();
+const exists = (path) =>
+  NodeFSP.stat(path).then(
+    () => true,
+    () => false,
+  );
+
+async function session({ origin, cookie }) {
+  const ticketResponse = await fetch(origin + "/api/auth/websocket-ticket/rpc", {
+    method: "POST",
+    headers: { cookie },
+  });
+  NodeAssert.equal(ticketResponse.status, 200);
+  const { ticket } = await ticketResponse.json();
+  const socket = new WebSocket(
+    origin.replace("http:", "ws:") +
+      "/ws?orchestrationProtocol=2&wsTicket=" +
+      encodeURIComponent(ticket),
+  );
+  await NodeEvents.once(socket, "open", { signal: AbortSignal.timeout(10_000) });
+  const waiting = new Map();
+  socket.addEventListener("message", (event) => {
+    const frame = JSON.parse(event.data);
+    if (frame._tag === "Ping") socket.send(JSON.stringify({ _tag: "Pong" }));
+    if (frame._tag === "Exit") waiting.get(frame.requestId)?.(frame.exit);
+    // A stream's first chunk is all a case reads.
+    if (frame._tag === "Chunk") {
+      waiting.get(frame.requestId)?.({ _tag: "Success", value: frame.values[0] });
+      socket.send(JSON.stringify({ _tag: "Interrupt", requestId: frame.requestId }));
+    }
+  });
+  let next = 0;
+  return {
+    close: () => socket.close(),
+    call: (tag, payload) => {
+      const id = String(++next);
+      const exit = new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(tag + " did not answer")), 60_000);
+        waiting.set(id, (value) => {
+          clearTimeout(timer);
+          waiting.delete(id);
+          resolve(value);
+        });
+      });
+      socket.send(JSON.stringify({ _tag: "Request", id, tag, headers: [], payload }));
+      return exit;
+    },
+  };
+}
+
+async function cases({ agent, db, server, cookie }) {
+  const { home, workspace } = server;
+  const seen = {};
+  const trees = NodePath.join(home, "trees");
+  // Only <worktrees>/<repository>/<branch> is restored.
+  const tree = (name) => NodePath.join(trees, "workspace", name);
+  const shown = (text) =>
+    text
+      .replaceAll("\\\\", "/")
+      .replaceAll("\\", "/")
+      .replaceAll(home.replaceAll("\\", "/"), "<home>");
+  const rpc = await session({ origin: server.origin, cookie });
+  const answer = async (tag, payload, pick = () => "ok") => {
+    const exit = await rpc.call(tag, payload);
+    if (exit._tag === "Success") return pick(exit.value);
+    const error = exit.cause?.[0]?.error;
+    if (!error) return { defect: true };
+    // The Rust server words a refused command in `message` only.
+    const { cause: _, commandId: __, detail: ___, ...rest } = error;
+    return { error: JSON.parse(shown(JSON.stringify(rest))) };
+  };
+  const command = (type, commandId, fields) =>
+    answer("orchestration.dispatchCommand", { type, commandId, ...fields });
+  try {
+    git(workspace, "init", "-q", "-b", "main");
+    await NodeFSP.mkdir(NodePath.join(workspace, "sub"));
+    await NodeFSP.writeFile(NodePath.join(workspace, "sub", "file"), "a");
+    git(workspace, "add", "sub");
+    git(workspace, "commit", "-q", "-m", "a");
+    const { project_id: projectId } = db
+      .prepare("SELECT project_id FROM projection_projects")
+      .get();
+    const restored = ["send", "ws", "open", "sub", "attach"];
+    const blocked = ["send-blocked", "ws-blocked", "open-blocked"];
+    const names = [...restored, ...blocked, "restart", "outside", "present"];
+    for (const name of names) {
+      git(workspace, "worktree", "add", "-q", "-b", name, tree(name));
+      NodeAssert.equal(
+        await answer("orchestration.launchThread", {
+          commandId: "launch-" + name,
+          projectId,
+          threadId: name,
+          title: name,
+          modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+          runtimeMode: "auto-accept-edits",
+          interactionMode: "default",
+          workspaceStrategy: { type: "existing_worktree", worktreePath: tree(name), branch: name },
+        }),
+        "ok",
+      );
+    }
+    for (const name of names) {
+      if (name !== "present") git(workspace, "worktree", "remove", "--force", tree(name));
+    }
+    // A branch checked out elsewhere cannot be put back.
+    for (const name of blocked) {
+      git(workspace, "worktree", "add", "-q", NodePath.join(home, "blockers", name), name);
+    }
+    const checkout = async (name) =>
+      (await exists(NodePath.join(tree(name), ".git")))
+        ? git(tree(name), "branch", "--show-current")
+        : null;
+
+    const runsOf = (thread) =>
+      db
+        .prepare(
+          "SELECT status FROM orchestration_v2_projection_runs WHERE thread_id=? ORDER BY ordinal",
+        )
+        .all(thread)
+        .map(({ status }) => status);
+    const settled = (thread) =>
+      waitFor(
+        () => {
+          const runs = runsOf(thread);
+          return runs.length > 0 &&
+            !runs.some((status) => /queued|preparing|starting|running/.test(status))
+            ? runs
+            : undefined;
+        },
+        () => thread + " did not settle: " + JSON.stringify(runsOf(thread)),
+      );
+    const mcp = async (name, args) => {
+      const result = await agent.call(name, args);
+      if (result.rpcError) return { rejected: true };
+      const text = result.content?.[0]?.text ?? "";
+      const body = result.structuredContent ?? (text.startsWith("{") ? JSON.parse(text) : text);
+      return result.isError
+        ? { code: body.code, message: shown(body.message ?? String(body)) }
+        : "ok";
+    };
+
+    const send = (thread) => ({
+      threadId: thread,
+      message: "Go [answer]",
+      clientRequestId: "send-" + thread,
+    });
+    seen.mcpSend = await mcp("t3_thread_send", send("send"));
+    seen.mcpSendBranch = await checkout("send");
+    seen.mcpSendRuns = await settled("send");
+    seen.mcpSendBlocked = await mcp("t3_thread_send", send("send-blocked"));
+    seen.mcpSendBlockedRuns = runsOf("send-blocked");
+    if (process.env.T3_PARITY_PRINT) console.log(JSON.stringify(seen));
+    // A replay keeps its answer, whatever became of the folder since.
+    // The provider still sits in the folder, which Windows cannot remove, so it is emptied.
+    for (const entry of await NodeFSP.readdir(tree("send"))) {
+      await NodeFSP.rm(NodePath.join(tree("send"), entry), { recursive: true, force: true });
+    }
+    git(workspace, "worktree", "prune");
+    git(workspace, "worktree", "add", "-q", NodePath.join(home, "blockers", "send"), "send");
+    seen.mcpSendReplay = await mcp("t3_thread_send", send("send"));
+
+    for (const thread of ["ws", "ws-blocked"]) {
+      seen[thread] = await command("message.dispatch", "message-" + thread, {
+        threadId: thread,
+        messageId: "message-" + thread,
+        text: "Go [answer]",
+        attachments: [],
+        createdBy: "user",
+        creationSource: "web",
+        dispatchMode: { type: "start_immediately" },
+      });
+      seen[thread + " runs"] = await settled(thread);
+      seen[thread + " branch"] = await checkout(thread);
+    }
+
+    const terminal = (method, thread, extra = {}) =>
+      answer(
+        "terminal." + method,
+        { threadId: thread, terminalId: "term-1", cwd: tree(thread), ...extra },
+        (value) => {
+          const { status, cwd, worktreePath } = value.snapshot ?? value;
+          return JSON.parse(shown(JSON.stringify({ status, cwd, worktreePath })));
+        },
+      );
+    seen.open = await terminal("open", "open");
+    seen.openBranch = await checkout("open");
+    seen.sub = await terminal("open", "sub", { cwd: NodePath.join(tree("sub"), "sub") });
+    seen.subBranch = await checkout("sub");
+    seen.attach = await terminal("attach", "attach");
+    seen.attachBranch = await checkout("attach");
+    seen.restart = await terminal("restart", "restart", { cols: 80, rows: 24 });
+    seen.restartBranch = await checkout("restart");
+    seen.openBlocked = await terminal("open", "open-blocked");
+    seen.openBlockedBranch = await checkout("open-blocked");
+    seen.outside = await terminal("open", "outside", { cwd: NodePath.join(home, "missing") });
+    seen.outsideBranch = await checkout("outside");
+    seen.present = await terminal("open", "present");
+
+    // thread.delete
+    const deleted = (thread) =>
+      db
+        .prepare("SELECT deleted_at FROM orchestration_v2_projection_threads WHERE thread_id=?")
+        .get(thread)?.deleted_at != null;
+    seen.deleteUnknown = await command("thread.delete", "delete-unknown", { threadId: "nope" });
+    seen.deleteUsed = await command("thread.delete", "delete-used", {
+      threadId: "ws",
+      onlyIfUnused: true,
+    });
+    seen.usedKept = !deleted("ws");
+    seen.deleteUnused = await command("thread.delete", "delete-unused", {
+      threadId: "outside",
+      onlyIfUnused: true,
+    });
+    seen.unusedGone = deleted("outside");
+    seen.deleteOpen = await command("thread.delete", "delete-open", { threadId: "open" });
+    seen.deleteReplay = await command("thread.delete", "delete-open", { threadId: "open" });
+    seen.deleteAgain = await command("thread.delete", "delete-again", { threadId: "open" });
+    // Node closes the terminals after answering.
+    seen.deletedTerminal = await waitFor(
+      async () => {
+        const write = await answer("terminal.write", {
+          threadId: "open",
+          terminalId: "term-1",
+          data: "x",
+        });
+        return write === "ok" ? undefined : write;
+      },
+      () => "The deleted thread's terminal stayed open",
+    );
+    seen.deletedFolderKept = await checkout("open");
+
+    // The parent goes with its side chat and its running subagent.
+    seen.fork = await command("thread.fork", "fork-side", {
+      sourceThreadId: "parent",
+      targetThreadId: "side",
+      sideChat: true,
+      sourcePoint: { type: "latest_stable" },
+      createdBy: "user",
+      creationSource: "web",
+    });
+    seen.delegated = await mcp("delegate_task", { task: "Keep working", clientRequestId: "held" });
+    const child = await waitFor(
+      () =>
+        db
+          .prepare(
+            `SELECT thread_id FROM orchestration_v2_projection_threads
+              WHERE json_extract(payload_json,'$.lineage.relationshipToParent')='subagent'`,
+          )
+          .get()?.thread_id,
+      () => "No subagent thread",
+    );
+    const attempted = db.prepare(
+      "SELECT count(*) AS count FROM orchestration_v2_projection_run_attempts WHERE thread_id=?",
+    );
+    await waitFor(
+      () => runsOf(child).includes("running") && attempted.get(child).count > 0,
+      () => "The subagent did not start: " + JSON.stringify(runsOf(child)),
+    );
+    const family = { parent: "parent", side: "side", child };
+    seen.deleteParent = await command("thread.delete", "delete-parent", { threadId: "parent" });
+    seen.family = {};
+    for (const [label, thread] of Object.entries(family)) {
+      const all = (sql) => db.prepare(sql).all(thread).map(Object.values).map(String).sort();
+      seen.family[label] = {
+        deleted: deleted(thread),
+        events: all(
+          `SELECT event_type FROM orchestration_events
+            WHERE stream_id=? AND command_id LIKE 'delete-parent%'`,
+        ),
+        effects: all(
+          `SELECT effect_type FROM orchestration_v2_effect_outbox
+            WHERE thread_id=? AND command_id LIKE 'delete-parent%'`,
+        ),
+        attempts: all(
+          "SELECT status FROM orchestration_v2_projection_run_attempts WHERE thread_id=?",
+        ),
+      };
+    }
+  } finally {
+    rpc.close();
+  }
+  return seen;
+}
+
+for (const [label, native] of [
+  ["node", undefined],
+  ["rust", binary],
+]) {
+  if (selected && selected !== label) continue;
+  NodeTest.test(label + " restore and delete", { timeout: 600_000 }, async () => {
+    const settings = (home) => ({
+      worktreesDirectory: NodePath.join(home, "trees"),
+      providerInstances: {
+        codex: { driver: "codex", enabled: true, config: { binaryPath: codex } },
+      },
+    });
+    await withParent(native, { scratch, settings }, async (context) => {
+      const seen = await cases(context);
+      outcomes.set(label, seen);
+      if (process.env.T3_PARITY_PRINT) console.log(label, JSON.stringify(seen, null, 1));
+    });
+  });
+}
+
+NodeTest.test("Node and Rust agree", { skip: selected !== undefined }, () => {
+  const node = outcomes.get("node");
+  const rust = outcomes.get("rust");
+  NodeAssert.ok(node && rust, "both servers must have run");
+  // The Rust server records no provider sessions, so a delete detaches none there.
+  for (const thread of Object.values(node.family)) {
+    for (const key of ["events", "effects"]) {
+      thread[key] = thread[key].filter((name) => !name.startsWith("provider-session."));
+    }
+  }
+  NodeAssert.deepEqual(rust, node);
+});

@@ -84,6 +84,8 @@ export async function withParent(native, { scratch, settings }, run) {
         "orchestration:read",
         "--scope",
         "orchestration:operate",
+        "--scope",
+        "terminal:operate",
       )
         .match(/^Token: (.+)$/m)[1]
         .trim();
@@ -101,27 +103,24 @@ export async function withParent(native, { scratch, settings }, run) {
       const { project_id: projectId } = db
         .prepare("SELECT project_id FROM projection_projects")
         .get();
-      await dispatch(
-        { origin, cookie: browser.headers.getSetCookie()[0].split(";", 1)[0] },
-        "orchestration.launchThread",
-        {
-          commandId: "parent",
-          threadId: "parent",
-          projectId,
-          title: "Parent",
-          modelSelection: { instanceId: "codex", model: "gpt-5.4" },
-          runtimeMode: "auto-accept-edits",
-          interactionMode: "default",
-          workspaceStrategy: { type: "root" },
-          initialMessage: { text: "hold", attachments: [] },
-        },
-      );
+      const cookie = browser.headers.getSetCookie()[0].split(";", 1)[0];
+      await dispatch({ origin, cookie }, "orchestration.launchThread", {
+        commandId: "parent",
+        threadId: "parent",
+        projectId,
+        title: "Parent",
+        modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+        runtimeMode: "auto-accept-edits",
+        interactionMode: "default",
+        workspaceStrategy: { type: "root" },
+        initialMessage: { text: "hold", attachments: [] },
+      });
       const mcp = await waitFor(
         () => NodeFSP.readFile(mcpFile, "utf8").then(JSON.parse, () => undefined),
         () => "The provider was not opened\n" + logs(),
       );
       const post = mcp.url ? overHttp(mcp) : overStdio(mcp, env, children);
-      await run({ agent: await mcpClient(post), db, state });
+      await run({ agent: await mcpClient(post), db, state, server, cookie });
     } finally {
       for (const bridge of children) bridge.kill();
     }

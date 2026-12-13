@@ -61,9 +61,9 @@ pub(super) fn checkout(
     recreate(db, dir, thread, authorized, false)
 }
 
-/// Node's `makePrepareTerminalLaunch`: a terminal that finds its folder gone inside the thread's
-/// worktree puts the worktree back. Returns the launch to try again, leased by the worktree.
-pub(crate) fn recreate_for_terminal(dir: &Path, input: &Value) -> Option<Value> {
+/// Node's `makePrepareTerminalLaunch`: a terminal inside the thread's worktree is launched as that
+/// worktree's, which also names its lease. `None` leaves the launch as it is.
+pub(crate) fn terminal_launch(dir: &Path, input: &Value) -> Option<Value> {
     let db = super::open(dir).ok()?;
     let thread = input["threadId"].as_str()?.trim();
     let worktree = worktree_of(&db, thread).ok()??;
@@ -76,14 +76,24 @@ pub(crate) fn recreate_for_terminal(dir: &Path, input: &Value) -> Option<Value> 
     if !within {
         return None;
     }
-    let _lease = crate::workspace_lease::acquire(&worktree);
-    if let Err(error) = checkout(&db, dir, thread, &|| true) {
-        eprintln!("failed to recreate missing worktree: {error}");
-        return None;
-    }
     let mut input = input.clone();
     input["worktreePath"] = json!(worktree);
     Some(input)
+}
+
+/// Puts the worktree back for a launch that found its folder gone. True when it can be tried again.
+pub(crate) fn recreate_for_terminal(dir: &Path, launch: &Value) -> bool {
+    let restore = || -> Result<()> {
+        let db = super::open(dir)?;
+        let thread = launch["threadId"].as_str().unwrap_or_default().trim();
+        let _lease = launch["worktreePath"]
+            .as_str()
+            .map(|path| crate::workspace_lease::acquire(Path::new(path)));
+        checkout(&db, dir, thread, &|| true)
+    };
+    restore()
+        .inspect_err(|error| eprintln!("failed to recreate missing worktree: {error}"))
+        .is_ok()
 }
 
 fn worktree_of(db: &Connection, thread: &str) -> Result<Option<PathBuf>> {
@@ -141,14 +151,32 @@ fn recreate(
         setup,
     };
     restore.run(&path).map_err(|error| {
-        format!(
-            "Could not recreate the worktree for branch '{}' at {}. {error}",
-            restore.branch,
-            path.display()
-        )
+        Unrestored {
+            summary: format!(
+                "Could not recreate the worktree for branch '{}' at {}.",
+                restore.branch,
+                path.display()
+            ),
+            cause: error.to_string(),
+        }
         .into()
     })
 }
+
+/// A worktree that could not be put back. Node words a refused send with the summary alone.
+#[derive(Debug)]
+pub(super) struct Unrestored {
+    pub(super) summary: String,
+    cause: String,
+}
+
+impl std::fmt::Display for Unrestored {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "{} {}", self.summary, self.cause)
+    }
+}
+
+impl std::error::Error for Unrestored {}
 
 /// Cleanup also prunes idle No project folders, which have no branch to restore from. An empty
 /// folder, only directly inside the No project's own root, lets the thread run again.

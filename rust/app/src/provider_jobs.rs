@@ -80,7 +80,7 @@ pub(crate) mod link_request;
 mod worktree_freshness;
 mod worktree_restore;
 pub(crate) mod delete;
-pub(crate) use worktree_restore::recreate_for_terminal;
+pub(crate) use worktree_restore::{recreate_for_terminal, terminal_launch};
 #[cfg(test)]
 pub(crate) use worktree_restore::tests::fixture as removed_worktree;
 pub(crate) use launch_worktree::scheduled_workspace_strategy;
@@ -239,7 +239,11 @@ pub(crate) fn submit(
                 &db, dir, tool, args, &principal.scopes, &principal.runtime_mode_ceiling, None, true,
             );
         }
-        restore_for_send(&mut db, dir, tool, args, &principal.scopes, &principal.runtime_mode_ceiling, None, &|| true)?;
+        restore_for_send(&mut db, dir, tool, args, &principal.scopes, &principal.runtime_mode_ceiling, None, &|| true)
+            .map_err(|error| match error.downcast::<SendRefused>() {
+                Ok(refused) => json!({"code":"thread_not_sendable","message":refused.0}).to_string().into(),
+                Err(error) => error,
+            })?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut claimed = ClaimedAttachments::default();
         let mut workspace = setup_script::Launch::default();
@@ -859,7 +863,12 @@ fn submit_browser(
     let scopes = ["orchestration:operate".into()];
     let mut claimed = ClaimedAttachments::default();
     let ceiling = browser.agent.map_or("full-access", |agent| agent.ceiling);
-    if authorized() {
+    // Node restores for the sends it makes itself. A client's `message.dispatch` is taken as it
+    // is, and the turn restores.
+    let own_send = browser.agent.is_some()
+        || browser.scheduled.is_some()
+        || browser.workflow_origin.is_some();
+    if own_send && authorized() {
         restore_for_send(&mut db, dir, tool, args, &scopes, ceiling, Some(browser), &authorized)?;
     }
     if !browser.attachments.is_empty() {
@@ -910,8 +919,19 @@ fn submit_browser(
     Ok(result)
 }
 
-/// Node's `send` puts a removed worktree back before it takes the message, so a send that cannot
-/// have one fails. Only a send that would be accepted restores; a replay keeps its answer.
+#[derive(Debug)]
+struct SendRefused(String);
+
+impl std::fmt::Display for SendRefused {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SendRefused {}
+
+/// Node's `sendToThread` puts a removed worktree back before it takes the message, so a send that
+/// cannot have one fails. Only a send that would be accepted restores; a replay keeps its answer.
 #[allow(clippy::too_many_arguments)]
 fn restore_for_send(
     db: &mut Connection, dir: &Path, tool: &str, args: &Value, scopes: &[String], ceiling: &str,
@@ -927,7 +947,17 @@ fn restore_for_send(
     let prepared = prepare_submission(&read, dir, tool, args, scopes, ceiling, browser, false)?;
     read.commit()?;
     if let PreparedSubmission::New(plan) = prepared {
-        worktree_restore::checkout(db, dir, &plan.thread, authorized)?;
+        worktree_restore::checkout(db, dir, &plan.thread, authorized).map_err(|error| {
+            let Some(lost) = error.downcast_ref::<worktree_restore::Unrestored>() else {
+                return error;
+            };
+            eprintln!("{lost}");
+            SendRefused(format!(
+                "Couldn't recreate the missing workspace of thread {thread}, so the message was not sent. {}",
+                lost.summary
+            ))
+            .into()
+        })?;
     }
     Ok(())
 }

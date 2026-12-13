@@ -507,24 +507,31 @@ impl Manager {
         });
     }
 
-    /// A launch whose folder is gone tries again once the thread's worktree is back.
+    /// A launch inside the thread's worktree carries it, and one whose folder is gone tries again
+    /// once the worktree is back.
     fn recovering<T>(
         &self,
         input: &Value,
         attempt: impl Fn(&Value) -> Result<T, Value>,
     ) -> Result<T, Value> {
-        attempt(input).or_else(|error| {
-            let retry = (error["_tag"] == "TerminalCwdNotFoundError")
-                .then(|| crate::provider_jobs::recreate_for_terminal(&self.dir, input))
-                .flatten();
-            match retry {
-                Some(input) => attempt(&input),
-                None => Err(error),
+        let Some(launch) = crate::provider_jobs::terminal_launch(&self.dir, input) else {
+            return attempt(input);
+        };
+        attempt(&launch).or_else(|error| {
+            if error["_tag"] == "TerminalCwdNotFoundError"
+                && crate::provider_jobs::recreate_for_terminal(&self.dir, &launch)
+            {
+                attempt(&launch)
+            } else {
+                Err(error)
             }
         })
     }
 
     pub(super) fn rpc(&self, method: &str, input: &Value) -> Result<Value, Value> {
+        if method != "terminal.open" {
+            return self.apply(method, input);
+        }
         self.recovering(input, |input| self.apply(method, input))
     }
 
@@ -757,6 +764,9 @@ impl Manager {
     }
 
     pub(super) fn subscribe(&self, method: &str, input: &Value) -> Result<Output, Value> {
+        if method != "terminal.attach" {
+            return self.watch(method, input);
+        }
         self.recovering(input, |input| self.watch(method, input))
     }
 

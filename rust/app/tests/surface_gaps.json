@@ -336,8 +336,6 @@
       "server.updateProvider",
       "shell.openInEditor",
       "subscribeHtmlPreviewTheme",
-      "threadHandoff.adopt",
-      "threadHandoff.cancel",
       "threadHandoff.options",
       "threadHandoff.start",
       "threads.moveWorkspace",

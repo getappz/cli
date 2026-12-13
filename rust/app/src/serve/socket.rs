@@ -2065,16 +2065,22 @@ async fn process(
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))
-                } else if input["tag"] == "threadHandoff.adopt" && input["payload"].is_object() {
+                } else if (input["tag"] == "threadHandoff.adopt"
+                    || input["tag"] == "threadHandoff.cancel")
+                    && input["payload"].is_object()
+                {
                     let a = authority.clone();
                     let session = sid.clone();
                     let request_id = id.to_owned();
                     let payload = input["payload"].clone();
+                    let moved = input["tag"] == "threadHandoff.adopt";
                     tokio::task::spawn_blocking(move || {
                         if !a.has_scope(&session, OPERATE_SCOPE) {
                             return scope_denied(&request_id, OPERATE_SCOPE);
                         }
-                        match crate::provider_jobs::thread_import::adopt(a.dir(), &payload) {
+                        use crate::provider_jobs::thread_import::{adopt, cancel_move};
+                        let answer = if moved { adopt } else { cancel_move };
+                        match answer(a.dir(), &payload) {
                             Some(Ok(value)) => exit(&request_id, Some(value)),
                             Some(Err(error)) => failure(&request_id, error),
                             None => exit(&request_id, None),

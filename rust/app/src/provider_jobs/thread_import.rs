@@ -73,6 +73,92 @@ pub(crate) fn adopt(dir: &Path, payload: &Value) -> Option<std::result::Result<V
     Some(run())
 }
 
+/// Node's `threadHandoff.cancel`: declines a move request card, or drops a move still waiting
+/// for its turn to end. This server raises neither yet; both can arrive in a database Node wrote.
+pub(crate) fn cancel_move(dir: &Path, payload: &Value) -> Option<std::result::Result<Value, Value>> {
+    let id = payload["threadId"].as_str()?.trim();
+    let card_id = match payload.get("turnItemId") {
+        None => None,
+        Some(value) => Some(value.as_str()?.trim()).filter(|card| !card.is_empty()),
+    };
+    if id.is_empty() || (payload.get("turnItemId").is_some() && card_id.is_none()) {
+        return None;
+    }
+    let error = |reason: &str, message: &str| {
+        json!({"_tag":"ThreadHandoffError","reason":reason,"message":message})
+    };
+    let run = || -> std::result::Result<Value, Value> {
+        let failed = |e: Box<dyn std::error::Error + Send + Sync>| {
+            eprintln!("Cancelling a thread move failed: {e}");
+            error("refused", "The move could not be cancelled.")
+        };
+        let mut db = open(dir).map_err(|e| failed(e.into()))?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| failed(e.into()))?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| failed(e.into()))?;
+        let Some(raw) = raw else {
+            return Err(error("not_found", "The thread was not found."));
+        };
+        let at = now();
+        if let Some(card_id) = card_id {
+            let card: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT payload_json,run_id FROM orchestration_v2_projection_turn_items
+                     WHERE turn_item_id=?1 AND thread_id=?2 AND type='handoff_request'
+                       AND run_id IS NOT NULL AND node_id IS NOT NULL",
+                    params![card_id, id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| failed(e.into()))?;
+            let answered = || error("refused", "This request to move the thread was already answered.");
+            let (card, run_id) = card.ok_or_else(answered)?;
+            let mut card: Value = serde_json::from_str(&card).map_err(|e| failed(e.into()))?;
+            if card["handoffStatus"] != "pending" {
+                return Err(answered());
+            }
+            card["handoffStatus"] = "declined".into();
+            card["status"] = "cancelled".into();
+            card["completedAt"] = at.clone().into();
+            card["updatedAt"] = at.clone().into();
+            tx.execute(
+                "UPDATE orchestration_v2_projection_turn_items
+                 SET status='cancelled',updated_at=?2,payload_json=?3 WHERE turn_item_id=?1",
+                params![card_id, at, card.to_string()],
+            )
+            .map_err(|e| failed(e.into()))?;
+            projection::event(&tx, id, Some(&run_id), "turn-item.updated", &card, &at)
+                .map_err(failed)?;
+        } else {
+            let mut thread: Value = serde_json::from_str(&raw).map_err(|e| failed(e.into()))?;
+            if thread["handoff"]["state"] != "pending" {
+                return Err(error("refused", "This thread has no move to cancel."));
+            }
+            if !thread["deletedAt"].is_null() {
+                return Err(failed("the thread is deleted".into()));
+            }
+            if let Some(fields) = thread.as_object_mut() {
+                fields.remove("handoff");
+            }
+            thread["updatedAt"] = at.clone().into();
+            super::organize::save_thread(&tx, id, "thread.metadata-updated", &thread, &at)
+                .map_err(failed)?;
+        }
+        tx.commit().map_err(|e| failed(e.into()))?;
+        publish_projection(id);
+        Ok(Value::Null)
+    };
+    Some(run())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

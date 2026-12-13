@@ -70,7 +70,7 @@ fn exec(cwd: &Path, args: &[&str]) -> std::result::Result<(bool, String), String
         }
         thread::sleep(Duration::from_millis(10));
     };
-    let mut read = |file: &mut fs::File| {
+    let read = |file: &mut fs::File| {
         let mut bytes = Vec::new();
         file.seek(std::io::SeekFrom::Start(0))
             .and_then(|_| file.read_to_end(&mut bytes))

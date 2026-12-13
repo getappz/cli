@@ -615,7 +615,11 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
                     principal.runtime_mode_ceiling = mode.into();
                 }
                 if interaction == "plan" || mode != "full-access" {
+                    let writes = principal.scopes.iter().any(|s| s == "orchestration:operate");
                     principal.scopes.retain(|s| s == "orchestration:read");
+                    if writes && principal.peer_link {
+                        principal.scopes.push(crate::mcp_server::RECEIVES_MOVES.into());
+                    }
                 }
             }
             let expires = principal.link_expires_at.take();

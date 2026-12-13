@@ -552,11 +552,7 @@ fn start_continuation(
 
 pub(crate) fn thread_import(dir: &Path, principal: &McpPrincipal, args: &Value) -> Outcome<Value> {
     let import = parse(args)?;
-    if !principal
-        .scopes
-        .iter()
-        .any(|s| s == "orchestration:operate")
-    {
+    if !crate::mcp_server::may_receive_move(principal) {
         return Err((
             "capability_denied",
             crate::mcp_server::READ_ONLY_ATTACHMENT.into(),
@@ -723,6 +719,9 @@ pub(crate) fn thread_import(dir: &Path, principal: &McpPrincipal, args: &Value) 
     }
     drop(landing);
     publish_projection(&tid);
+    // The move carries its own first message, whatever the link was narrowed to.
+    let mut scopes = principal.scopes.clone();
+    scopes.push("orchestration:operate".into());
     // The thread already exists. Confirm the import even if its first run could not start.
     let run = import.prompt.and_then(|prompt| {
         start_continuation(
@@ -731,7 +730,7 @@ pub(crate) fn thread_import(dir: &Path, principal: &McpPrincipal, args: &Value) 
             &tid,
             prompt,
             &import,
-            &principal.scopes,
+            &scopes,
             &mode,
         )
         .inspect_err(|error| eprintln!("thread-import continuation failed for {tid}: {error}"))

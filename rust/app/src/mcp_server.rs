@@ -516,6 +516,15 @@ fn tool_schema(name: &str) -> Value {
     json!({"type":"object","properties":props,"required":required})
 }
 
+/// Stands for the write scope of a link narrowed below full access, for receiving a moved thread
+/// only: Node narrows just the modes, so an agent below full access can still move a thread.
+pub(crate) const RECEIVES_MOVES: &str = "t3:receives-moves";
+pub(crate) fn may_receive_move(principal: &McpPrincipal) -> bool {
+    principal
+        .scopes
+        .iter()
+        .any(|s| s == "orchestration:operate" || s == RECEIVES_MOVES)
+}
 pub(crate) const READ_ONLY_ATTACHMENT: &str =
     "This tool changes the environment, and this MCP client was approved for read-only access.";
 
@@ -673,7 +682,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                     fields.remove("environmentId");
                 }
                 if matches!(tool.as_str(), "t3_attachment_prepare_upload" | "t3_attachment_discard") {
-                    if !principal.scopes.iter().any(|s| s == "orchestration:operate") {
+                    if !may_receive_move(&principal) {
                         return Err(READ_ONLY_ATTACHMENT.into());
                     }
                     return attachments::mcp_call(

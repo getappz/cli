@@ -24,7 +24,7 @@ const outcomes = new Map();
 const settings = (home) => {
   const workspace = NodePath.join(home, "workspace");
   const git = (...args) =>
-    NodeChildProcess.execFileSync("git", ["-C", workspace, ...args], { stdio: "ignore" });
+    NodeChildProcess.execFileSync("git", args, { cwd: workspace, stdio: "ignore" });
   git("init", "--quiet", "--initial-branch=main");
   git("config", "user.email", "test@example.invalid");
   git("config", "user.name", "Test");
@@ -106,14 +106,9 @@ async function cases({ agent, state, ui, endTurn }, peer, name) {
 
   // Uncommitted work on a branch of its own goes with the thread.
   const workspace = NodePath.join(state, "..", "workspace");
-  NodeChildProcess.execFileSync("git", [
-    "-C",
-    workspace,
-    "switch",
-    "--quiet",
-    "-c",
-    "work-" + name,
-  ]);
+  NodeChildProcess.execFileSync("git", ["switch", "--quiet", "-c", "work-" + name], {
+    cwd: workspace,
+  });
   await NodeFSP.writeFile(NodePath.join(workspace, "note.txt"), "unfinished");
   const start = async (payload) =>
     scrub(await rpc("threadHandoff.start", { threadId: "parent", ...payload }));

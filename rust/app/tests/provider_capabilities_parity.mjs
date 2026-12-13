@@ -153,7 +153,9 @@ function capabilities(result) {
     JSON.stringify(result.structuredContent).replaceAll(scratchJson, "<scratch>"),
   );
   // Only a Node server run from source seeds the replay agent.
-  answer.providers = answer.providers.filter((provider) => provider.providerInstanceId !== "devReplay");
+  answer.providers = answer.providers.filter(
+    (provider) => provider.providerInstanceId !== "devReplay",
+  );
   return answer;
 }
 

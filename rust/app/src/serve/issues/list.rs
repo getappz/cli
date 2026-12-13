@@ -1,4 +1,5 @@
 //! `issues.list`: one search per repository or team the live projects track, merged newest first.
+use super::azure;
 use super::gitlab;
 use super::rpc::{actor, capabilities, message, nodes, state, translate, trimmed};
 use super::standalone::{Api, Failure, Standalone};
@@ -69,11 +70,15 @@ pub(super) fn handle(dir: &Path, input: &Value) -> Result<Value, Value> {
                 .map_err(|error| error.wire(kind.tracker(), "list"));
         }
         let host = &binding.host;
-        if binding.tracker == gitlab::TRACKER {
+        if binding.tracker == gitlab::TRACKER || binding.tracker == azure::TRACKER {
             let owner = projects.iter().find(|p| p.bindings.contains(binding));
             let cwd = owner.map_or(dir, |p| Path::new(&p.root));
-            return gitlab::api(host, cwd)(query, variables)
-                .map_err(|error| error.wire(gitlab::TRACKER, "list"));
+            return if binding.tracker == azure::TRACKER {
+                azure::api(cwd)(query, variables)
+            } else {
+                gitlab::api(host, cwd)(query, variables)
+            }
+            .map_err(|error| error.wire(binding.tracker, "list"));
         }
         pull_requests::github_token(dir, host)
             .and_then(|token| pull_requests::github_graphql(host, &token, query, variables))
@@ -130,6 +135,9 @@ fn viewer_of(binding: &Binding, query: &Query) -> Result<String, Value> {
     if binding.tracker == gitlab::TRACKER {
         return standalone(binding, query, gitlab::viewer);
     }
+    if binding.tracker == azure::TRACKER {
+        return Ok(azure::VIEWER.to_owned());
+    }
     let data = query(binding, VIEWER, json!({}))?;
     Ok(data["viewer"]["login"]
         .as_str()
@@ -154,6 +162,11 @@ fn page(
     if binding.tracker == gitlab::TRACKER {
         return standalone(binding, query, |api| {
             gitlab::list(api, &binding.scope, input, viewer, cursor, limit)
+        });
+    }
+    if binding.tracker == azure::TRACKER {
+        return standalone(binding, query, |api| {
+            azure::list(api, &binding.host, &binding.scope, input, cursor, limit)
         });
     }
     let variables = json!({"q":search(input, &binding.scope, viewer),

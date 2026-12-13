@@ -1,6 +1,7 @@
 //! The `issues.*` RPCs on GitHub, mapped as Node's `GitHubIssueTracker` maps them, and their
 //! dispatch to the other trackers' adapters.
 use super::details;
+use super::azure;
 use super::gitlab;
 use super::standalone::Standalone;
 use super::{Binding, TRACKER, bindings_of, valid_number, valid_scope};
@@ -51,7 +52,9 @@ fn not_found(name: &str) -> Value {
 /// What a listing says about a repository or team it could not read.
 pub(super) fn message(error: &Value) -> String {
     let tracker = error["tracker"].as_str();
-    if (tracker.and_then(Standalone::of).is_some() || tracker == Some(gitlab::TRACKER))
+    if (tracker.and_then(Standalone::of).is_some()
+        || tracker == Some(gitlab::TRACKER)
+        || tracker == Some(azure::TRACKER))
         && let Some(detail) = error["detail"].as_str()
     {
         return detail.to_owned();
@@ -299,20 +302,34 @@ pub(crate) fn handle(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Va
         });
     }
     let project_id = payload["projectId"].as_str().unwrap_or_default();
-    if payload["tracker"] == gitlab::TRACKER {
-        let served = serve_ref(gitlab::TRACKER, load(dir, project_id), payload)?;
+    let git_host = [gitlab::TRACKER, azure::TRACKER]
+        .into_iter()
+        .find(|tracker| payload["tracker"] == *tracker);
+    if let Some(tracker) = git_host {
+        let served = serve_ref(tracker, load(dir, project_id), payload)?;
         if let Some(refused) = adapter_refusal(false, name, &served, payload) {
             return Err(refused);
         }
-        let key = detail_key(dir, gitlab::TRACKER, None, &served, payload);
+        let key = detail_key(dir, tracker, None, &served, payload);
         let answer = cached(name, &key, payload, || {
-            let api = gitlab::api(&served.host, &super::workspace_root(dir, project_id));
-            gitlab::run(name, &served.scope, payload, &api)
-                .map_err(|e| e.wire(gitlab::TRACKER, name))
+            let cwd = super::workspace_root(dir, project_id);
+            if tracker == azure::TRACKER {
+                let api = azure::api(&cwd);
+                azure::run(name, &served.host, &served.scope, payload, &api)
+            } else {
+                let api = gitlab::api(&served.host, &cwd);
+                gitlab::run(name, &served.scope, payload, &api)
+            }
+            .map_err(|e| e.wire(tracker, name))
         })?;
-        // GitLab's capabilities are GitHub's.
         return Ok(if name == "detail" {
-            addressed(gitlab::TRACKER, capabilities(), answer, &served)
+            // GitLab's capabilities are GitHub's.
+            let capabilities = if tracker == azure::TRACKER {
+                azure::capabilities()
+            } else {
+                capabilities()
+            };
+            addressed(tracker, capabilities, answer, &served)
         } else {
             answer
         });

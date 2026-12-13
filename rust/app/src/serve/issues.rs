@@ -1,4 +1,4 @@
-//! Node's `issue/IssueService.ts` for GitHub, GitLab, Linear and Jira: which repositories and
+//! Node's `issue/IssueService.ts` for GitHub, GitLab, Azure DevOps, Linear and Jira: which repositories and
 //! teams a project's issues come from, which project reads a given issue, and the reads on it.
 use crate::forge_urls::{self, Forge};
 use rusqlite::{Connection, OptionalExtension};
@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 mod details;
+pub(crate) mod azure;
 pub(crate) mod gitlab;
 pub(crate) mod jira;
 pub(crate) mod linear;
@@ -84,6 +85,7 @@ fn binding(remote: &str) -> Option<Binding> {
         }
         // GitLab nests projects in groups, so the whole path names one.
         Forge::GitLab if parsed.path.contains('/') => (gitlab::TRACKER, parsed.path),
+        Forge::Azure => (azure::TRACKER, azure::scope_of(&parsed.path)?),
         _ => return None,
     };
     Some(Binding {
@@ -172,6 +174,9 @@ fn projects(db: &Connection) -> rusqlite::Result<Vec<(String, Vec<Binding>)>> {
 fn parse_issue_url(value: &str) -> Option<(&'static str, String, String, u64)> {
     if let Some((host, scope, number)) = gitlab::parse_url(value) {
         return Some((gitlab::TRACKER, host, scope, number));
+    }
+    if let Some((host, scope, number)) = azure::parse_url(value) {
+        return Some((azure::TRACKER, host, scope, number));
     }
     let url = url::Url::parse(value.trim()).ok()?;
     if !matches!(url.scheme(), "http" | "https") {
@@ -335,6 +340,10 @@ pub(crate) fn read_metadata(dir: &Path, target: &Target) -> Result<Metadata, Ref
     } else if target.tracker == gitlab::TRACKER {
         let api = gitlab::api(&target.host, &workspace_root(dir, &target.project_id));
         Some(gitlab::detail(&api, &target.scope, &target.key))
+    } else if target.tracker == azure::TRACKER {
+        let api = azure::api(&workspace_root(dir, &target.project_id));
+        let input = serde_json::json!({"key":target.key});
+        Some(azure::run("detail", &target.host, &target.scope, &input, &api))
     } else {
         None
     };
@@ -435,6 +444,20 @@ mod tests {
             ),
             vec![gitlab("group/sub/app"), gitlab("me/app")]
         );
+    }
+
+    #[test]
+    fn an_azure_checkout_is_bound_to_its_project() {
+        for remote in [
+            "git@ssh.dev.azure.com:v3/Acme/Web/api",
+            "https://acme.visualstudio.com/Web/_git/api",
+        ] {
+            let found = bindings(Some(remote), None);
+            assert_eq!(
+                (found[0].tracker, found[0].host.as_str(), found[0].scope.as_str()),
+                (azure::TRACKER, "dev.azure.com", "acme/web")
+            );
+        }
     }
 
     #[test]

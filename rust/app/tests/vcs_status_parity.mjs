@@ -77,14 +77,16 @@ async function buildGt() {
   });
 }
 
-/** Stores the fj sign-ins where fj keeps them under a fixture home. */
+/** Stores the fj sign-ins everywhere fj may keep them under a fixture home. */
 async function writeFjKeys(home) {
-  const directory = {
-    win32: ["AppData", "Roaming", "forgejo-cli", "forgejo-cli", "data"],
-    darwin: ["Library", "Application Support", "forgejo-cli.forgejo-cli"],
-  }[process.platform] ?? [".local", "share", "forgejo-cli"];
-  await NodeFSP.mkdir(NodePath.join(home, ...directory), { recursive: true });
-  await NodeFSP.writeFile(NodePath.join(home, ...directory, "keys.json"), JSON.stringify(fjKeys));
+  for (const directory of [
+    "AppData/Roaming/forgejo-cli/forgejo-cli/data",
+    "Library/Application Support/forgejo-cli.forgejo-cli",
+    ".local/share/forgejo-cli",
+  ]) {
+    await NodeFSP.mkdir(NodePath.join(home, directory), { recursive: true });
+    await NodeFSP.writeFile(NodePath.join(home, directory, "keys.json"), JSON.stringify(fjKeys));
+  }
 }
 
 function git(cwd, ...args) {

@@ -79,10 +79,17 @@ pub(crate) use catalog::{
     instance_config, instances, valid_instance_id, with_custom_models,
 };
 mod launch_worktree;
+mod workspace_move;
+pub(crate) use launch_worktree::add_repository;
+pub(crate) use workspace_move::{WorkspaceMove, checkpoint_pending, move_workspace};
 pub(crate) mod link_request;
 pub(crate) mod secret_request;
 mod worktree_freshness;
 mod worktree_restore;
+pub(crate) mod delete;
+pub(crate) use worktree_restore::{recreate_for_terminal, terminal_launch};
+#[cfg(test)]
+pub(crate) use worktree_restore::tests::fixture as removed_worktree;
 pub(crate) use launch_worktree::scheduled_workspace_strategy;
 const DB_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -211,7 +218,7 @@ fn resolve_instance(item: &Value, instance: &str, listed_if_disabled: bool) -> R
     let executable = cfg[key].as_str().map(str::trim).filter(|value| !value.is_empty()).unwrap_or(default);
     Ok((provider, crate::serve::provider_configuration::expand_home_path(executable).into()))
 }
-pub(crate) use control::{force_stop, stop_instance_sessions, stop_thread};
+pub(crate) use control::{agent_stop_reason, force_stop, stop_instance_sessions, stop_thread};
 pub(crate) use organize::{adopt_folder, unfinished_work};
 pub(crate) use worker::{acp_launch, prepare, settled_epoch, wait_settled};
 
@@ -239,6 +246,11 @@ pub(crate) fn submit(
                 &db, dir, tool, args, &principal.scopes, &principal.runtime_mode_ceiling, None, true,
             );
         }
+        restore_for_send(&mut db, dir, tool, args, &principal.scopes, &principal.runtime_mode_ceiling, None, &|| true)
+            .map_err(|error| match error.downcast::<SendRefused>() {
+                Ok(refused) => json!({"code":"thread_not_sendable","message":refused.0}).to_string().into(),
+                Err(error) => error,
+            })?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut claimed = ClaimedAttachments::default();
         let mut workspace = setup_script::Launch::default();
@@ -458,6 +470,9 @@ pub(crate) fn dispatch_browser_command(
     }
     if organize::COMMANDS.contains(&input["type"].as_str().unwrap_or_default()) {
         return organize::dispatch(dir, input, authorized);
+    }
+    if input["type"] == "thread.delete" {
+        return delete::dispatch(dir, input, authorized, |_| {});
     }
     if issue_links::COMMANDS.contains(&input["type"].as_str().unwrap_or_default()) {
         return issue_links::dispatch(dir, input, authorized);
@@ -855,6 +870,14 @@ fn submit_browser(
     let scopes = ["orchestration:operate".into()];
     let mut claimed = ClaimedAttachments::default();
     let ceiling = browser.agent.map_or("full-access", |agent| agent.ceiling);
+    // Node restores for the sends it makes itself. A client's `message.dispatch` is taken as it
+    // is, and the turn restores.
+    let own_send = browser.agent.is_some()
+        || browser.scheduled.is_some()
+        || browser.workflow_origin.is_some();
+    if own_send && authorized() {
+        restore_for_send(&mut db, dir, tool, args, &scopes, ceiling, Some(browser), &authorized)?;
+    }
     if !browser.attachments.is_empty() {
         if !authorized() {
             return Err("Missing orchestration permission".into());
@@ -901,6 +924,51 @@ fn submit_browser(
         publish_projection(thread);
     }
     Ok(result)
+}
+
+#[derive(Debug)]
+struct SendRefused(String);
+
+impl std::fmt::Display for SendRefused {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SendRefused {}
+
+/// Node's `sendToThread` puts a removed worktree back before it takes the message, so a send that
+/// cannot have one fails. Only a send that would be accepted restores; a replay keeps its answer.
+#[allow(clippy::too_many_arguments)]
+fn restore_for_send(
+    db: &mut Connection, dir: &Path, tool: &str, args: &Value, scopes: &[String], ceiling: &str,
+    browser: Option<&BrowserIds>, authorized: &dyn Fn() -> bool,
+) -> Result<()> {
+    let Some(thread) = args["threadId"].as_str().filter(|_| tool == "t3_thread_send") else {
+        return Ok(());
+    };
+    // Cleanup removes worktrees under this lease, so the folder is checked and put back inside it.
+    let _lease = worktree_restore::lease(db, thread)?;
+    if !worktree_restore::missing(db, thread)? {
+        return Ok(());
+    }
+    let read = db.transaction_with_behavior(TransactionBehavior::Deferred)?;
+    let prepared = prepare_submission(&read, dir, tool, args, scopes, ceiling, browser, false)?;
+    read.commit()?;
+    if let PreparedSubmission::New(plan) = prepared {
+        worktree_restore::checkout(db, dir, &plan.thread, authorized).map_err(|error| {
+            let Some(lost) = error.downcast_ref::<worktree_restore::Unrestored>() else {
+                return error;
+            };
+            eprintln!("{lost}");
+            SendRefused(format!(
+                "Couldn't recreate the missing workspace of thread {thread}, so the message was not sent. {}",
+                lost.summary
+            ))
+            .into()
+        })?;
+    }
+    Ok(())
 }
 
 struct SubmitPlan {
@@ -1463,7 +1531,7 @@ fn submit_tx(
         }
     }
     if let Some(launch) = workspace {
-        launch.setup = setup;
+        launch.ready(setup)?;
     }
     if title.is_some() {
         out["projectId"] = project.into();

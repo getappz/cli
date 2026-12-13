@@ -19,6 +19,7 @@ pub struct Client {
     protocol: Option<String>,
     next_id: u64,
     lease: Option<crate::serve::auth::CliSession>,
+    tool_exposure: Option<String>,
 }
 
 impl Client {
@@ -71,6 +72,7 @@ impl Client {
             protocol: None,
             next_id: 0,
             lease: None,
+            tool_exposure: None,
         };
         let hello=client.request("initialize",json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":name,"version":"0.0.0"}}))?;
         client.protocol = hello["protocolVersion"].as_str().map(str::to_owned);
@@ -92,6 +94,9 @@ impl Client {
         }
         if let Some(version) = &self.protocol {
             req = req.set("mcp-protocol-version", version);
+        }
+        if let Some(exposure) = &self.tool_exposure {
+            req = req.set("t3-tool-exposure", exposure);
         }
         req
     }
@@ -241,6 +246,7 @@ fn agent_stdio(args: &[OsString]) -> Result<(), String> {
     let mut client = Client::connect(format!("{}/mcp", lease.origin),
         format!("Bearer {}", lease.token), "t3-agent")?;
     client.lease = Some(lease);
+    client.tool_exposure = env::var("T3_ACP_MCP_TOOL_EXPOSURE").ok();
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     loop {

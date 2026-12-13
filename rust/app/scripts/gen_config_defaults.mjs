@@ -266,10 +266,11 @@ const files = {
     defaultResolvedKeybindings: DEFAULT_RESOLVED_KEYBINDINGS,
     commands: STATIC_KEYBINDING_COMMANDS,
     // Availability discovery needs the labels (app bundle names) and the launch style (JetBrains).
-    editors: EDITORS.map(({ id, label, commands, launchStyle }) => ({
+    editors: EDITORS.map(({ id, label, commands, baseArgs, launchStyle }) => ({
       id,
       label,
       commands,
+      baseArgs,
       launchStyle,
     })),
     providers,

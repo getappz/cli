@@ -132,10 +132,7 @@
   {
     "surface": "mcp",
     "name": "t3_attachment_prepare_upload",
-    "relatedNames": [
-      "t3_attachment_discard",
-      "t3_thread_send_attachments"
-    ],
+    "relatedNames": ["t3_attachment_discard", "t3_thread_send_attachments"],
     "status": "implemented",
     "nodeSource": "apps/server/src/mcp/toolkits/attachment/handlers.ts",
     "nodeDispatch": "Attachment toolkit -> writable attachment service and thread intake",
@@ -407,9 +404,7 @@
   {
     "surface": "mcp",
     "name": "t3_worktree_status",
-    "relatedNames": [
-      "t3_worktree_list"
-    ],
+    "relatedNames": ["t3_worktree_list"],
     "status": "implemented",
     "nodeSource": "apps/server/src/mcp/toolkits/worktree/handlers.ts",
     "nodeDispatch": "WorktreeMcpService.status and listRefs",
@@ -463,10 +458,7 @@
   {
     "surface": "rpc",
     "name": "projects.ensureScratch",
-    "relatedNames": [
-      "projects.createNew",
-      "projects.createFromThread"
-    ],
+    "relatedNames": ["projects.createNew", "projects.createFromThread"],
     "status": "partially-implemented",
     "nodeSource": "apps/server/src/project/ManagedProjectFolders.ts",
     "nodeDispatch": "ensureScratchProject and createNamedProject",
@@ -477,10 +469,7 @@
   {
     "surface": "rpc",
     "name": "subscribeVcsStatus",
-    "relatedNames": [
-      "subscribeVcsBranch",
-      "vcs.refreshBranch"
-    ],
+    "relatedNames": ["subscribeVcsBranch", "vcs.refreshBranch"],
     "status": "partially-implemented",
     "nodeSource": "apps/server/src/vcs/VcsStatusBroadcaster.ts",
     "nodeDispatch": "streamStatus, streamBranchStatus and refreshBranchStatus",
@@ -491,9 +480,7 @@
   {
     "surface": "rpc",
     "name": "workspace.scanFolders",
-    "relatedNames": [
-      "workspace.taskFolder"
-    ],
+    "relatedNames": ["workspace.taskFolder"],
     "status": "implemented",
     "nodeSource": "apps/server/src/workspace/WorkspaceFolders.ts",
     "nodeDispatch": "WorkspaceFolders.scan and TaskFolders.find",
@@ -504,11 +491,7 @@
   {
     "surface": "rpc",
     "name": "projectClone.start",
-    "relatedNames": [
-      "projectClone.cancel",
-      "projectClone.retry",
-      "subscribeProjectClones"
-    ],
+    "relatedNames": ["projectClone.cancel", "projectClone.retry", "subscribeProjectClones"],
     "status": "partially-implemented",
     "nodeSource": "apps/server/src/project/ProjectCloneTracker.ts",
     "nodeDispatch": "ProjectCloneTracker and SourceControlRepositoryService.cloneRepository",

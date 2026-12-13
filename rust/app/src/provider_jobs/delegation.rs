@@ -1466,17 +1466,19 @@ pub(crate) fn task_cancel(dir: &Path, principal: &McpPrincipal, args: &Value) ->
     let status = text_of(&task, "status").to_owned();
     if task["childThreadId"].is_null() && task["remoteChild"].is_object() {
         let done = terminal(&status);
+        let reason = args["reason"].as_str();
         if !done {
-            remote::end_here(&tx, &mut task, "cancelled", args["reason"].as_str(), &at)
-                .map_err(broken)?;
+            let result = match reason {
+                Some(reason) => format!("Cancelled: {reason}"),
+                None => "Cancelled.".to_owned(),
+            };
+            remote::end_here(&tx, &mut task, "cancelled", &result, &at).map_err(broken)?;
         }
-        if task["completionDelivery"]["state"] != "disposed" {
-            withdraw(&tx, &mut task, "disposed", &at).map_err(broken)?;
-        }
+        // Unlike a task here, Node still wakes the parent with how a linked task was cancelled.
         tx.commit().map_err(broken)?;
         publish_projection(thread);
         // One try now; a machine that is down is retried by the task's stopper.
-        if let Err(error) = remote::stop_pending(dir, thread, task_id) {
+        if let Err(error) = remote::cancel(dir, thread, task_id, reason) {
             eprintln!("stopping delegated task {task_id}: {error}");
         }
         sweep(dir).map_err(broken)?;

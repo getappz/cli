@@ -423,21 +423,23 @@ fn record_task(
     })
 }
 
-/// Starts a follower for each open remote task, and a stopper for each one ended here first.
+/// Starts a follower for each open remote task, and a stopper for each stop still owed there.
 pub(super) fn follow_open(dir: &Path) -> Result<()> {
     let db = open(dir)?;
     for task in rows(
         &db,
         "SELECT payload_json FROM orchestration_v2_projection_subagents WHERE rowid IN (
              SELECT rowid FROM orchestration_v2_projection_subagents
-             WHERE status IN ('idle','pending','running','waiting'))
+             WHERE status IN ('idle','pending','running','waiting','cancelled','interrupted'))
            AND origin='app_owned' AND child_thread_id IS NULL
-           AND json_type(payload_json,'$.remoteChild')='object'",
+           AND json_type(payload_json,'$.remoteChild')='object'
+           AND (status NOT IN ('cancelled','interrupted')
+             OR json_extract(payload_json,'$.remoteChild.stoppedThere')=0)",
         [],
     )? {
         let parent = text_of(&task, "threadId").to_owned();
         let id = text_of(&task, "id").to_owned();
-        let stopping = task["pendingStop"].is_object();
+        let stopping = terminal(text_of(&task, "status"));
         let key = format!("{}:{id}", if stopping { "stop" } else { "wait" });
         if !FOLLOWING.lock().unwrap().insert(key.clone()) {
             continue;
@@ -448,7 +450,7 @@ pub(super) fn follow_open(dir: &Path) -> Result<()> {
             // Anything but a final answer is retried: the other machine asleep, a dropped route.
             loop {
                 let step = if stopping {
-                    stop_pending(&dir, &parent, &id)
+                    stop_owed(&dir, &parent, &id)
                 } else {
                     follow_once(&dir, &parent, &id)
                 };
@@ -499,9 +501,6 @@ fn follow_once(dir: &Path, parent: &str, id: &str) -> Result<bool> {
     let Some((thread, task)) = open_task(dir, parent, id)? else {
         return Ok(true);
     };
-    if task["pendingStop"].is_object() {
-        return Ok(true);
-    }
     let remote = &task["remoteChild"];
     let environment = text_of(remote, "environmentId");
     let waited = (|| {
@@ -547,11 +546,11 @@ fn follow_once(dir: &Path, parent: &str, id: &str) -> Result<bool> {
     match waited {
         Ok(None) => Ok(false),
         Ok(Some((status, text))) => {
-            complete(dir, parent, id, status, &text, Report::Ran)?;
+            complete(dir, parent, id, status, &text)?;
             Ok(true)
         }
         Err((code, message)) if is_final(dir, code, environment)? => {
-            complete(dir, parent, id, "failed", &message, Report::Ran)?;
+            complete(dir, parent, id, "failed", &message)?;
             Ok(true)
         }
         Err((_, message)) => Err(message.into()),
@@ -631,51 +630,84 @@ fn stop_there(
     )
 }
 
-/// Stops the thread there of a task ended here, then records how it ended. A link that cannot be
-/// used again ends it too, saying it may still run there.
-pub(super) fn stop_pending(dir: &Path, parent: &str, id: &str) -> Result<bool> {
-    let Some((thread, task)) = open_task(dir, parent, id)? else {
+/// The parent's record and the task, while its thread there is still owed a stop.
+fn owed_stop(dir: &Path, parent: &str, id: &str) -> Result<Option<(Value, Value)>> {
+    let db = open(dir)?;
+    let task = task_record(&db, parent, id)?
+        .filter(|task| task["remoteChild"]["stoppedThere"] == false)
+        .filter(|task| terminal(text_of(task, "status")));
+    Ok(match (thread_record(&db, parent)?, task) {
+        (Some(thread), Some(task)) => Some((thread, task)),
+        _ => None,
+    })
+}
+
+/// Stops the thread there of a task already ended here; true once none is owed. A link that
+/// cannot be used again owes none.
+fn stop_owed(dir: &Path, parent: &str, id: &str) -> Result<bool> {
+    let Some((thread, task)) = owed_stop(dir, parent, id)? else {
         return Ok(true);
     };
-    let pending = &task["pendingStop"];
-    if !pending.is_object() {
-        return Ok(true);
-    }
     let remote = &task["remoteChild"];
-    let status = pending["status"].as_str().unwrap_or("cancelled");
-    let result = text_of(pending, "result");
-    let key = format!("stop:{id}");
-    match stop_there(dir, &thread, remote, &key, pending["reason"].as_str()) {
-        Ok(_) => complete(dir, parent, id, status, result, Report::Stopped)?,
-        Err((code, message)) if is_final(dir, code, text_of(remote, "environmentId"))? => {
-            let label = text_of(remote, "label");
-            let result = format!(
-                "{result} It could not be stopped in {label} and may still run there: {message}"
-            );
-            complete(dir, parent, id, status, &result, Report::Unstopped)?;
+    // Named for its run too: a follow-up task shares the thread there.
+    let key = match remote["runId"].as_str() {
+        Some(run) => format!("stop:{run}"),
+        None => "stop".into(),
+    };
+    if let Err((code, message)) = stop_there(dir, &thread, remote, &key, None) {
+        if !is_final(dir, code, text_of(remote, "environmentId"))? {
+            return Err(message.into());
         }
-        Err((_, message)) => return Err(message.into()),
+        eprintln!("stopping delegated task {id}: {message}");
     }
+    record_stop(dir, parent, id, None)?;
     Ok(true)
 }
 
-#[derive(PartialEq)]
-enum Report {
-    /// The run there ended by itself, or can no longer be followed.
-    Ran,
-    Stopped,
-    Unstopped,
+/// Node's `RemoteDelegation.cancel` once the task is cancelled here: one try to stop it there
+/// now, saying so if that did not get there.
+pub(super) fn cancel(dir: &Path, parent: &str, id: &str, reason: Option<&str>) -> Result<()> {
+    let Some((thread, task)) = owed_stop(dir, parent, id)? else {
+        return Ok(());
+    };
+    let remote = &task["remoteChild"];
+    let failed = stop_there(dir, &thread, remote, &format!("cancel:{id}"), reason)
+        .err()
+        .map(|(_, message)| message);
+    record_stop(dir, parent, id, failed.as_deref())
+}
+
+/// Records that the stop got there, or with `failed` that the task may still run there.
+fn record_stop(dir: &Path, parent: &str, id: &str, failed: Option<&str>) -> Result<()> {
+    let at = now();
+    let mut db = open(dir)?;
+    transact(&mut db, |tx| {
+        // The stopper may have got there while this try failed.
+        let Some(mut task) = task_record(tx, parent, id)?
+            .filter(|task| task["remoteChild"]["stoppedThere"] == false)
+        else {
+            return Ok(());
+        };
+        task["updatedAt"] = at.clone().into();
+        let Some(error) = failed else {
+            task["remoteChild"]["stoppedThere"] = true.into();
+            return save_task(tx, &task, &at);
+        };
+        task["result"] = format!(
+            "{} It could not be stopped in {} and may still run there: {error}",
+            text_of(&task, "result"),
+            text_of(&task["remoteChild"], "label"),
+        )
+        .into();
+        save_task(tx, &task, &at)?;
+        finish_rows(tx, &task, &at)
+    })?;
+    publish_projection(parent);
+    Ok(())
 }
 
 /// Completes the task here with how its thread there ended. The first result stands.
-fn complete(
-    dir: &Path,
-    parent: &str,
-    id: &str,
-    status: &str,
-    result: &str,
-    report: Report,
-) -> Result<()> {
+fn complete(dir: &Path, parent: &str, id: &str, status: &str, result: &str) -> Result<()> {
     let at = now();
     let mut db = open(dir)?;
     transact(&mut db, |tx| {
@@ -684,30 +716,7 @@ fn complete(
         else {
             return Ok(());
         };
-        // Ended here first: the stopper records that, not the run it interrupted there.
-        if report == Report::Ran && task["pendingStop"].is_object() {
-            return Ok(());
-        }
-        let record = thread_record(tx, parent)?.ok_or("The parent thread is gone")?;
-        task["status"] = status.into();
-        task["result"] = result.into();
-        task["completedAt"] = at.clone().into();
-        task["updatedAt"] = at.clone().into();
-        task["remoteChild"]["stoppedThere"] = (report == Report::Stopped).into();
-        if let Some(fields) = task.as_object_mut() {
-            fields.remove("pendingStop");
-        }
-        let delivered = matches!(
-            task["completionDelivery"]["state"].as_str(),
-            Some("acknowledged" | "delivered" | "disposed")
-        );
-        if !delivered {
-            let gone = !record["archivedAt"].is_null() || !record["deletedAt"].is_null();
-            let state = if gone { "disposed" } else { "pending" };
-            task["completionDelivery"] = json!({"state":state,"observedByRunId":null});
-        }
-        save_task(tx, &task, &at)?;
-        finish_rows(tx, &task, &at)
+        end_task(tx, &mut task, status, result, true, &at)
     })?;
     publish_projection(parent);
     worker::notify();
@@ -715,21 +724,45 @@ fn complete(
     Ok(())
 }
 
-/// Marks a task ended here before its thread there; its stopper sends the stop.
+/// Writes how an open task ended, with its node and timeline item.
+fn end_task(
+    tx: &Transaction,
+    task: &mut Value,
+    status: &str,
+    result: &str,
+    stopped_there: bool,
+    at: &str,
+) -> Result<()> {
+    let record =
+        thread_record(tx, text_of(task, "threadId"))?.ok_or("The parent thread is gone")?;
+    task["status"] = status.into();
+    task["result"] = result.into();
+    task["completedAt"] = at.into();
+    task["updatedAt"] = at.into();
+    task["remoteChild"]["stoppedThere"] = stopped_there.into();
+    let delivered = matches!(
+        task["completionDelivery"]["state"].as_str(),
+        Some("acknowledged" | "delivered" | "disposed")
+    );
+    if !delivered {
+        let gone = !record["archivedAt"].is_null() || !record["deletedAt"].is_null();
+        let state = if gone { "disposed" } else { "pending" };
+        task["completionDelivery"] = json!({"state":state,"observedByRunId":null});
+    }
+    save_task(tx, task, at)?;
+    finish_rows(tx, task, at)
+}
+
+/// Ends a task here before its thread there. The result stands at once, whether or not the other
+/// machine can be reached, and the stop stays owed until it gets there.
 pub(super) fn end_here(
     tx: &Transaction,
     task: &mut Value,
     status: &str,
-    reason: Option<&str>,
+    result: &str,
     at: &str,
 ) -> Result<()> {
-    let result = match (status, reason) {
-        ("cancelled", Some(reason)) => format!("Cancelled: {reason}"),
-        _ => "Cancelled.".to_owned(),
-    };
-    task["pendingStop"] = json!({"status":status,"result":result,"reason":reason});
-    task["updatedAt"] = at.into();
-    save_task(tx, task, at)
+    end_task(tx, task, status, result, false, at)
 }
 
 /// A Stop on `thread` also stops the tasks it has running in linked environments.
@@ -742,7 +775,7 @@ pub(in crate::provider_jobs) fn stop_all(tx: &Transaction, thread: &str, at: &st
          AND json_type(payload_json,'$.remoteChild')='object'",
         [thread],
     )? {
-        end_here(tx, &mut task, "interrupted", None, at)?;
+        end_here(tx, &mut task, "interrupted", "Stopped with its parent.", at)?;
     }
     Ok(())
 }

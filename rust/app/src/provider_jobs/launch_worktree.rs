@@ -22,7 +22,7 @@ pub(super) fn revision(root: &Path, reference: &str) -> Result<String> {
 
 /// Node's `resolveWorktreesDirectory`: the setting, else `worktrees` beside the state folder.
 /// Cleanup only removes what is inside these folders.
-fn worktrees_directory(state: &Path, settings: &Value) -> Result<PathBuf> {
+pub(super) fn worktrees_directory(state: &Path, settings: &Value) -> Result<PathBuf> {
     let setting = settings["worktreesDirectory"].as_str().unwrap_or("");
     if setting.is_empty() {
         let base = state.parent().ok_or("the state folder has no parent")?;

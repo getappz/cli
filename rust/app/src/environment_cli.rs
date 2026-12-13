@@ -297,19 +297,7 @@ pub(crate) fn peer_tool(
             urls.join(", ")
         ))
     };
-    let primary = urls.first().and_then(|url| origin(url).ok()).ok_or_else(unreachable)?;
-    let target = urls
-        .iter()
-        .filter_map(|url| origin(url).ok())
-        .filter(|url| !primary.starts_with("https://") || url.starts_with("https://"))
-        .find(|url| {
-            probe(url).is_ok_and(|v| {
-                v["environmentId"] == id
-                    && v["capabilities"]["linkFence"] == true
-                    && v["capabilities"]["mcpModeLimitHeader"] == true
-            })
-        })
-        .ok_or_else(unreachable)?;
+    let target = fenced_origin(&urls, id).ok_or_else(unreachable)?;
     let token = secret_file(dir, &secret)
         .and_then(|path| Ok(fs::read_to_string(path)?))
         .map_err(|_| ("invalid_request", format!("The link to {label} lost its credential. Link it again.")))?;
@@ -401,6 +389,32 @@ pub(crate) fn peer_tool(
         return Err(("orchestration_error", "The linked environment returned no result.".into()));
     }
     Ok(reply["result"].clone())
+}
+
+/// The address at which the linked environment `id` answers as itself.
+pub(crate) fn peer_origin(dir: &Path, id: &str) -> Option<String> {
+    let db = Connection::open_with_flags(dir.join("statev2.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let urls: String = db
+        .query_row("SELECT urls_json FROM peer_environment_links WHERE environment_id=?1", [id], |row| row.get(0))
+        .ok()?;
+    let urls: Vec<String> = serde_json::from_str(&urls).ok()?;
+    fenced_origin(&urls, id)
+}
+
+/// The first of a link's addresses that answers as that environment and holds linked work to its
+/// access. A link made over HTTPS never falls back to plain HTTP.
+fn fenced_origin(urls: &[String], id: &str) -> Option<String> {
+    let primary = origin(urls.first()?).ok()?;
+    urls.iter()
+        .filter_map(|url| origin(url).ok())
+        .filter(|url| !primary.starts_with("https://") || url.starts_with("https://"))
+        .find(|url| {
+            probe(url).is_ok_and(|v| {
+                v["environmentId"] == id
+                    && v["capabilities"]["linkFence"] == true
+                    && v["capabilities"]["mcpModeLimitHeader"] == true
+            })
+        })
 }
 
 /// A schedule request to the linked environment `id`.

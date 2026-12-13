@@ -70,7 +70,7 @@ async function mcpClient(post) {
 }
 
 /** Starts one server with one running parent thread and runs `run` as that thread. */
-export async function withParent(native, { scratch, settings, runtimeMode }, run) {
+export async function withParent(native, { scratch, settings, runtimeMode, scopes = [] }, run) {
   await withServer(native, { scratch, settings }, async (server) => {
     const { origin, state, env, mcpFile, cli, logs } = server;
     const children = [];
@@ -83,6 +83,7 @@ export async function withParent(native, { scratch, settings, runtimeMode }, run
         "orchestration:operate",
         "--scope",
         "terminal:operate",
+        ...scopes.flatMap((scope) => ["--scope", scope]),
       )
         .match(/^Token: (.+)$/m)[1]
         .trim();

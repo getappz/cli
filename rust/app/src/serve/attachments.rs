@@ -190,14 +190,35 @@ fn sweep(dir: &Path, now: i64) {
     }
 }
 
-pub(super) fn delete(authority: &auth::Authority, input: &Value) {
-    let Some(id) = input["attachmentId"].as_str().map(str::trim) else {
-        return;
+/// The stored file of a pending upload; `None` when `id` does not name one.
+pub(crate) fn pending_upload_file(dir: &Path, id: &str) -> Option<Option<PathBuf>> {
+    let Some(("pending", suffix)) = attachment_id(id) else {
+        return None;
     };
+    let dir = dir.join("attachments");
+    let extensions: Vec<&str> = match suffix {
+        Some(ext) => vec![ext],
+        None => IMAGE_TYPES.iter().map(|(_, ext)| *ext).collect(),
+    };
+    Some(
+        extensions
+            .into_iter()
+            .map(|ext| dir.join(format!("{id}.{ext}")))
+            .find(|path| path.is_file()),
+    )
+}
+
+pub(super) fn delete(authority: &auth::Authority, input: &Value) {
+    if let Some(id) = input["attachmentId"].as_str().map(str::trim) {
+        delete_pending(authority.dir(), id);
+    }
+}
+
+pub(crate) fn delete_pending(dir: &Path, id: &str) {
     let Some(("pending", suffix)) = attachment_id(id) else {
         return;
     };
-    let dir = authority.dir().join("attachments");
+    let dir = dir.join("attachments");
     if let Some(ext) = suffix {
         let _ = fs::remove_file(dir.join(format!("{id}.{ext}")));
         let _ = fs::remove_file(dir.join(format!("{id}.{ext}.txt")));

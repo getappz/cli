@@ -455,6 +455,38 @@ fn workflow_read(authority: &auth::Authority, sid: &str, id: &RpcId, input: &Val
         }
     }
 }
+/// `cloud.installRelayClient`: Node's progress events, then `complete` with the client.
+fn install_relay_client(
+    authority: &auth::Authority,
+    session: &str,
+    id: &RpcId,
+    span: Span,
+    frames: &tokio::sync::mpsc::UnboundedSender<(RpcId, Value, bool)>,
+) {
+    let chunk = |event| {
+        let frame = json!({"_tag":"Chunk","requestId":id,"values":[event]});
+        let _ = frames.send((id.clone(), frame, false));
+    };
+    let reply = if !authority.has_scope(session, "relay:write") {
+        scope_denied(id, "relay:write")
+    } else {
+        let installed = crate::connect_cli::install_with_progress(authority.dir(), &mut |stage| {
+            chunk(json!({"type":"progress","stage":stage}));
+        });
+        match installed {
+            Ok(status) => {
+                chunk(json!({"type":"complete","status":status}));
+                exit(id, Some(Value::Null))
+            }
+            Err(error) => failure(
+                id,
+                json!({"_tag":"RelayClientInstallFailedError","reason":error.reason,"message":error.message}),
+            ),
+        }
+    };
+    span.finish(observability::reply_exit(&reply));
+    let _ = frames.send((id.clone(), reply, true));
+}
 fn git_action(
     authority: &auth::Authority,
     session: &str,
@@ -749,6 +781,18 @@ async fn process(
                     let span = std::mem::take(&mut rpc);
                     tokio::task::spawn_blocking(move || {
                         git_action(&a, &session, &request_id, &payload, span, &frames)
+                    });
+                    continue;
+                }
+                if input["tag"] == "cloud.installRelayClient" {
+                    actions.insert(id.clone());
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.clone();
+                    let frames = action_frames.clone();
+                    let span = std::mem::take(&mut rpc);
+                    tokio::task::spawn_blocking(move || {
+                        install_relay_client(&a, &session, &request_id, span, &frames)
                     });
                     continue;
                 }
@@ -1940,6 +1984,18 @@ async fn process(
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "cloud.getRelayClientStatus" {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.clone();
+                    tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, "relay:read") {
+                            return scope_denied(&request_id, "relay:read");
+                        }
+                        exit(&request_id, Some(crate::connect_cli::relay_client(a.dir())))
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
                 } else if input["tag"] == "peerLinks.subscribeThread" {
                     let a = authority.clone();
                     let session = sid.clone();
@@ -2077,20 +2133,30 @@ async fn process(
                     .await
                     .unwrap_or_else(|_| exit(id, None))
                 } else if (input["tag"] == "threadHandoff.adopt"
-                    || input["tag"] == "threadHandoff.cancel")
+                    || input["tag"] == "threadHandoff.cancel"
+                    || input["tag"] == "threadHandoff.options"
+                    || input["tag"] == "threadHandoff.start")
                     && input["payload"].is_object()
                 {
                     let a = authority.clone();
                     let session = sid.clone();
                     let request_id = id.to_owned();
                     let payload = input["payload"].clone();
-                    let moved = input["tag"] == "threadHandoff.adopt";
+                    let tag = input["tag"].as_str().unwrap_or_default().to_owned();
                     tokio::task::spawn_blocking(move || {
-                        if !a.has_scope(&session, OPERATE_SCOPE) {
-                            return scope_denied(&request_id, OPERATE_SCOPE);
+                        use crate::provider_jobs::{
+                            thread_handoff::{departure::start, options},
+                            thread_import::{adopt, cancel_move},
+                        };
+                        let (scope, answer): (_, fn(&Path, &Value) -> _) = match tag.as_str() {
+                            "threadHandoff.options" => (READ_SCOPE, options),
+                            "threadHandoff.adopt" => (OPERATE_SCOPE, adopt),
+                            "threadHandoff.start" => (OPERATE_SCOPE, start),
+                            _ => (OPERATE_SCOPE, cancel_move),
+                        };
+                        if !a.has_scope(&session, scope) {
+                            return scope_denied(&request_id, scope);
                         }
-                        use crate::provider_jobs::thread_import::{adopt, cancel_move};
-                        let answer = if moved { adopt } else { cancel_move };
                         match answer(a.dir(), &payload) {
                             Some(Ok(value)) => exit(&request_id, Some(value)),
                             Some(Err(error)) => failure(&request_id, error),

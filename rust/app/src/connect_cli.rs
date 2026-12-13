@@ -1,5 +1,6 @@
 mod install;
 mod oauth;
+pub(crate) use install::install_with_progress;
 pub(crate) mod reachability;
 pub(crate) mod relay;
 
@@ -447,7 +448,8 @@ fn probe_relay_executable(path: PathBuf, source: &str, timeout: Duration) -> Opt
         }))
 }
 
-fn relay_client(state_dir: &Path) -> Value {
+/// Node's `RelayClient.resolve`, which `cloud.getRelayClientStatus` answers with.
+pub(crate) fn relay_client(state_dir: &Path) -> Value {
     let (platform, arch) = relay_platform();
     let executable = relay_executable_name();
     let probe = |path, source| probe_relay_executable(path, source, Duration::from_secs(10));

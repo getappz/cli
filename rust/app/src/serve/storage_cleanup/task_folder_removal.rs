@@ -2,7 +2,7 @@
 //! Nothing calls this yet.
 
 use super::{
-    worktree_checks::{key, run},
+    worktree_checks::{key, real, resolve_path, run, same_path},
     worktree_removal::remove_linked_worktree,
 };
 use crate::serve::layout_commands::{
@@ -53,6 +53,18 @@ fn within(target: &Path, root: &Path) -> bool {
     key(target).starts_with(key(root))
 }
 
+/// Node refuses a checkout whose path the recorded repository no longer registers, such as one
+/// another clone added again.
+fn registered_by(worktree: &Path, repository: &Path) -> bool {
+    let common = |cwd: &Path| {
+        let folder = run(cwd, &["rev-parse", "--git-common-dir"]).ok()?;
+        real(&resolve_path(cwd, folder.trim_end_matches(['\r', '\n']))).ok()
+    };
+    common(worktree)
+        .zip(common(repository))
+        .is_some_and(|(ours, recorded)| same_path(&ours, &recorded))
+}
+
 struct Verdicts<F> {
     inspect: F,
     known: HashMap<PathBuf, Verdict>,
@@ -63,7 +75,19 @@ impl<F: FnMut(&Path, &Path) -> Verdict> Verdicts<F> {
         let inspect = &mut self.inspect;
         self.known
             .entry(checkout.worktree.clone())
-            .or_insert_with(|| inspect(&checkout.worktree, &checkout.repository))
+            .or_insert_with(|| {
+                if registered_by(&checkout.worktree, &checkout.repository) {
+                    return inspect(&checkout.worktree, &checkout.repository);
+                }
+                // Nothing is inspected, as inspecting cleans ignored files.
+                let shown = checkout.worktree.display();
+                Verdict {
+                    keep: Some(format!(
+                        "git worktree remove: fatal: '{shown}' is not a working tree"
+                    )),
+                    force: false,
+                }
+            })
             .clone()
     }
 
@@ -409,6 +433,29 @@ mod tests {
     }
 
     // Making the fixture's links needs Developer Mode or elevation on Windows, as Node's do.
+    #[test]
+    fn a_checkout_another_repository_added_again_stays() {
+        let f = fixture(None);
+        let tree = f.tree.to_str().unwrap();
+        let other = f.source.with_file_name("other");
+        let clone = other.to_str().unwrap();
+        git(&f.source, &["worktree", "remove", tree]);
+        git(&f.source, &["clone", "-q", ".", clone]);
+        git(&other, &["worktree", "add", "-q", "-b", "again", tree]);
+        let mut inspected = false;
+        let removal = remove(&f.db, &f.record, false, Asked::Permitted, |_, _| {
+            inspected = true;
+            Verdict {
+                keep: None,
+                force: false,
+            }
+        })
+        .unwrap();
+        assert!(f.tree.join(".git").is_file(), "{removal:?}");
+        // The verdict cleans ignored files, so it must not run either.
+        assert!(!inspected);
+    }
+
     #[test]
     fn a_kept_checkout_leaves_the_folder_and_its_links() {
         let marker = if cfg!(windows) {

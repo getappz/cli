@@ -34,6 +34,17 @@ pub(super) struct Evidence {
     snooze_limited: bool,
 }
 
+impl Evidence {
+    /// Whether exactly these threads are bound; one that joined after they were listed is not.
+    pub(super) fn lists(&self, ids: &[&str]) -> bool {
+        self.threads.len() == ids.len()
+            && self
+                .threads
+                .iter()
+                .all(|thread| thread["id"].as_str().is_some_and(|id| ids.contains(&id)))
+    }
+}
+
 pub(super) struct Candidate {
     /// The thread the sweep acts for. A deleted one owns alongside its remaining subagents.
     pub(super) thread: String,
@@ -171,11 +182,12 @@ pub(super) fn blocked(
     {
         return Ok(Some("settings changed since check".into()));
     }
-    // Ownership must still be the one checked; a thread with no shared owner stays.
-    let shared = latest.threads.len() + usize::from(candidate.deleted) > 1;
+    // Ownership must still be the one checked, and the candidate's. A deleted thread that no one
+    // else is bound to has no live owner to compare.
+    let alone = candidate.deleted && latest.threads.is_empty();
     if latest.threads != candidate.evidence.threads
         || latest.owner != candidate.evidence.owner
-        || (shared && latest.owner.as_deref() != Some(candidate.thread.as_str()))
+        || (!alone && latest.owner.as_deref() != Some(candidate.thread.as_str()))
     {
         return Ok(Some(
             "thread activity or shared worktree changed since check".into(),
@@ -215,6 +227,10 @@ pub(super) fn remove(
     if let Some(reason) = path_reason(worktree, roots)? {
         return Ok(Some(reason.into()));
     }
+    // The walk takes time, so it runs before the checks of what can change during it.
+    if let Some(reason) = nested_repository(worktree, false)? {
+        return Ok(Some(reason.into()));
+    }
     if let Some(reason) = blocked(state, terminals, candidate, now_ms)? {
         return Ok(Some(reason));
     }
@@ -228,9 +244,6 @@ pub(super) fn remove(
     if let Some(reason) = local_changes(worktree, keep_when)? {
         return Ok(Some(reason));
     }
-    if let Some(reason) = nested_repository(worktree)? {
-        return Ok(Some(reason.into()));
-    }
     let (force, reason) = submodules(worktree, keep_when);
     if reason.is_some() {
         return Ok(reason);
@@ -239,7 +252,7 @@ pub(super) fn remove(
         return Ok(Some(reason));
     }
     // Forced removal already discards local files; do not widen its final-check window.
-    if keep_when == "tracked-changes" && !force {
+    if keep_when == "tracked-changes" && !force && has_git_file(worktree) {
         run(worktree, &["clean", "-ffdx"])?;
     }
     remove_linked_worktree(worktree, force)?;
@@ -274,7 +287,7 @@ fn remove_scratch(
     if folder.join(".git").try_exists()? {
         return Ok(Some("contains a nested Git repository".into()));
     }
-    if let Some(reason) = nested_repository(folder)? {
+    if let Some(reason) = nested_repository(folder, true)? {
         return Ok(Some(reason.into()));
     }
     // The walk takes time, so the cheap checks run again right before removal.
@@ -287,6 +300,11 @@ fn remove_scratch(
 
 fn refuse<T>(message: impl std::fmt::Display) -> Result<T> {
     Err(format!("git worktree remove: fatal: {message}").into())
+}
+
+/// git-annex's symlinked `.git` is refused by the removal, so nothing may be cleaned first.
+pub(super) fn has_git_file(worktree: &Path) -> bool {
+    fs::symlink_metadata(worktree.join(".git")).is_ok_and(|metadata| metadata.is_file())
 }
 
 /// Node's `removeLinkedWorktree`: Git drops a worktree's metadata even when it fails partway, so
@@ -395,6 +413,7 @@ fn delete(path: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use super::super::worktree_checks::AFTER_WALK;
     use super::*;
     use rusqlite::{Connection, params};
     use std::process::Command;
@@ -481,7 +500,11 @@ pub(super) mod tests {
         fn thread(&self, id: &str) {
             let payload = json!({"modelSelection":{"model":"m"}, "branch":"task",
                 "worktreePath": self.tree, "lineage":{"rootThreadId": id}});
-            Connection::open(self.base().join("statev2.sqlite"))
+            Self::insert(&self.base(), id, &payload);
+        }
+
+        pub(in super::super) fn insert(base: &Path, id: &str, payload: &Value) {
+            Connection::open(base.join("statev2.sqlite"))
                 .unwrap()
                 .execute(
                     "INSERT INTO orchestration_v2_projection_threads
@@ -559,6 +582,139 @@ pub(super) mod tests {
 
         state.thread("other");
         kept("thread activity or shared worktree changed since check");
+    }
+
+    fn settings(state: &State, cleanup: Value) {
+        let settings = json!({"storageCleanup": cleanup}).to_string();
+        fs::write(state.base().join("settings.json"), settings).unwrap();
+    }
+
+    /// Moves thread `t` to a scratch folder and reads it as a sweep does.
+    fn scratch(state: &State) -> Candidate {
+        settings(
+            state,
+            json!({"worktreeAfterDays":1,"worktreeKeepWhen":"tracked-changes"}),
+        );
+        let folder = state.base().join("scratch").join("t");
+        fs::create_dir_all(&folder).unwrap();
+        Connection::open(state.base().join("statev2.sqlite"))
+            .unwrap()
+            .execute(
+                "UPDATE orchestration_v2_projection_threads
+                 SET payload_json=json_remove(json_set(payload_json,'$.worktreePath',?1),'$.branch')",
+                [folder.to_str().unwrap()],
+            )
+            .unwrap();
+        let resolved = worktree_rules::settings(&state.base()).unwrap();
+        Candidate {
+            thread: "t".into(),
+            project: "p".into(),
+            deleted: false,
+            git: None,
+            rules: worktree_rules::resolve(&resolved, Some("p")),
+            evidence: evidence(&state.base(), &folder, "t", false, NOW).unwrap(),
+            worktree: folder,
+        }
+    }
+
+    #[test]
+    fn a_bare_repository_at_the_root_of_a_scratch_folder_stays() {
+        let state = State::new();
+        let candidate = scratch(&state);
+        git(&candidate.worktree, &["init", "-q", "--bare", "."]);
+        assert_eq!(
+            state.remove(&candidate).as_deref(),
+            Some("contains a nested Git repository")
+        );
+        assert!(candidate.worktree.join("HEAD").is_file());
+    }
+
+    #[test]
+    fn a_file_written_during_the_folder_walk_keeps_the_worktree() {
+        let state = State::new();
+        settings(
+            &state,
+            json!({"worktreeAfterDays":1,"worktreeKeepWhen":"any-local-files"}),
+        );
+        fs::write(state.repo.join(".git/info/exclude"), "secret\n").unwrap();
+        let candidate = state.candidate();
+        let secret = state.tree.join("secret");
+        AFTER_WALK.set(Some(Box::new(move || fs::write(secret, "x").unwrap())));
+        assert_eq!(
+            state.remove(&candidate).as_deref(),
+            Some("has ignored files (secret)")
+        );
+        assert!(state.tree.join("secret").exists());
+    }
+
+    #[test]
+    fn a_thread_bound_during_the_folder_walk_keeps_the_worktree() {
+        let state = State::new();
+        let candidate = state.candidate();
+        let (base, tree) = (state.base(), state.tree.clone());
+        AFTER_WALK.set(Some(Box::new(move || {
+            let payload = json!({"branch":"task","worktreePath":tree,
+                "lineage":{"rootThreadId":"late"}});
+            State::insert(&base, "late", &payload);
+        })));
+        assert_eq!(
+            state.remove(&candidate).as_deref(),
+            Some("thread activity or shared worktree changed since check")
+        );
+        assert!(state.tree.join(".git").is_file());
+    }
+
+    #[test]
+    fn the_owner_must_be_the_candidate_even_when_alone() {
+        let state = State::new();
+        let mut candidate = state.candidate();
+        candidate.thread = "someone-else".into();
+        assert_eq!(
+            state.remove(&candidate).as_deref(),
+            Some("thread activity or shared worktree changed since check")
+        );
+        assert!(state.tree.exists());
+    }
+
+    #[test]
+    fn a_deleted_thread_with_no_one_left_on_it_loses_its_worktree() {
+        let state = State::new();
+        Connection::open(state.base().join("statev2.sqlite"))
+            .unwrap()
+            .execute(
+                "UPDATE orchestration_v2_projection_threads SET deleted_at=?1",
+                [BEFORE],
+            )
+            .unwrap();
+        let mut candidate = state.candidate();
+        candidate.deleted = true;
+        candidate.evidence = evidence(&state.base(), &state.tree, "t", true, NOW).unwrap();
+        assert_eq!(state.remove(&candidate), None);
+    }
+
+    // Git on Windows does not follow a linked `.git`, so the branch check already keeps it there.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_git_folder_is_refused_before_anything_is_cleaned() {
+        let state = State::new();
+        settings(
+            &state,
+            json!({"worktreeAfterDays":1,"worktreeKeepWhen":"tracked-changes"}),
+        );
+        fs::write(state.repo.join(".git/info/exclude"), "secret\n").unwrap();
+        fs::write(state.tree.join("secret"), "x").unwrap();
+        let candidate = state.candidate();
+        // git-annex replaces the `.git` file with a link to the worktree's Git folder.
+        let git_file = state.tree.join(".git");
+        let admin = run(&state.tree, &["rev-parse", "--absolute-git-dir"]).unwrap();
+        let admin = resolve_path(&state.tree, admin.trim());
+        fs::remove_file(&git_file).unwrap();
+        std::os::unix::fs::symlink(&admin, &git_file).unwrap();
+        let manager = Manager::new(&state.base());
+        let result = remove(&state.base(), &manager, &state.roots, &candidate, NOW);
+        assert!(state.tree.join("secret").exists(), "{result:?}");
+        let said = format!("{result:?}");
+        assert!(said.contains("not a working tree"), "{said}");
     }
 
     #[test]

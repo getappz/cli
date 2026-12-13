@@ -59,7 +59,7 @@ fn inspect(
         return Ok(Some(reason.into()));
     }
     if let Some(reason) =
-        nested_repository(worktree).unwrap_or(Some("worktree could not be fully inspected"))
+        nested_repository(worktree, false).unwrap_or(Some("worktree could not be fully inspected"))
     {
         return Ok(Some(reason.into()));
     }
@@ -590,14 +590,24 @@ fn dangling_gitfile(path: &Path, directory: &Path) -> bool {
     !network && matches!(directory.join(target).try_exists(), Ok(false))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Runs once at the end of the next walk, for tests of what changes during one.
+    pub(super) static AFTER_WALK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+}
+
 /// Git status omits ignored repositories, and worktree removal deletes them.
-/// Registered submodules have their own recursive checks.
-pub(super) fn nested_repository(worktree: &Path) -> Check<Option<&'static str>> {
+/// Registered submodules have their own recursive checks. A `plain` folder is not a checkout, so a
+/// repository at its root counts like one below it.
+pub(super) fn nested_repository(worktree: &Path, plain: bool) -> Check<Option<&'static str>> {
     const INCOMPLETE: Option<&str> = Some("worktree could not be fully inspected");
     let root = real(worktree).map_err(text)?;
-    let mut repositories = HashSet::from([key(&root)]);
+    let mut repositories = HashSet::new();
+    if !plain {
+        repositories.insert(key(&root));
+    }
     let mut module_stores = Vec::new();
-    if root.join(".gitmodules").try_exists().map_err(text)? {
+    if !plain && root.join(".gitmodules").try_exists().map_err(text)? {
         let Some(submodules) = populated_submodules(&root)? else {
             return Ok(INCOMPLETE);
         };
@@ -641,6 +651,10 @@ pub(super) fn nested_repository(worktree: &Path) -> Check<Option<&'static str>> 
             return Ok(INCOMPLETE);
         }
         pending.extend(names.iter().map(|name| target.join(name)));
+    }
+    #[cfg(test)]
+    if let Some(changed) = AFTER_WALK.take() {
+        changed();
     }
     Ok(None)
 }

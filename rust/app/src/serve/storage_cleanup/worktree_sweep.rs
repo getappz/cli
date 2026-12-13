@@ -10,7 +10,9 @@ use super::{
         path_reason, real, resolve_path, run, submodules,
     },
     worktree_owner::{owner, settlement_chain},
-    worktree_removal::{self, Candidate, Checkout, blocked, evidence, path_key, project_roots},
+    worktree_removal::{
+        self, Candidate, Checkout, blocked, evidence, has_git_file, path_key, project_roots,
+    },
     worktree_rules::{self, Facts, Rules},
     worktree_shipped::{Remotes, Worktree, shipped},
 };
@@ -295,7 +297,10 @@ impl Sweep<'_> {
         } else {
             by_id.get(id(&picked.thread)).copied()
         };
-        let Some(thread) = thread.filter(|_| bound.len() == group.len()) else {
+        // The age, idle and branch checks below read `group`, listed when the sweep began.
+        let listed: Vec<&str> = group.iter().map(|member| id(&member.thread)).collect();
+        let complete = bound.len() == group.len() && evidence.lists(&listed);
+        let Some(thread) = thread.filter(|_| complete) else {
             return keep("thread activity or shared worktree changed since check");
         };
         let mut members = bound.clone();
@@ -562,7 +567,7 @@ impl Sweep<'_> {
         {
             return keep(reason.into());
         }
-        if let Some(reason) = nested_repository(worktree)? {
+        if let Some(reason) = nested_repository(worktree, false)? {
             return keep(reason.into());
         }
         // What follows deletes ignored files under these rules.
@@ -577,7 +582,7 @@ impl Sweep<'_> {
                 force,
             });
         }
-        if rules.keep_when == "tracked-changes" && !force {
+        if rules.keep_when == "tracked-changes" && !force && has_git_file(worktree) {
             run(worktree, &["clean", "-ffdx"])?;
         }
         Ok(Verdict {
@@ -685,6 +690,7 @@ fn parent_branches(thread: &Value, by_id: &HashMap<&str, &Value>) -> Vec<String>
 
 #[cfg(test)]
 mod tests {
+    use super::super::worktree_checks::AFTER_WALK;
     use super::super::worktree_removal::tests::{NOW, State};
     use super::*;
 
@@ -731,6 +737,43 @@ mod tests {
         assert_eq!(removed[0].0, "removed");
         assert!(!state.tree.exists());
         assert_eq!(sweep(&state), []);
+    }
+
+    #[test]
+    fn a_thread_that_joins_during_the_sweep_keeps_its_worktree() {
+        let state = state();
+        state.project();
+        let base = state.base();
+        let later = state.roots[0].join("zlater");
+        let add = [
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "later",
+            later.to_str().unwrap(),
+        ];
+        run(&state.repo, &add).unwrap();
+        let payload = json!({"branch":"later","worktreePath":later,"lineage":{"rootThreadId":"u"}});
+        State::insert(&base, "u", &payload);
+        // A side chat opens and finishes on the second worktree while the first is walked.
+        let (side_base, side_tree) = (base.clone(), later.clone());
+        AFTER_WALK.set(Some(Box::new(move || {
+            let payload = json!({"branch":"later","worktreePath":side_tree,
+                "lineage":{"rootThreadId":"u","parentThreadId":"u",
+                    "relationshipToParent":"fork","sideChat":true}});
+            State::insert(&side_base, "side", &payload);
+        })));
+        let entries = sweep(&state);
+        assert!(later.exists(), "{entries:?}");
+        assert_eq!(
+            entries[1],
+            one(
+                "kept",
+                "Thread activity or shared worktree changed since check"
+            )[0],
+            "{entries:?}"
+        );
     }
 
     #[test]

@@ -16,6 +16,9 @@ type Get<'a> = dyn Fn(&str) -> Result<Option<Value>, String> + 'a;
 /// Renaming a fork or deleting a pull request moves nothing in the list, so it is re-read in full.
 const MAX_AGE: Duration = Duration::from_secs(60 * 60);
 
+/// Node has no cap; this one only stops a server that never runs out, at 50,000 pull requests.
+const MAX_PAGES: usize = 1000;
+
 #[derive(Default)]
 struct Remembered {
     pulls: HashMap<u64, Value>,
@@ -121,7 +124,7 @@ fn read_all(
     };
     let mut newest = since;
     let mut last = Vec::new();
-    for page in 1.. {
+    for page in 1..=MAX_PAGES {
         let items = match first.take() {
             Some(items) => items,
             None => listed(
@@ -177,7 +180,7 @@ pub(super) fn pulls(
         let mut found = Vec::new();
         let mut page = 1;
         let mut last = Vec::new();
-        while found.len() < PAGE {
+        while found.len() < PAGE && page <= MAX_PAGES {
             let items = listed(
                 get,
                 &format!(
@@ -295,6 +298,26 @@ mod tests {
             };
             let found = pulls(&get, &Cache::default(), "h", "o/r", "topic", false).unwrap();
             assert_eq!((*asked.borrow(), found.len()), (requests, matches));
+        }
+    }
+
+    #[test]
+    fn a_server_that_never_runs_out_is_not_asked_forever() {
+        // Filtering on `head=`, then not.
+        for other in ["topic", "other"] {
+            let asked = RefCell::new(0);
+            let get = |path: &str| {
+                if path.contains("/pulls/") {
+                    return Ok(None);
+                }
+                *asked.borrow_mut() += 1;
+                assert!(*asked.borrow() <= MAX_PAGES + 1, "still paging at {path}");
+                // A new merged pull request on every page, none of them the open one asked for.
+                Ok(Some(json!([{"number":*asked.borrow(),"state":"closed",
+                    "head":{"ref":other,"label":other}}])))
+            };
+            let found = pulls(&get, &Cache::default(), "h", "o/r", "topic", true).unwrap();
+            assert!(found.is_empty());
         }
     }
 

@@ -82,7 +82,8 @@ fn bitbucket(get: &Get, repository: &str, branch: &str, open: bool) -> Result<Ve
     };
     let branch = branch.replace('"', "\\\"");
     let mut query = url::form_urlencoded::Serializer::new(String::new());
-    query.append_pair("pagelen", &if open { 1 } else { PAGE }.to_string());
+    // Node asks for one open row, which can be a fork's branch of the same name.
+    query.append_pair("pagelen", &PAGE.to_string());
     query.append_pair("sort", "-updated_on");
     query.append_pair("q", &format!("source.branch.name = \"{branch}\" AND {any}"));
     for state in states {
@@ -459,16 +460,31 @@ mod tests {
                 "destination":{"branch":{"name":"main"},"repository":{"full_name":"ws/app"}}}]})
         });
         let found = bitbucket(&get, "ws/app", "a/b", true).unwrap();
-        bitbucket(&get, "ws/app", "a/b", false).unwrap();
-        assert!(asked.borrow()[1].contains("?pagelen=20&"));
         assert_eq!(found[0]["state"], "CLOSED");
         assert_eq!(found[0]["isCrossRepository"], true);
         assert_eq!(found[0]["headRepositoryOwner"]["login"], "me");
         assert_eq!(
             asked.borrow()[0],
-            "/repositories/ws/app/pullrequests?pagelen=1&sort=-updated_on\
+            "/repositories/ws/app/pullrequests?pagelen=20&sort=-updated_on\
              &q=source.branch.name+%3D+%22a%2Fb%22+AND+state+%3D+%22OPEN%22&state=OPEN"
         );
+    }
+
+    #[test]
+    fn bitbucket_finds_its_open_pull_request_behind_a_forks() {
+        let get = |path: &str| {
+            let length = path.split("pagelen=").nth(1).unwrap();
+            let length: usize = length.split('&').next().unwrap().parse().unwrap();
+            // A fork's branch of the same name, updated last.
+            let values: Vec<_> = [2, 1]
+                .iter()
+                .take(length)
+                .map(|id| json!({"id":id}))
+                .collect();
+            Ok(json!({ "values": values }))
+        };
+        let found = bitbucket(&get, "ws/app", "topic", true).unwrap();
+        assert_eq!(found.len(), 2);
     }
 
     #[test]

@@ -3,9 +3,12 @@ use axum::extract::{
     FromRequestParts, WebSocketUpgrade,
     ws::{Message, WebSocket},
 };
+mod guest_share;
 mod provider_auth;
 mod provider_install;
+mod provider_session;
 mod subscriptions;
+pub(super) use subscriptions::repository_changed;
 mod update;
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd, serde::Serialize)]
@@ -33,6 +36,7 @@ pub(super) async fn upgrade(
     config: Arc<Value>,
     lifecycle: lifecycle::Lifecycle,
     codex: Arc<crate::provider_run::CodexPool>,
+    connector: Arc<crate::connect_cli::reachability::ConnectorState>,
     request: Request,
 ) -> Response {
     let deny = rejection(&request);
@@ -103,6 +107,7 @@ pub(super) async fn upgrade(
                 &span,
                 http_sources,
                 codex,
+                connector,
             )
             .await;
             span.set_attribute("http.response.status_code", 101);
@@ -131,10 +136,14 @@ fn read_denied(id: &RpcId) -> Value {
 fn scope_denied(id: &RpcId, scope: &str) -> Value {
     let legacy_scope = match scope {
         "filesystem:read" | "diagnostics:read" => READ_SCOPE,
-        "settings:write" | "providers:manage" | "preview:operate" | "environment:maintain" => {
-            OPERATE_SCOPE
-        }
+        "settings:write"
+        | "providers:manage"
+        | "preview:operate"
+        | "environment:maintain"
+        | "source-control:write"
+        | "filesystem:write" => OPERATE_SCOPE,
         "terminal:read" => "terminal:operate",
+        "relay:configure" => "relay:write",
         _ => scope,
     };
     failure(
@@ -159,6 +168,23 @@ fn thread_id(input: &Value) -> Option<&str> {
     input["payload"]["threadId"]
         .as_str()
         .filter(|id| !id.is_empty() && *id == id.trim())
+}
+
+/// A linked environment's thread page or item, as the reply frame.
+fn peer_thread_read(authority: &auth::Authority, session: &str, id: &RpcId, history: bool, payload: &Value) -> Value {
+    if !authority.has_scope(session, READ_SCOPE) {
+        return read_denied(id);
+    }
+    let reply = if history {
+        crate::environment_cli::thread::history(authority.dir(), payload)
+    } else {
+        crate::environment_cli::thread::item(authority.dir(), payload)
+    };
+    match reply {
+        Some(Ok(value)) => exit(id, Some(value)),
+        Some(Err(error)) => failure(id, error),
+        None => exit(id, None),
+    }
 }
 
 fn launch_thread(authority: &auth::Authority, session: &str, id: &RpcId, payload: &Value) -> Value {
@@ -249,6 +275,10 @@ fn dispatch_command(
     let dispatched = if matches!(command_type, "thread.settle" | "thread.unsettle") {
         crate::provider_jobs::settlement::dispatch(authority.dir(), payload, authorized, |thread| {
             authority.terminals.close_on_settle(thread);
+        })
+    } else if command_type == "thread.delete" {
+        crate::provider_jobs::delete::dispatch(authority.dir(), payload, authorized, |thread| {
+            authority.release_deleted_thread(thread)
         })
     } else {
         crate::provider_jobs::dispatch_browser_command(authority.dir(), payload, authorized)
@@ -424,6 +454,70 @@ fn workflow_read(authority: &auth::Authority, sid: &str, id: &RpcId, input: &Val
         }
     }
 }
+/// `cloud.installRelayClient`: Node's progress events, then `complete` with the client.
+fn install_relay_client(
+    authority: &auth::Authority,
+    session: &str,
+    id: &RpcId,
+    span: Span,
+    frames: &tokio::sync::mpsc::UnboundedSender<(RpcId, Value, bool)>,
+) {
+    let chunk = |event| {
+        let frame = json!({"_tag":"Chunk","requestId":id,"values":[event]});
+        let _ = frames.send((id.clone(), frame, false));
+    };
+    let reply = if !authority.has_scope(session, "relay:write") {
+        scope_denied(id, "relay:write")
+    } else {
+        let installed = crate::connect_cli::install_with_progress(authority.dir(), &mut |stage| {
+            chunk(json!({"type":"progress","stage":stage}));
+        });
+        match installed {
+            Ok(status) => {
+                chunk(json!({"type":"complete","status":status}));
+                exit(id, Some(Value::Null))
+            }
+            Err(error) => failure(
+                id,
+                json!({"_tag":"RelayClientInstallFailedError","reason":error.reason,"message":error.message}),
+            ),
+        }
+    };
+    span.finish(observability::reply_exit(&reply));
+    let _ = frames.send((id.clone(), reply, true));
+}
+fn git_action(
+    authority: &auth::Authority,
+    session: &str,
+    id: &RpcId,
+    payload: &Value,
+    span: Span,
+    frames: &tokio::sync::mpsc::UnboundedSender<(RpcId, Value, bool)>,
+) {
+    let reply = if authority.has_scope(session, OPERATE_SCOPE) {
+        let project = authority.project_of(payload);
+        let result = super::git_stacked::run(
+            authority.dir(),
+            project.as_deref(),
+            payload,
+            &mut |event| {
+                let frame = json!({"_tag":"Chunk","requestId":id,"values":[event]});
+                let _ = frames.send((id.clone(), frame, false));
+            },
+        );
+        authority.git_refs.invalidate();
+        super::git_pr::forget(payload["cwd"].as_str().unwrap_or_default());
+        subscriptions::repository_changed();
+        match result {
+            Ok(()) => exit(id, Some(Value::Null)),
+            Err(cause) => failure(id, cause),
+        }
+    } else {
+        scope_denied(id, OPERATE_SCOPE)
+    };
+    span.finish(observability::reply_exit(&reply));
+    let _ = frames.send((id.clone(), reply, true));
+}
 struct Pending {
     id: RpcId,
     canceled: Arc<std::sync::atomic::AtomicBool>,
@@ -453,6 +547,7 @@ async fn process(
     connection: &Span,
     http_sources: bool,
     codex: Arc<crate::provider_run::CodexPool>,
+    connector: Arc<crate::connect_cli::reachability::ConnectorState>,
 ) {
     let activity = authority.activity.connect();
     let mut pending: Option<Pending> = None;
@@ -460,6 +555,9 @@ async fn process(
     let mut streams = subscriptions::Subscriptions::new(lifecycle, http_sources);
     let (find_frames, mut find_results) = tokio::sync::mpsc::unbounded_channel();
     let mut commits = crate::provider_jobs::projection_commits();
+    // Frames of running git actions; the flag marks an action's last one.
+    let (action_frames, mut action_results) = tokio::sync::mpsc::unbounded_channel();
+    let mut actions = std::collections::BTreeSet::<RpcId>::new();
     let mut timer = tokio::time::interval(Duration::from_millis(500));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -472,10 +570,14 @@ async fn process(
             }
         }
         let message = tokio::select! {
-            changed = streams.lifecycle_changed() => {
-                if !changed { break; }
-                continue;
-            }
+            wake = streams.wake() => match wake {
+                None => break,
+                Some(None) => continue,
+                Some(Some(frame)) => {
+                    if socket.send(reply_frame(frame)).await.is_err() { break; }
+                    continue;
+                }
+            },
             commit=commits.recv(), if streams.has_threads()=> {
                 match commit {
                     Ok(thread) => streams.mark_dirty(Some(&thread)),
@@ -518,6 +620,14 @@ async fn process(
                 }
                 continue;
             }
+            Some((id, frame, last))=action_results.recv()=> {
+                // An interrupted call's action runs on, unanswered.
+                let listening = if last { actions.remove(&id) } else { actions.contains(&id) };
+                if listening && socket.send(reply_frame(frame)).await.is_err() {
+                    break;
+                }
+                continue;
+            }
             message=socket.recv()=>message
         };
         let body = match message {
@@ -549,6 +659,12 @@ async fn process(
                     && p.id == id
                 {
                     p.canceled.store(true, std::sync::atomic::Ordering::Release);
+                }
+                if actions.remove(&id) {
+                    let reply = json!({"_tag":"Exit","requestId":id,"exit":{"_tag":"Failure","cause":[{"_tag":"Interrupt","fiberId":null}]}});
+                    if socket.send(reply_frame(reply)).await.is_err() {
+                        break;
+                    }
                 }
                 if updating.as_ref().is_some_and(|update| update.id == id) {
                     // Dropping the subscription leaves the accepted update running.
@@ -587,12 +703,33 @@ async fn process(
                 let id = &id;
                 if streams.contains(id)
                     || pending.as_ref().is_some_and(|p| &p.id == id)
+                    || actions.contains(id)
                     || updating.as_ref().is_some_and(|update| &update.id == id)
                 {
                     break;
                 }
                 if let Some(method) = input["tag"].as_str() {
                     rpc = observability::rpc_span(method, connection);
+                }
+                // Answered while the launch it cancels is still out.
+                if input["tag"] == "worktreeSetup.cancel" && input["payload"].is_object() {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.clone();
+                    let thread = input["payload"]["threadId"].as_str().unwrap_or_default().to_owned();
+                    let reply = tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, OPERATE_SCOPE) {
+                            return scope_denied(&request_id, OPERATE_SCOPE);
+                        }
+                        let cancelled = crate::worktree_setup::cancel(&thread);
+                        exit(&request_id, Some(json!({"cancelled":cancelled})))
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None));
+                    if socket.send(reply_frame(reply)).await.is_err() {
+                        break;
+                    }
+                    continue;
                 }
                 if input["tag"] == "server.listTextGeneratorModels"
                     && pending.is_none()
@@ -647,6 +784,90 @@ async fn process(
                     pending = Some(Pending {
                         id: id.clone(),
                         canceled,
+                        framed: true,
+                        task,
+                        span: std::mem::take(&mut rpc),
+                    });
+                    continue;
+                }
+                if input["tag"] == "git.runStackedAction" {
+                    actions.insert(id.clone());
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.clone();
+                    let payload = input["payload"].clone();
+                    let frames = action_frames.clone();
+                    let span = std::mem::take(&mut rpc);
+                    tokio::task::spawn_blocking(move || {
+                        git_action(&a, &session, &request_id, &payload, span, &frames)
+                    });
+                    continue;
+                }
+                if input["tag"] == "cloud.installRelayClient" {
+                    actions.insert(id.clone());
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.clone();
+                    let frames = action_frames.clone();
+                    let span = std::mem::take(&mut rpc);
+                    tokio::task::spawn_blocking(move || {
+                        install_relay_client(&a, &session, &request_id, span, &frames)
+                    });
+                    continue;
+                }
+                // Probing candidate executables can take seconds each: the socket keeps reading.
+                if input["tag"] == "cloud.getRelayClientStatus" {
+                    actions.insert(id.clone());
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.clone();
+                    let frames = action_frames.clone();
+                    let span = std::mem::take(&mut rpc);
+                    tokio::task::spawn_blocking(move || {
+                        let reply = if a.has_scope(&session, "relay:read") {
+                            exit(&request_id, Some(crate::connect_cli::relay_client(a.dir())))
+                        } else {
+                            scope_denied(&request_id, "relay:read")
+                        };
+                        span.finish(observability::reply_exit(&reply));
+                        let _ = frames.send((request_id, reply, true));
+                    });
+                    continue;
+                }
+                // A launch can spend a while fetching and checking out: the socket keeps reading
+                // frames and sending `subscribeWorktreeSetup` snapshots meanwhile.
+                if input["tag"] == "orchestration.launchThread" && pending.is_none() {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.clone();
+                    let payload = input["payload"].clone();
+                    let task = tokio::task::spawn_blocking(move || {
+                        Some(launch_thread(&a, &session, &request_id, &payload))
+                    });
+                    pending = Some(Pending {
+                        id: id.clone(),
+                        canceled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                        framed: true,
+                        task,
+                        span: std::mem::take(&mut rpc),
+                    });
+                    continue;
+                }
+                if let Some(tag @ ("peerLinks.threadHistoryPage" | "peerLinks.threadItem")) = input["tag"].as_str()
+                    && pending.is_none()
+                {
+                    // The linked environment can take a while to answer: the socket keeps reading frames.
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.clone();
+                    let payload = input["payload"].clone();
+                    let history = tag == "peerLinks.threadHistoryPage";
+                    let task = tokio::task::spawn_blocking(move || {
+                        Some(peer_thread_read(&a, &session, &request_id, history, &payload))
+                    });
+                    pending = Some(Pending {
+                        id: id.clone(),
+                        canceled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                         framed: true,
                         task,
                         span: std::mem::take(&mut rpc),
@@ -875,7 +1096,7 @@ async fn process(
                                 &agent_sessions::Host::current(a.dir()),
                                 &payload,
                             ),
-                            "server.runStorageCleanup" => Ok(super::storage_cleanup::sweep(a.dir(), "manual")),
+                            "server.runStorageCleanup" => Ok(super::storage_cleanup::sweep(a.dir(), "manual", &a.terminals)),
                             _ => Ok(a.source_control_discovery.read(a.dir())),
                         };
                         if !a.has_scope(&session, scope) { return scope_denied(&request_id, scope); }
@@ -1001,6 +1222,7 @@ async fn process(
                             | "subscribeResourceTelemetry"
                             | "orchestration.subscribeShell"
                             | "orchestration.subscribeThread"
+                            | "orchestration.subscribeCommandOutput"
                             | "scheduledTasks.subscribe"
                             | "pullRequests.subscribeRefreshes"
                             | "pullRequests.subscribeLinkedThreadRefreshes"
@@ -1207,6 +1429,28 @@ async fn process(
                         }
                         _ => exit(id, None),
                     }
+                } else if input["tag"] == "tools.list" {
+                    let a = authority.clone();
+                    let config = config.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, READ_SCOPE) {
+                            return read_denied(&request_id);
+                        }
+                        let state = rpc_config::state(a.dir(), false);
+                        let providers = rpc_config::snapshot(a.dir(), &config, state);
+                        match agent_tools::list(a.dir(), &providers["providers"], &payload) {
+                            Ok(tools) => exit(&request_id, Some(tools)),
+                            Err(message) => failure(
+                                &request_id,
+                                json!({"_tag":"AgentToolsListError","message":message}),
+                            ),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
                 } else if input["tag"] == "orchestration.getThreadProjection" {
                     if let Some(thread_id) = thread_id(&input) {
                         let a = authority.clone();
@@ -1316,6 +1560,37 @@ async fn process(
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))
+                } else if let Some(method @ ("provider.mcpSignIn.start" | "provider.mcpSignIn.complete" | "provider.uploadFeedback")) = input["tag"].as_str() {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let payload = input["payload"].clone();
+                    let method = method.to_owned();
+                    tokio::task::spawn_blocking(move || {
+                        let method = method.as_str();
+                        let scope = if method == "provider.uploadFeedback" { "orchestration:operate" } else { "providers:manage" };
+                        if !a.has_scope(&session, scope) {
+                            return scope_denied(&request_id, scope);
+                        }
+                        let Ok(db) = shell::open(a.dir()) else { return exit(&request_id, None) };
+                        failure(&request_id, match method {
+                            "provider.uploadFeedback" => provider_session::upload_feedback(&db, &payload),
+                            _ => provider_session::mcp_sign_in(&db, &payload, method == "provider.mcpSignIn.complete"),
+                        })
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "orchestration.subscribePromptSuggestion" {
+                    // Rust produces no prompt suggestions, so the stream holds Node's `null` and stays open.
+                    if thread_id(&input).is_none() {
+                        exit(id, None)
+                    } else if !authority.has_scope(&sid, READ_SCOPE) {
+                        read_denied(id)
+                    } else if streams.start(id, &input) {
+                        json!({"_tag":"Chunk","requestId":id,"values":[null]})
+                    } else {
+                        exit(id, None)
+                    }
                 } else if input["tag"] == "provider.consumeResetCredit"
                     && input["payload"].get("sourceId").is_some()
                 {
@@ -1547,6 +1822,8 @@ async fn process(
                             | "orchestration.getThreadLinkMetadata"
                             | "orchestration.getWorktreeThreadIds"
                             | "orchestration.getOlderSettledThreads"
+                            | "orchestration.getTurnDiff"
+                            | "orchestration.getFullThreadDiff"
                     )
                 ) {
                     let a = authority.clone();
@@ -1578,6 +1855,14 @@ async fn process(
                                     "Failed to load the thread family",
                                 )
                             }
+                            "orchestration.getTurnDiff" => (
+                                crate::provider_jobs::checkpoint_diff::read(a.dir(), &payload, false),
+                                "Failed to load turn diff",
+                            ),
+                            "orchestration.getFullThreadDiff" => (
+                                crate::provider_jobs::checkpoint_diff::read(a.dir(), &payload, true),
+                                "Failed to load full thread diff",
+                            ),
                             "orchestration.getOlderSettledThreads" => (
                                 shell::older_settled(a.dir(), &payload),
                                 "Failed to load older settled threads",
@@ -1603,7 +1888,13 @@ async fn process(
                             Err(_) => failure(
                                 &request_id,
                                 json!({
-                                    "_tag":"OrchestrationV2GetShellSnapshotError",
+                                    "_tag":match tag.as_str() {
+                                        "orchestration.getTurnDiff" => "OrchestrationGetTurnDiffError",
+                                        "orchestration.getFullThreadDiff" => {
+                                            "OrchestrationGetFullThreadDiffError"
+                                        }
+                                        _ => "OrchestrationV2GetShellSnapshotError",
+                                    },
                                     "message":message
                                 }),
                             ),
@@ -1785,6 +2076,31 @@ async fn process(
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "peerLinks.subscribeThread" {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let permitted = tokio::task::spawn_blocking(move || a.has_scope(&session, READ_SCOPE))
+                        .await
+                        .unwrap_or(false);
+                    if !permitted {
+                        read_denied(id)
+                    } else if streams.start_relay(id, authority.dir(), &input) {
+                        rpc.finish(Exit::Success);
+                        continue;
+                    } else {
+                        exit(id, None)
+                    }
+                } else if let Some(tag @ ("peerLinks.threadHistoryPage" | "peerLinks.threadItem")) = input["tag"].as_str() {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.clone();
+                    let payload = input["payload"].clone();
+                    let history = tag == "peerLinks.threadHistoryPage";
+                    tokio::task::spawn_blocking(move || {
+                        peer_thread_read(&a, &session, &request_id, history, &payload)
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
                 } else if input["tag"] == "peerLinks.names" && input["payload"].is_object() {
                     let a = authority.clone();
                     let sid = sid.clone();
@@ -1793,6 +2109,90 @@ async fn process(
                         .ok()
                         .flatten();
                     exit(id, result)
+                } else if let Some(tag @ ("peerLinks.pairClient" | "peerLinks.pairLink")) = input["tag"].as_str()
+                    && input["payload"].is_object()
+                {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let client = tag == "peerLinks.pairClient";
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        // Handing out access takes holding it: the caller gets back a credential it can spend itself.
+                        let held = if client {
+                            Vec::new()
+                        } else {
+                            crate::environment_cli::pair::link_access(&payload)
+                                .and_then(crate::environment_cli::access)
+                                .unwrap_or_default()
+                        };
+                        if let Some(scope) = std::iter::once("access:write").chain(held).find(|scope| !a.has_scope(&session, scope)) {
+                            return scope_denied(&request_id, scope);
+                        }
+                        let label = a.client_session_label(&session);
+                        let reply = if client {
+                            crate::environment_cli::pair::pair_client(a.dir(), &payload, &a.scopes(&session), &label)
+                        } else {
+                            crate::environment_cli::pair::pair_link(a.dir(), &payload, &label)
+                        };
+                        match reply {
+                            Some(Ok(value)) => exit(&request_id, Some(value)),
+                            Some(Err(error)) => failure(&request_id, error),
+                            None => exit(&request_id, None),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "shell.openInEditor" && input["payload"].is_object() {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, OPERATE_SCOPE) {
+                            return scope_denied(&request_id, OPERATE_SCOPE);
+                        }
+                        match super::editors::launch(&payload) {
+                            Ok(()) => exit(&request_id, Some(Value::Null)),
+                            Err(Some(error)) => failure(&request_id, error),
+                            Err(None) => exit(&request_id, None),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if let Some(tag @ ("threads.moveWorkspace" | "workspace.addTaskFolderRepository")) =
+                    input["tag"].as_str().filter(|_| input["payload"].is_object())
+                {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let moving = tag == "threads.moveWorkspace";
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        let scope = if moving { OPERATE_SCOPE } else { "source-control:write" };
+                        if !a.has_scope(&session, scope) {
+                            return scope_denied(&request_id, scope);
+                        }
+                        let Some(thread) = payload["threadId"].as_str() else {
+                            return exit(&request_id, None);
+                        };
+                        let result = if moving {
+                            super::thread_workspace::move_thread(a.dir(), thread, &payload["target"])
+                                .map_err(|message| json!({"_tag":"OrchestrationDispatchCommandError","message":message}))
+                        } else {
+                            let Some(repository) = payload["repositoryPath"].as_str() else {
+                                return exit(&request_id, None);
+                            };
+                            crate::provider_jobs::add_repository(a.dir(), thread, repository, &|| a.has_scope(&session, scope))
+                                .map_err(|detail| json!({"_tag":"TaskFolderError","operation":"add-repository","detail":detail}))
+                        };
+                        match result {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(error) => failure(&request_id, error),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
                 } else if let Some(
                     tag @ ("projects.ensureScratch"
                     | "projects.createNew"
@@ -1820,7 +2220,7 @@ async fn process(
                     .unwrap_or_else(|_| exit(id, None))
                 } else if let Some(tag) = input["tag"]
                     .as_str()
-                    .filter(|t| matches!(*t, "peerLinks.list" | "peerLinks.link" | "peerLinks.unlink" | "peerLinks.answerRequest"))
+                    .filter(|t| matches!(*t, "peerLinks.list" | "peerLinks.link" | "peerLinks.unlink" | "peerLinks.answerRequest" | "secrets.answerRequest"))
                     .filter(|_| input["payload"].is_object())
                 {
                     let a = authority.clone();
@@ -1831,14 +2231,27 @@ async fn process(
                     tokio::task::spawn_blocking(move || {
                         // Listing shows who may reach this environment's agents; changing it
                         // hands that access out, as a pairing link does.
-                        let scope = if tag == "peerLinks.list" { "access:read" } else { "access:write" };
+                        let scope = match tag.as_str() {
+                            "peerLinks.list" => "access:read",
+                            "secrets.answerRequest" => OPERATE_SCOPE,
+                            _ => "access:write",
+                        };
                         if !a.has_scope(&session, scope) {
                             return scope_denied(&request_id, scope);
+                        }
+                        // A reference has the server read a secret the caller names, as a saved
+                        // reference does.
+                        if tag == "secrets.answerRequest"
+                            && payload["answer"]["type"] == "reference"
+                            && !a.has_scope(&session, "providers:manage")
+                        {
+                            return scope_denied(&request_id, "providers:manage");
                         }
                         let reply = match tag.as_str() {
                             "peerLinks.list" => crate::environment_cli::rpc::list(a.dir()),
                             "peerLinks.link" => crate::environment_cli::rpc::link(a.dir(), &payload),
                             "peerLinks.answerRequest" => crate::provider_jobs::link_request::answer(a.dir(), &payload),
+                            "secrets.answerRequest" => crate::provider_jobs::secret_request::answer(a.dir(), &payload),
                             _ => crate::environment_cli::rpc::unlink(a.dir(), &payload),
                         };
                         match reply {
@@ -1846,6 +2259,50 @@ async fn process(
                             Some(Err(error)) => failure(&request_id, error),
                             None => exit(&request_id, None),
                         }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if (input["tag"] == "threadHandoff.adopt"
+                    || input["tag"] == "threadHandoff.cancel"
+                    || input["tag"] == "threadHandoff.options"
+                    || input["tag"] == "threadHandoff.start")
+                    && input["payload"].is_object()
+                {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let payload = input["payload"].clone();
+                    let tag = input["tag"].as_str().unwrap_or_default().to_owned();
+                    tokio::task::spawn_blocking(move || {
+                        use crate::provider_jobs::{
+                            thread_handoff::{departure::start, options},
+                            thread_import::{adopt, cancel_move},
+                        };
+                        let (scope, answer): (_, fn(&Path, &Value) -> _) = match tag.as_str() {
+                            "threadHandoff.options" => (READ_SCOPE, options),
+                            "threadHandoff.adopt" => (OPERATE_SCOPE, adopt),
+                            "threadHandoff.start" => (OPERATE_SCOPE, start),
+                            _ => (OPERATE_SCOPE, cancel_move),
+                        };
+                        if !a.has_scope(&session, scope) {
+                            return scope_denied(&request_id, scope);
+                        }
+                        match answer(a.dir(), &payload) {
+                            Some(Ok(value)) => exit(&request_id, Some(value)),
+                            Some(Err(error)) => failure(&request_id, error),
+                            None => exit(&request_id, None),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "guestShare.create" && input["payload"].is_object() {
+                    let host = connector.hostname().await;
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        guest_share::create(&a, &session, &request_id, &payload, host.as_deref())
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))
@@ -1878,11 +2335,13 @@ async fn process(
                         if !a.has_scope(&session, OPERATE_SCOPE) {
                             return scope_denied(&request_id, OPERATE_SCOPE);
                         }
-                        match crate::project_cli::mutate_request(a.dir(), &payload) {
+                        let released = |thread: &str| a.release_deleted_thread(thread);
+                        match crate::project_cli::mutate_request_releasing(a.dir(), &payload, released) {
                             Ok(value) => exit(&request_id, Some(value)),
                             Err(message) => failure(
                                 &request_id,
-                                json!({"_tag":"ProjectMutationError","commandId":payload["commandId"],"message":message}),
+                                json!({"_tag":"ProjectMutationError","commandId":payload["commandId"],
+                                    "message":crate::project_cli::client_message(message)}),
                             ),
                         }
                     })
@@ -1904,7 +2363,6 @@ async fn process(
                             | "vcs.removeWorktree"
                             | "vcs.createRef"
                             | "vcs.switchRef"
-                            | "git.runStackedAction"
                             | "git.preparePullRequestThread"
                     );
                     tokio::task::spawn_blocking(move || {
@@ -1916,9 +2374,17 @@ async fn process(
                         if !a.has_scope(&session, scope) {
                             return scope_denied(&request_id, scope);
                         }
+                        // `localOnly` asks for what Git already holds.
+                        if tag == "vcs.refreshStatus" && payload["localOnly"] != true {
+                            subscriptions::refresh_upstream(
+                                payload["cwd"].as_str().unwrap_or_default(),
+                                &a,
+                            );
+                        }
                         let result = super::git_vcs::handle(&tag, &payload, &a.git_refs);
                         if needs_operate {
                             a.git_refs.invalidate();
+                            super::git_pr::forget(payload["cwd"].as_str().unwrap_or_default());
                         }
                         if needs_operate || tag.starts_with("vcs.refresh") {
                             subscriptions::repository_changed();
@@ -1952,6 +2418,7 @@ async fn process(
                             | "pullRequests.setReaction"
                             | "pullRequests.requestReviewers"
                             | "pullRequests.setLabels"
+                            | "pullRequests.generateReviewGuide"
                     );
                     tokio::task::spawn_blocking(move || {
                         let scope = if needs_operate {
@@ -1965,6 +2432,79 @@ async fn process(
                         match super::pull_requests::handle(a.dir(), &tag, &payload) {
                             Ok(value) => exit(&request_id, Some(value)),
                             Err(cause) => failure(&request_id, cause),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if let Some(tag) = input["tag"].as_str().filter(|t| {
+                    matches!(
+                        *t,
+                        "issues.list" | "issues.detail" | "issues.comments" | "issues.candidates"
+                            | "issues.templates"
+                    )
+                        || super::issues::rpc::writes(t)
+                }) {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let tag = tag.to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        let scope = if super::issues::rpc::writes(&tag) {
+                            OPERATE_SCOPE
+                        } else {
+                            READ_SCOPE
+                        };
+                        if !a.has_scope(&session, scope) {
+                            return scope_denied(&request_id, scope);
+                        }
+                        match super::issues::rpc::handle(a.dir(), &tag, &payload) {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(cause) => failure(&request_id, cause),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if let Some(tag) = input["tag"].as_str().filter(|t| {
+                    *t == "issueTrackers.list" || super::issues::trackers::writes(t)
+                }) {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let tag = tag.to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        let scope = if super::issues::trackers::writes(&tag) {
+                            "settings:write"
+                        } else {
+                            READ_SCOPE
+                        };
+                        if !a.has_scope(&session, scope) {
+                            return scope_denied(&request_id, scope);
+                        }
+                        match super::issues::trackers::handle(a.dir(), &tag, &payload) {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(cause) => failure(&request_id, cause),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "issues.linkedThreads" {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, READ_SCOPE) {
+                            return scope_denied(&request_id, READ_SCOPE);
+                        }
+                        match crate::provider_jobs::issue_links::linked_threads(a.dir(), &payload) {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(_) => failure(
+                                &request_id,
+                                json!({"_tag":"IssueOperationError","operation":"linkedThreads",
+                                    "detail":"Could not load linked threads."}),
+                            ),
                         }
                     })
                     .await
@@ -2074,12 +2614,24 @@ mod scope_tests {
 
     #[test]
     fn legacy_scopes_map_to_the_operate_scope_like_the_node_contract() {
-        for scope in ["settings:write", "providers:manage"] {
+        for scope in [
+            "settings:write",
+            "providers:manage",
+            "preview:operate",
+            "environment:maintain",
+            "source-control:write",
+            "filesystem:write",
+        ] {
             let denied = scope_denied(&RpcId::Unsigned(1), scope);
             let error = &denied["exit"]["cause"][0]["error"];
             assert_eq!(error["requiredScope"], OPERATE_SCOPE, "{scope}");
             assert_eq!(error["requiredPermission"], scope);
         }
+        let denied = scope_denied(&RpcId::Unsigned(1), "relay:configure");
+        assert_eq!(
+            denied["exit"]["cause"][0]["error"]["requiredScope"],
+            "relay:write"
+        );
         let denied = scope_denied(&RpcId::Unsigned(1), "diagnostics:read");
         assert_eq!(
             denied["exit"]["cause"][0]["error"]["requiredScope"],

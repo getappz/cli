@@ -322,7 +322,7 @@ const RESERVED_FLAGS: &[&str] = &[
     "-v",
 ];
 
-pub(super) fn tokenize_args(input: &str) -> Vec<String> {
+pub(crate) fn tokenize_args(input: &str) -> Vec<String> {
     let input = input.trim_start();
     let trimmed = input.trim_end();
     let input = if trimmed.ends_with('\\') {

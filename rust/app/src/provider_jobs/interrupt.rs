@@ -24,9 +24,6 @@ pub(crate) fn mcp_call(
         .as_str()
         .filter(|id| !id.is_empty())
         .ok_or_else(|| coded("invalid_params", "threadId is required.".into()))?;
-    if args["stop"] == true {
-        return Err(coded("invalid_request", "Stopping a thread with stop: true is not available on this server yet. Leave out stop to interrupt its running turn.".into()));
-    }
     let run = match args.get("runId") {
         None | Some(Value::Null) => None,
         Some(Value::String(run)) => Some(run.as_str()),
@@ -95,10 +92,8 @@ pub(crate) fn mcp_call(
     };
     let mut input =
         json!({"type": kind, "commandId": command, "threadId": thread, "runId": target});
-    if kind == "run.interrupt"
-        && let Some(reason) = args["reason"].as_str()
-    {
-        input["reason"] = reason.into();
+    if kind == "run.interrupt" {
+        input["reason"] = agent_stop_reason(args["reason"].as_str()).into();
     }
     control::dispatch(dir, &input, || true).map_err(|error| match error.to_string() {
         message if message == "Run is not interruptible in this thread" => {

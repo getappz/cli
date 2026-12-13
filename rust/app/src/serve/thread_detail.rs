@@ -12,7 +12,7 @@ pub(super) use compact::{BodyDeduper, Encoding};
 mod wire;
 pub(in crate::serve) use wire::calls_t3_tool;
 use wire::items as wire_items;
-pub(crate) use wire::{compact, truncate};
+pub(crate) use wire::{compact, tool_attachment, truncate};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -120,105 +120,125 @@ fn history_page(dir: &Path, id: &str, query: &str) -> std::result::Result<Value,
     if cursor.seq > sequence {
         return Err(invalid);
     }
-    let mut entries = history::visible(&tx, id).map_err(|_| internal)?;
-    let end = entries
-        .iter()
-        .position(|row| row.source == cursor.st && row.id == cursor.si)
-        .map(|index| index + usize::from(cursor.inclusive))
-        .or_else(|| {
-            if cursor.st == id
-                && let Some(ordinal) = cursor.o.and_then(|value| i64::try_from(value).ok())
-            {
-                return Some(
-                    entries
-                        .iter()
-                        .position(|row| {
-                            row.visibility == "local"
-                                && (row.ordinal, row.id.as_str()) >= (ordinal, cursor.si.as_str())
-                        })
-                        .unwrap_or(entries.len()),
-                );
-            }
-            entries
-                .iter()
-                .any(|entry| entry.source == cursor.st)
-                .then(|| {
-                    if cursor.inclusive {
-                        entries
-                            .iter()
-                            .position(|entry| {
-                                entry.source == cursor.st
-                                    && u64::try_from(entry.ordinal)
-                                        .is_ok_and(|ordinal| ordinal > cursor.p as u64)
-                            })
-                            .unwrap_or(entries.len())
-                    } else {
-                        cursor.p.min(entries.len())
-                    }
-                })
-        })
-        .ok_or(invalid)?;
-    let mut target = query.get("throughEntryId").map(|value| value.as_ref());
+    let target = query.get("throughEntryId").map(|value| value.as_ref());
     let detached = query.get("detach").is_some_and(|value| value == "1");
     let deferred = detached || query.get("deferWork").is_some_and(|value| value == "1");
     let work = query.get("view").is_some_and(|view| view == "work");
-    let boundaries = if detached && !work {
-        if let Some(target) = target {
-            detached_boundaries(&tx, id, &cursor, &entries, target).map_err(|_| internal)?
-        } else {
-            Vec::new()
+    let conversation = query.get("view").is_some_and(|view| view == "conversation");
+    let around = match target {
+        Some(target) if detached && !work => {
+            detached_page(&tx, id, &cursor, target, sequence, conversation).map_err(|_| internal)?
         }
-    } else {
-        Vec::new()
+        _ => None,
     };
-    if work {
-        entries.truncate(end);
-        let start = entries
-            .iter()
-            .position(|entry| target == Some(entry.id.as_str()) && entry.kind != "fork")
-            .ok_or(invalid)?;
-        entries = history::work_page(&tx, entries, start).map_err(|_| internal)?;
-        target = None;
-    } else if deferred {
-        let limit = if target.is_some() && !detached {
+    let is_detached = around.is_some();
+    let lineage = history::lineage(&tx, id).map_err(|_| internal)?;
+    let (entries, items, cursor, window_start) = if let Some(around) = around {
+        around
+    } else {
+        let mut target = target;
+        // A jump that stays with the page keeps every work row but the target's group.
+        let inline_limit = if target.is_some() && !detached {
             1
         } else {
             150
         };
-        entries = fold_history(&tx, entries, end, limit, target).map_err(|_| internal)?;
-    } else {
-        entries.truncate(end);
-    }
-    let conversation = query.get("view").is_some_and(|view| view == "conversation");
-    let mut selected = None;
-    for boundary in boundaries {
-        let end = entries
-            .iter()
-            .position(|entry| entry.ordinal >= boundary)
-            .unwrap_or(entries.len());
-        let (items, cursor) =
-            page(&tx, &entries[..end], sequence, None, None, true).map_err(|_| internal)?;
-        if items.iter().any(|row| {
-            (!conversation || conversation_item(&row["item"]))
-                && target
-                    .is_some_and(|id| row["item"]["id"] == id || row["item"]["messageId"] == id)
-        }) {
-            selected = Some((items, cursor, end));
-            break;
+        let window = if work {
+            None
+        } else {
+            windowed(
+                &tx,
+                &lineage,
+                id,
+                &cursor,
+                deferred.then_some(inline_limit),
+                target,
+            )
+            .map_err(|_| internal)?
+        };
+        // A window already ends at the cursor, and is folded if the page folds.
+        let folded = window.is_some();
+        let (mut entries, end, earlier_turns, window_start) = if let Some(window) = window {
+            let end = window.entries.len();
+            (window.entries, end, window.earlier_turns, window.more)
+        } else {
+            let entries = history::visible(&tx, id).map_err(|_| internal)?;
+            let end = entries
+                .iter()
+                .position(|row| row.source == cursor.st && row.id == cursor.si)
+                .map(|index| index + usize::from(cursor.inclusive))
+                .or_else(|| {
+                    if cursor.st == id
+                        && let Some(ordinal) = cursor.o.and_then(|value| i64::try_from(value).ok())
+                    {
+                        return Some(
+                            entries
+                                .iter()
+                                .position(|row| {
+                                    row.visibility == "local"
+                                        && (row.ordinal, row.id.as_str())
+                                            >= (ordinal, cursor.si.as_str())
+                                })
+                                .unwrap_or(entries.len()),
+                        );
+                    }
+                    entries
+                        .iter()
+                        .any(|entry| entry.source == cursor.st)
+                        .then(|| {
+                            if cursor.inclusive {
+                                entries
+                                    .iter()
+                                    .position(|entry| {
+                                        entry.source == cursor.st
+                                            && u64::try_from(entry.ordinal)
+                                                .is_ok_and(|ordinal| ordinal > cursor.p as u64)
+                                    })
+                                    .unwrap_or(entries.len())
+                            } else {
+                                cursor.p.min(entries.len())
+                            }
+                        })
+                })
+                .ok_or(invalid)?;
+            (entries, end, false, false)
+        };
+        if work {
+            entries.truncate(end);
+            let start = entries
+                .iter()
+                .position(|entry| target == Some(entry.id.as_str()) && entry.kind != "fork")
+                .ok_or(invalid)?;
+            entries = history::work_page(&tx, entries, start).map_err(|_| internal)?;
+            target = None;
+        } else if deferred && !folded {
+            entries =
+                fold_history(&tx, entries, end, inline_limit, target).map_err(|_| internal)?;
+        } else {
+            entries.truncate(end);
         }
-    }
-    let is_detached = selected.is_some();
-    let (items, cursor, end) = if let Some(selection) = selected {
-        selection
-    } else {
-        let (items, cursor) =
-            page(&tx, &entries, sequence, None, target, false).map_err(|_| internal)?;
-        (items, cursor, entries.len())
+        let (items, cursor) = page(
+            &tx,
+            &entries,
+            sequence,
+            None,
+            target,
+            false,
+            earlier_turns,
+            folded.then_some(&lineage),
+        )
+        .map_err(|_| internal)?;
+        (entries, items, cursor, window_start)
     };
     let mut page_items = if work {
         Vec::new()
     } else {
-        required_interrupts(&tx, &entries[..end], &items).map_err(|_| internal)?
+        let before = entries
+            .first()
+            .filter(|_| window_start)
+            .map(|first| first.bound(false));
+        required_interrupts(&tx, &lineage, &entries, &items, before.as_ref())
+            .map_err(|_| internal)?
     };
     page_items.extend(items);
     let items: Vec<_> = page_items
@@ -256,11 +276,50 @@ fn conversation_item(item: &Value) -> bool {
     )
 }
 
+/// A history page's rows, its items, the next cursor, and whether rows precede the first.
+type Paged = (Vec<history::Entry>, Vec<Value>, Option<String>, bool);
+
+/// The page around a jump target far before the cursor. It ends some way past the target, so it
+/// reads only the rows near it. `None` when the target is near, absent, or not reached.
+fn detached_page(
+    db: &Connection,
+    id: &str,
+    cursor: &Cursor,
+    target: &str,
+    sequence: u64,
+    conversation: bool,
+) -> Result<Option<Paged>> {
+    let lineage = history::lineage(db, id)?;
+    for boundary in detached_boundaries(db, id, cursor, target)? {
+        let before = history::Bound {
+            ordinal: boundary,
+            ..lineage.newest()
+        };
+        let window = grown_window(db, &lineage, &before, Some(150), Some(target), false)?;
+        let (items, next) = page(
+            db,
+            &window.entries,
+            sequence,
+            None,
+            None,
+            true,
+            window.earlier_turns,
+            Some(&lineage),
+        )?;
+        if items.iter().any(|row| {
+            (!conversation || conversation_item(&row["item"]))
+                && (row["item"]["id"] == target || row["item"]["messageId"] == target)
+        }) {
+            return Ok(Some((window.entries, items, next, window.more)));
+        }
+    }
+    Ok(None)
+}
+
 fn detached_boundaries(
     db: &Connection,
     id: &str,
     cursor: &Cursor,
-    entries: &[history::Entry],
     target: &str,
 ) -> Result<Vec<i64>> {
     if cursor.st != id
@@ -282,10 +341,27 @@ fn detached_boundaries(
         )
         .optional()?
         .or_else(|| cursor.o.and_then(|value| i64::try_from(value).ok()));
-    let target = entries
-        .iter()
-        .find(|entry| entry.message_id.as_deref() == Some(target))
-        .or_else(|| entries.iter().find(|entry| entry.id == target));
+    let by_message = db
+        .query_row(
+            "SELECT ordinal FROM orchestration_v2_projection_turn_items
+             WHERE thread_id=?1 AND json_extract(payload_json,'$.messageId')=?2
+               AND type IN ('user_message','assistant_message') AND json_valid(payload_json)
+             ORDER BY ordinal LIMIT 1",
+            rusqlite::params![id, target],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    let target = match by_message {
+        Some(ordinal) => Some(ordinal),
+        None => db
+            .query_row(
+                "SELECT ordinal FROM orchestration_v2_projection_turn_items
+                 WHERE thread_id=?1 AND turn_item_id=?2",
+                rusqlite::params![id, target],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?,
+    };
     let (Some(from), Some(target)) = (from, target) else {
         return Ok(Vec::new());
     };
@@ -299,7 +375,7 @@ fn detached_boundaries(
          WHERE thread_id=?1 AND ordinal>?2 AND ordinal<?3 ORDER BY ordinal LIMIT 1001",
     )?;
     let between = query
-        .query_map(rusqlite::params![id, target.ordinal, from], |row| {
+        .query_map(rusqlite::params![id, target, from], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -366,10 +442,175 @@ fn fold_history(
         .collect())
 }
 
-fn required_interrupts(
+/// Rows read straight from the database around a history cursor, instead of the whole index.
+struct Window {
+    entries: Vec<history::Entry>,
+    /// Whether rows before the window start a turn, which a window without one cannot show.
+    earlier_turns: bool,
+    /// Whether more rows exist before `entries[0]`.
+    more: bool,
+}
+
+// Every page is capped at 500 rows, so one more row tells whether anything precedes it.
+const WINDOW: usize = 501;
+// A bounded open reads at most 502 rows, so it needs one more than that.
+const OPEN_WINDOW: usize = 503;
+
+/// Reads a history page's rows around its cursor. A cursor that names no visible row goes through
+/// the whole index. `inline_limit` is set when the page folds work, and `target` when it must reach
+/// back to an entry.
+fn windowed(
+    db: &Connection,
+    lineage: &history::Lineage,
+    id: &str,
+    cursor: &Cursor,
+    inline_limit: Option<usize>,
+    target: Option<&str>,
+) -> Result<Option<Window>> {
+    let bound = if let Some(found) =
+        history::find(db, lineage, &cursor.st, &cursor.si, cursor.inclusive)?
+    {
+        found
+    } else if cursor.st == id
+        && let Some(ordinal) = cursor.o.and_then(|value| i64::try_from(value).ok())
+    {
+        history::Bound {
+            ordinal,
+            id: &cursor.si,
+            ..lineage.newest()
+        }
+    } else {
+        return Ok(None);
+    };
+    if inline_limit.is_some() || target.is_some() {
+        grown_window(db, lineage, &bound, inline_limit, target, target.is_some()).map(Some)
+    } else {
+        tail_window(db, lineage, &bound, WINDOW).map(Some)
+    }
+}
+
+/// `tail_window` for a page that folds finished work or jumps to `target`. Folded runs are read
+/// whole so their groups come out as in the whole index, and rows are read further back until no
+/// page can reach the start, or with `reach` until the page can reach `target`.
+fn grown_window(
+    db: &Connection,
+    lineage: &history::Lineage,
+    bound: &history::Bound<'_>,
+    inline_limit: Option<usize>,
+    target: Option<&str>,
+    reach: bool,
+) -> Result<Window> {
+    let mut rows = OPEN_WINDOW;
+    loop {
+        let mut entries = history::tail(db, lineage, bound, rows)?;
+        let more = entries.len() == rows;
+        let start = entries.first().filter(|_| more).map(|first| {
+            let (segment, ordinal, id) = first.key();
+            (segment, ordinal, id.to_owned())
+        });
+        if inline_limit.is_some()
+            && let Some((low, high)) = run_extent(db, &entries)?
+        {
+            entries = history::between(db, lineage, low, high)?;
+        }
+        let at = (bound.segment, bound.ordinal, bound.id);
+        let end = entries
+            .partition_point(|entry| entry.key() < at || (bound.inclusive && entry.key() == at));
+        match inline_limit {
+            Some(limit) => entries = fold_history(db, entries, end, limit, target)?,
+            None => entries.truncate(end),
+        }
+        if let Some((segment, ordinal, first)) = &start {
+            entries.retain(|entry| entry.key() >= (*segment, *ordinal, first.as_str()));
+        }
+        // A page holds at most 500 rows and 20 turns, and the open path reads at most 502. A page
+        // with a target instead ends at the turn holding it, and its cursor needs a row before that.
+        let enough = match target.filter(|_| reach) {
+            Some(target) => entries
+                .iter()
+                .position(|entry| entry.message_id.as_deref().unwrap_or(&entry.id) == target)
+                .is_some_and(|at| {
+                    entries
+                        .iter()
+                        .take(at + 1)
+                        .skip(1)
+                        .any(|row| row.starts_turn)
+                }),
+            None => {
+                entries.len() >= OPEN_WINDOW
+                    || entries.iter().filter(|entry| entry.starts_turn).count() > 20
+            }
+        };
+        if !more || enough {
+            let earlier_turns = earlier_turns(db, lineage, &entries, more)?;
+            return Ok(Window {
+                entries,
+                earlier_turns,
+                more,
+            });
+        }
+        rows *= 2;
+    }
+}
+
+/// The range that holds `entries` and every row of their runs with work rows, as
+/// `(segment, ordinal)` ends. Only the first and last threads of a window can hold part of a run.
+fn run_extent(
     db: &Connection,
     entries: &[history::Entry],
+) -> Result<Option<((usize, i64), (usize, i64))>> {
+    let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
+        return Ok(None);
+    };
+    let (mut low, mut high) = ((first.key().0, first.key().1), (last.key().0, last.key().1));
+    let head = entries.partition_point(|entry| entry.key().0 == low.0);
+    if let Some((from, _)) = history::work_run_extent(db, &entries[..head])? {
+        low.1 = low.1.min(from);
+    }
+    let tail = entries.partition_point(|entry| entry.key().0 < high.0);
+    if let Some((_, to)) = history::work_run_extent(db, &entries[tail..])? {
+        high.1 = high.1.max(to);
+    }
+    Ok(Some((low, high)))
+}
+
+/// Whether rows before a window start a turn, when the window itself starts none.
+fn earlier_turns(
+    db: &Connection,
+    lineage: &history::Lineage,
+    entries: &[history::Entry],
+    more: bool,
+) -> Result<bool> {
+    let Some(first) = entries.first().filter(|_| more) else {
+        return Ok(false);
+    };
+    Ok(!entries.iter().any(|entry| entry.starts_turn)
+        && history::has_turn_before(db, lineage, &first.bound(false))?)
+}
+
+/// The last `rows` rows before `bound`, and whether anything precedes them.
+fn tail_window(
+    db: &Connection,
+    lineage: &history::Lineage,
+    bound: &history::Bound<'_>,
+    rows: usize,
+) -> Result<Window> {
+    let entries = history::tail(db, lineage, bound, rows)?;
+    let more = entries.len() == rows;
+    let earlier_turns = earlier_turns(db, lineage, &entries, more)?;
+    Ok(Window {
+        entries,
+        earlier_turns,
+        more,
+    })
+}
+
+fn required_interrupts(
+    db: &Connection,
+    lineage: &history::Lineage,
+    entries: &[history::Entry],
     items: &[Value],
+    earlier: Option<&history::Bound<'_>>,
 ) -> Result<Vec<Value>> {
     let mut pending: BTreeSet<_> = items
         .iter()
@@ -392,8 +633,24 @@ fn required_interrupts(
             pending.remove(&(source, run));
         }
     }
-    entries
+    let mut before = Vec::new();
+    if let Some(bound) = earlier {
+        let sources: BTreeSet<_> = pending.iter().map(|(source, _)| *source).collect();
+        for source in sources {
+            let runs: Vec<_> = pending
+                .iter()
+                .filter(|(thread, _)| *thread == source)
+                .map(|(_, run)| *run)
+                .collect();
+            before.extend(history::interrupt_requests(
+                db, lineage, source, &runs, bound,
+            )?);
+        }
+        before.sort_by(|a, b| a.key().cmp(&b.key()));
+    }
+    before
         .iter()
+        .chain(entries)
         .filter(|entry| {
             entry.kind == "run_interrupt_request"
                 && entry
@@ -417,8 +674,11 @@ fn page(
     snapshot_budget: Option<usize>,
     target: Option<&str>,
     detached: bool,
+    earlier_turns: bool,
+    // Set when `entries` is not the whole index, to number an inherited cursor row.
+    lineage: Option<&history::Lineage>,
 ) -> Result<(Vec<Value>, Option<String>)> {
-    let turn_aware = entries.iter().any(|entry| entry.starts_turn);
+    let turn_aware = earlier_turns || entries.iter().any(|entry| entry.starts_turn);
     let target_index = target.and_then(|target| {
         entries
             .iter()
@@ -469,25 +729,33 @@ fn page(
         rows.truncate(PAGE_ITEMS);
     }
     let start = entries.len() - rows.len();
-    let cursor = (start > 0).then(|| {
+    let cursor = if start > 0 {
         let anchor = &entries[start];
+        let position = match lineage {
+            Some(lineage) if anchor.visibility != "local" => {
+                history::position(db, lineage, anchor)?
+            }
+            _ => start,
+        };
         let cursor = Cursor {
             v: 1,
             seq: sequence,
             st: anchor.source.clone(),
             si: anchor.id.clone(),
             p: if anchor.visibility == "local" {
-                usize::try_from(anchor.ordinal).unwrap_or(start)
+                usize::try_from(anchor.ordinal).unwrap_or(position)
             } else {
-                start
+                position
             },
             o: (anchor.visibility == "local")
                 .then(|| u64::try_from(anchor.ordinal).ok())
                 .flatten(),
             inclusive: false,
         };
-        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&cursor).unwrap())
-    });
+        Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&cursor)?))
+    } else {
+        None
+    };
     rows.reverse();
     for (position, row) in rows.iter_mut().enumerate() {
         row["position"] = json!(position);
@@ -497,6 +765,12 @@ fn page(
 
 /// `orchestration.getTurnItem`.
 pub(super) fn turn_item(dir: &Path, thread: &str, item: &str) -> Result<Value> {
+    let item = stored_item(dir, thread, item)?.map(wire::detail);
+    Ok(json!({"item":item}))
+}
+
+/// The item with its whole output, before the wire bounds it.
+pub(super) fn stored_item(dir: &Path, thread: &str, item: &str) -> Result<Option<Value>> {
     let db = shell::open(dir)?;
     crate::legacy_history::ensure_transcript(dir, &db, thread)?;
     let tx = db.unchecked_transaction()?;
@@ -516,9 +790,8 @@ pub(super) fn turn_item(dir: &Path, thread: &str, item: &str) -> Result<Value> {
     if let Some(item) = &mut item {
         restore_command_notice(&tx, thread, item)?;
     }
-    let item = item.map(wire::detail);
     tx.commit()?;
-    Ok(json!({"item":item}))
+    Ok(item)
 }
 
 fn restore_command_notice(db: &Connection, thread: &str, item: &mut Value) -> Result<()> {
@@ -719,11 +992,25 @@ fn read(db: &Connection, id: &str, bounded: bool, deferred: bool) -> Result<Opti
     }
 
     let sequence = sequence(db, id)?;
-    let mut entries = history::visible(db, id)?;
-    if bounded && deferred && entries.iter().any(|entry| entry.starts_turn) {
-        let end = entries.len();
-        entries = fold_history(db, entries, end, 150, None)?;
-    }
+    let lineage = history::lineage(db, id)?;
+    // A bounded open shows the newest rows, and the cohort reads at most 502 of them.
+    let latest = if bounded {
+        let newest = lineage.newest();
+        // Work folds only in a thread with a user turn.
+        Some(
+            if deferred && history::has_turn_before(db, &lineage, &newest)? {
+                grown_window(db, &lineage, &newest, Some(150), None, false)?
+            } else {
+                tail_window(db, &lineage, &newest, OPEN_WINDOW)?
+            },
+        )
+    } else {
+        None
+    };
+    let (entries, earlier_turns) = match latest {
+        Some(window) => (window.entries, window.earlier_turns),
+        None => (history::visible(db, id)?, false),
+    };
     let cohort = bounded
         .then(|| cohort::Cohort::load(db, id, &entries))
         .transpose()?;
@@ -823,6 +1110,8 @@ fn read(db: &Connection, id: &str, bounded: bool, deferred: bool) -> Result<Opti
             Some(budget),
             None,
             false,
+            earlier_turns,
+            Some(&lineage),
         )?;
         let mut items: Vec<_> = window
             .iter()
@@ -1189,9 +1478,14 @@ fn window_messages(
             serde_json::to_string(&retained_runs)?,
             serde_json::to_string(cohort_messages)?,
         ],
-        "SELECT message.payload_json FROM orchestration_v2_projection_messages message
-         LEFT JOIN json_each(?4) AS cohort ON cohort.key=message.message_id
-         WHERE message.thread_id=?1 AND (
+        "WITH cohort AS MATERIALIZED (SELECT key, value FROM json_each(?4))
+         SELECT message.payload_json FROM orchestration_v2_projection_messages message
+         LEFT JOIN cohort ON cohort.key=message.message_id
+         WHERE message.thread_id=?1 AND message.message_id IN (
+            SELECT value FROM json_each(?2) UNION SELECT key FROM cohort
+            UNION SELECT message_id FROM orchestration_v2_projection_messages
+            WHERE run_id IN (SELECT value FROM json_each(?3))
+         ) AND (
             message_id IN (SELECT value FROM json_each(?2))
             OR (run_id IN (SELECT value FROM json_each(?3))
                 AND (cohort.key IS NOT NULL OR json_valid(payload_json)))

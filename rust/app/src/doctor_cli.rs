@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 #[path = "doctor_store.rs"]
-mod store;
+pub(crate) mod store;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub(crate) const BUSY: &str = "Stop the Appz Studio server and desktop app, including any version before 0.1.0, before repairing the database.";
 fn bytes(n: u64) -> String {

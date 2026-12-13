@@ -2,7 +2,7 @@ use super::{
     Completed, Event, Turn,
     acp::{
         Connection, Failure, Incoming,
-        turn::{State, prompt, select_values, unfinished_stop_message},
+        turn::{State, display_text, prompt, select_values, unfinished_stop_message},
     },
 };
 use serde_json::{Value, json};
@@ -27,6 +27,33 @@ pub(crate) struct Options {
     terminal_auth: bool,
     args: Vec<String>,
     options: Vec<Value>,
+    /// The agent reads the tool list once, so T3 lists a few tools and reaches the rest through
+    /// `tool_search` and `tool_call`.
+    proxy_tools: bool,
+}
+
+/// Node's `isAntigravityCli`: a local Antigravity CLI added as an ACP agent.
+fn is_antigravity_cli(config: &Value) -> bool {
+    let name = config["commandPath"].as_str().unwrap_or_default();
+    let name = name.rsplit(['/', '\\']).next().unwrap_or_default().to_ascii_lowercase();
+    let name = [".exe", ".cmd", ".bat"]
+        .iter()
+        .find_map(|extension| name.strip_suffix(extension))
+        .unwrap_or(&name);
+    config["source"] == "local" && matches!(name, "agy" | "antigravity")
+}
+
+/// T3's own MCP servers as ACP stdio entries.
+fn acp_mcp_servers(servers: serde_json::Map<String, Value>, proxy_tools: bool) -> Vec<Value> {
+    servers.into_iter().map(|(name, server)| {
+        // `__agent-mcp` sends this on as `t3-tool-exposure`, as Node's stdio bridge does.
+        let env = if proxy_tools && name == "t3-code" {
+            json!([{"name":"T3_ACP_MCP_TOOL_EXPOSURE","value":"deferred-proxy"}])
+        } else {
+            json!([])
+        };
+        json!({"name":name,"command":server["command"],"args":server["args"],"env":env})
+    }).collect()
 }
 
 impl Options {
@@ -47,6 +74,7 @@ impl Options {
                 .map(str::to_owned),
             args: command_args(config.get("commandArgs"))?,
             options: selection["options"].as_array().cloned().unwrap_or_default(),
+            proxy_tools: is_antigravity_cli(config),
         })
     }
 
@@ -230,54 +258,99 @@ impl Agent {
 }
 
 impl Agent {
-    /// `session/load` and the history the agent replays while loading, as Node's
-    /// `readThreadSnapshot` after `openSession`: `(role, text)` with `user`, `assistant` or
-    /// `reasoning`. Only text content is kept, as in a Rust turn.
+    /// Opens `session` as Node's `setupSession` does, with `session/load` when the agent
+    /// advertises it and `session/resume` otherwise, and returns what the agent replays
+    /// meanwhile, as Node's `readThreadSnapshot` after `openSession`: `(role, text)` with
+    /// `user`, `assistant` or `reasoning`. A resume replays nothing.
     pub(crate) fn load_history(
         &mut self,
         session: &str,
         cwd: &Path,
         active: &impl Fn() -> bool,
     ) -> Result<Vec<(&'static str, String)>, Failure> {
+        let method = if self.initialized["agentCapabilities"]["loadSession"] == true {
+            "session/load"
+        } else {
+            "session/resume"
+        };
         let Self { connection, deadline, url_auth, .. } = self;
         let deadline = *deadline;
         let waiting = || active() && Instant::now() < deadline;
-        let mut history: Vec<(&'static str, Option<String>, String)> = Vec::new();
+        let mut history = Replay::default();
         let params = json!({"sessionId":session,"cwd":cwd,"mcpServers":[]});
-        connection.request_while("session/load", params, deadline, active, |connection, incoming| {
+        connection.request_while(method, params, deadline, active, |connection, incoming| {
             if let Incoming::Notification { method, params } = &incoming
                 && method == "session/update"
                 && params["sessionId"] == session
             {
-                replayed(&mut history, &params["update"]);
+                history.replayed(&params["update"]);
             }
             answer(connection, incoming, url_auth.as_ref(), &waiting)
         })?;
-        Ok(history.into_iter().map(|(role, _, text)| (role, text)).collect())
+        Ok(history.messages.into_iter().map(|(role, _, text)| (role, text)).collect())
     }
 }
 
-/// Node's `appendLoadedHistory`: a chunk joins the last message unless its role or its
-/// `messageId` changes.
-fn replayed(history: &mut Vec<(&'static str, Option<String>, String)>, update: &Value) {
-    let role = match update["sessionUpdate"].as_str() {
-        Some("user_message_chunk") => "user",
-        Some("agent_message_chunk") => "assistant",
-        Some("agent_thought_chunk") => "reasoning",
-        _ => return,
-    };
-    let Some(text) = update["content"]["text"]
-        .as_str()
-        .filter(|text| update["content"]["type"] == "text" && !text.is_empty())
-    else {
-        return;
-    };
-    let message = update["messageId"].as_str().map(str::to_owned);
-    match history.last_mut() {
-        Some((last, id, buffer)) if *last == role && (message.is_none() || *id == message) => {
-            buffer.push_str(text);
+/// The messages an agent replays while loading a session: `(role, key, text)`.
+#[derive(Default)]
+struct Replay {
+    messages: Vec<(&'static str, String, String)>,
+    role: Option<&'static str>,
+    message: Option<String>,
+    index: usize,
+}
+
+/// Node's `acpIsMonitorChatter`.
+static MONITOR_CHATTER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r#"(?i)^\s*(?:<monitor-event\s|Monitor\s+["']?[0-9a-f-]{8,}["']?\s+ended)"#)
+        .unwrap()
+});
+
+impl Replay {
+    /// Node's loaded-history handling: chunks as display text, whole messages replacing theirs.
+    fn replayed(&mut self, update: &Value) {
+        let kind = update["sessionUpdate"].as_str().unwrap_or_default();
+        let role = match kind {
+            "user_message_chunk" | "user_message" => "user",
+            "agent_message_chunk" | "agent_message" => "assistant",
+            "agent_thought_chunk" | "agent_thought" => "reasoning",
+            _ => return,
+        };
+        let id = update["messageId"].as_str().filter(|id| !id.is_empty()).map(str::to_owned);
+        if kind.ends_with("_chunk") {
+            let text = display_text(&update["content"]);
+            if !MONITOR_CHATTER.is_match(&text) {
+                self.append(role, id, text, false);
+            }
+        } else if let Some(content) = update.get("content") {
+            let text: Vec<String> = content.as_array().into_iter().flatten().map(display_text).collect();
+            self.append(role, id, text.join("\n"), true);
         }
-        _ => history.push((role, message, text.to_owned())),
+    }
+
+    /// Node's `appendLoadedHistory`: a chunk joins its message, keyed by `messageId` or else by
+    /// position, and a new role or `messageId` starts the next one.
+    fn append(&mut self, role: &'static str, id: Option<String>, text: String, replace: bool) {
+        if text.is_empty() && !replace {
+            return;
+        }
+        let starts_new = self.role != Some(role) || (id.is_some() && self.message != id);
+        if starts_new {
+            self.index += 1;
+        }
+        let key = match &id {
+            Some(id) => format!("{role}:message:{id}"),
+            None => format!("{role}:{}", self.index),
+        };
+        match self.messages.iter_mut().find(|(_, existing, _)| *existing == key) {
+            Some((_, _, buffer)) if replace => *buffer = text,
+            Some((_, _, buffer)) => buffer.push_str(&text),
+            None => self.messages.push((role, key, text)),
+        }
+        self.role = Some(role);
+        if id.is_some() || starts_new {
+            self.message = id;
+        }
     }
 }
 
@@ -301,6 +374,13 @@ fn command_args(value: Option<&Value>) -> Result<Vec<String>, String> {
             })
             .ok_or_else(|| "Invalid ACP command arguments".into()),
     }
+}
+
+/// The session's `mcpServers` for every ACP driver. `http` keeps unadvertised http entries.
+pub(super) fn session_servers(turn: &Turn, initialized: &Value, http: bool) -> Result<Vec<Value>, String> {
+    let proxy_tools = turn.local_acp.as_ref().is_some_and(|options| options.proxy_tools);
+    let own = acp_mcp_servers(turn.mcp_servers()?, proxy_tools);
+    Ok(super::user_mcp::acp_session(&turn.user_mcp_servers, own, initialized, http))
 }
 
 pub(super) fn run(
@@ -372,17 +452,18 @@ pub(super) fn run(
     {
         return Err("Local ACP agent does not support images".into());
     }
-    let mcp_servers: Vec<_> = turn.mcp_servers()?.into_iter().map(|(name, server)| {
-        json!({"name":name,"command":server["command"],"args":server["args"],"env":[]})
-    }).collect();
+    let mcp_servers = session_servers(turn, &initialized, false)?;
+    let capabilities = &initialized["agentCapabilities"];
     let (method, params) = if let Some(id) = &turn.resume {
-        if initialized["agentCapabilities"]["loadSession"] != true {
+        // Node's `setupSession`: load when advertised, else resume.
+        let method = if capabilities["loadSession"] == true {
+            "session/load"
+        } else if !capabilities["sessionCapabilities"]["resume"].is_null() {
+            "session/resume"
+        } else {
             return Err("Local ACP agent cannot resume this conversation".into());
-        }
-        (
-            "session/load",
-            json!({"sessionId":id,"cwd":cwd,"mcpServers":mcp_servers}),
-        )
+        };
+        (method, json!({"sessionId":id,"cwd":cwd,"mcpServers":mcp_servers}))
     } else {
         ("session/new", json!({"cwd":cwd,"mcpServers":mcp_servers}))
     };
@@ -641,6 +722,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_local_antigravity_cli_takes_the_fixed_tool_list() {
+        for (source, command, proxy) in [
+            ("local", "agy", true),
+            ("local", r"C:\Tools\Antigravity.CMD", true),
+            ("local", "/usr/bin/agy-acp", false),
+            ("registry", "agy", false),
+        ] {
+            let config = json!({"source":source,"commandPath":command});
+            assert_eq!(is_antigravity_cli(&config), proxy, "{source} {command}");
+        }
+        let servers = json!({"t3-code":{"command":"t3","args":[]},"t3_skills":{"command":"t3","args":[]}});
+        let entries = acp_mcp_servers(servers.as_object().unwrap().clone(), true);
+        assert_eq!(
+            entries[0]["env"],
+            json!([{"name":"T3_ACP_MCP_TOOL_EXPOSURE","value":"deferred-proxy"}])
+        );
+        assert_eq!(entries[1]["env"], json!([]));
+    }
+
+    #[test]
+    fn replayed_history_keeps_non_text_content_and_whole_messages_as_node() {
+        let mut replay = Replay::default();
+        let chunk = |kind: &str, content: Value, id: Option<&str>| {
+            json!({"sessionUpdate":kind,"content":content,"messageId":id})
+        };
+        for update in [
+            chunk("user_message_chunk", json!({"type":"text","text":"See "}), None),
+            chunk("user_message_chunk", json!({"type":"image","mimeType":"image/png","data":"x"}), None),
+            chunk("agent_message_chunk", json!({"type":"text","text":"<monitor-event task_id=1>"}), None),
+            chunk("agent_message_chunk", json!({"type":"text","text":"Draft"}), Some("a1")),
+            chunk("agent_message", json!([{"type":"text","text":"Final"},
+                {"type":"resource_link","name":"spec","uri":"file:///s"}]), Some("a1")),
+            chunk("agent_thought", Value::Null, None),
+        ] {
+            replay.replayed(&update);
+        }
+        let messages: Vec<_> = replay.messages.iter().map(|(role, _, text)| (*role, text.as_str())).collect();
+        assert_eq!(
+            messages,
+            [("user", "See [ACP image (image/png)]"), ("assistant", "Final\nspec\nfile:///s"), ("reasoning", "")]
+        );
+    }
+
+    #[test]
     #[ignore = "requires Node for the fake ACP subprocess"]
     fn local_acp_fake_process() {
         let workspace = tempfile::tempdir().unwrap();
@@ -673,7 +798,7 @@ mod tests {
             preview_thread_id: None,
             delivery_scope: None,
             preview: None,
-            skill_state_dir: None,
+            skill_state_dir: None, user_mcp_servers: Vec::new(),
             antigravity: None,
             instance: None,
             cursor: None,

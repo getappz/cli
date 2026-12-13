@@ -7,6 +7,23 @@ use std::{fs,io::Write,net::TcpListener,path::Path,process::{Child,Command,Stdio
 struct Server(Child);
 impl Drop for Server{fn drop(&mut self){let _=self.0.kill();let _=self.0.wait();}}
 
+/// What each run, step and provider job was doing, for a wait that never ended.
+fn journal(db: &Connection) -> String {
+    let mut statement = db
+        .prepare(
+            "SELECT r.run_id || ' ' || r.status || ' ' || coalesce(r.detail, '') || ' | '
+                 || coalesce(s.name, '') || ' ' || coalesce(s.status, '') || ' | job '
+                 || coalesce(j.state, '') || ' ' || coalesce(j.error, '') || ' | open waits '
+                 || (SELECT count(*) FROM workflow_waits w
+                     WHERE w.run_id = r.run_id AND w.signalled_at IS NULL)
+             FROM workflow_runs r LEFT JOIN workflow_steps s ON s.run_id = r.run_id
+             LEFT JOIN native_provider_jobs j ON j.run_id = s.turn_id",
+        )
+        .unwrap();
+    let rows = statement.query_map([], |row| row.get::<_, String>(0)).unwrap();
+    rows.map(Result::unwrap).collect::<Vec<_>>().join("\n")
+}
+
 #[test]
 fn workflow_agents_use_native_jobs_across_restart() {
     let temp = tempfile::tempdir().unwrap();
@@ -104,10 +121,12 @@ export default T3.workflow("agent-restart", {
         let out: Value = serde_json::from_str(&out).unwrap();
         out["run"]["runId"].as_str().unwrap().to_owned()
     };
+    // As long as the crash test below allows: a wake lost to a killed server is redone only after
+    // 30 s, by a sweep every 15 s.
     let until = |check: &mut dyn FnMut() -> bool| {
-        let end = Instant::now() + Duration::from_secs(20);
+        let end = Instant::now() + Duration::from_secs(90);
         while !check() {
-            assert!(Instant::now() < end, "workflow agent state did not settle");
+            assert!(Instant::now() < end, "workflow agent state did not settle:\n{}", journal(&db));
             thread::sleep(Duration::from_millis(40));
         }
     };
@@ -214,6 +233,15 @@ export default T3.workflow("agent-restart", {
     wait(&db, &turn, "interrupted");
     wait(&db, sibling["runId"].as_str().unwrap(), "completed");
     assert_eq!(status(&cancelled), "cancelled");
+    let stopped: String = db
+        .query_row(
+            "SELECT json_extract(payload_json,'$.message') FROM orchestration_v2_projection_turn_items
+             WHERE run_id=?1 AND type='run_interrupt_request'",
+            [&turn],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stopped, "Its workflow run was cancelled");
 
     fs::remove_file(home.join("design-gate-ready")).unwrap();
     let recovering = launch("recover", true);
@@ -1473,7 +1501,8 @@ fn cli_persists_native_provider_turns_and_recovers_queue(){
         fs::remove_file(reject).unwrap();
         let compact_run = compact();
         wait(&db, &compact_run, "completed");
-        assert_eq!(native(), "12345678-1234-4abc-8123-123456789abd");
+        // Codex compacts its session in place; Claude moves to a fresh one.
+        assert_eq!(native(), if instance == "codex" { old_session } else { "12345678-1234-4abc-8123-123456789abd".into() });
         let compacted: i64 = db.query_row(
             "SELECT count(*) FROM orchestration_v2_projection_turn_items WHERE run_id=?1 AND type='compaction'",
             [&compact_run], |row| row.get(0),
@@ -2059,13 +2088,20 @@ fn worktree_launches_run_the_project_setup_script() {
             "projectSettingsOverrides": {&project_id: {"defaultProjectScripts": [script]}}
         }}));
         assert_eq!(saved["_tag"], "Success", "{}", saved["cause"]);
-        let launched = rpc("orchestration.launchThread", &json!({
+        let mut ws = scoped_socket(home, &bin, &["orchestration:read", "orchestration:operate"]);
+        let mut send = |frame: Value| ws.send(tungstenite::Message::Text(frame.to_string().into())).unwrap();
+        send(json!({"_tag":"Request","id":"1","tag":"orchestration.launchThread","headers":[],"payload":{
             "commandId": format!("{id}-launch"), "threadId": id, "projectId": project_id,
             "title": "Setup thread", "modelSelection": {"instanceId": "codex", "model": "fixture-model"},
             "workspaceStrategy": {"type": "worktree", "baseRef": "main", "branch": format!("t3/{id}")},
             "runtimeMode": "approval-required", "interactionMode": "default",
             "initialMessage": {"messageId": format!("{id}-message"), "text": "fixture first", "attachments": []}
-        }));
+        }}));
+        // The socket answers while the checkout is still being prepared.
+        send(json!({"_tag":"Ping"}));
+        let mut read = || -> Value { serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap() };
+        assert_eq!(read()["_tag"], "Pong");
+        let launched = read()["exit"].take();
         assert_eq!(launched["_tag"], "Success", "{}", launched["cause"]);
         db.query_row(
             "SELECT j.run_id, json_extract(t.payload_json,'$.worktreePath')
@@ -2110,6 +2146,39 @@ fn worktree_launches_run_the_project_setup_script() {
     appears(&worktree.join("setup-started"));
     assert!(held(&run));
     assert_eq!(job(&run).0, "queued");
+    let statuses = |snapshot: &Value| -> Vec<String> {
+        snapshot["stages"].as_array().unwrap().iter()
+            .map(|stage| format!("{} {}", stage["id"].as_str().unwrap(), stage["status"].as_str().unwrap()))
+            .collect()
+    };
+    // Sends each snapshot of a thread's setup until one satisfies `last`.
+    let progress = |id: &str, last: &dyn Fn(&Value) -> bool| -> Vec<Value> {
+        let mut ws = scoped_socket(home, &bin, &["orchestration:read"]);
+        let mut send = |frame: Value| ws.send(tungstenite::Message::Text(frame.to_string().into())).unwrap();
+        send(json!({"_tag":"Request","id":"1","tag":"subscribeWorktreeSetup","payload":{"threadId":id},"headers":[]}));
+        let mut seen = vec![];
+        loop {
+            let mut frame: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(frame["_tag"], "Chunk", "{frame}");
+            seen.push(frame["values"][0].take());
+            if last(seen.last().unwrap()) {
+                return seen;
+            }
+            ws.send(tungstenite::Message::Text(json!({"_tag":"Ack","requestId":"1"}).to_string().into())).unwrap();
+        }
+    };
+    let seen = progress("held-setup", &|snapshot| snapshot["phase"] != "running");
+    assert_eq!(seen[0]["phase"], "running");
+    assert_eq!(seen[0]["branch"], "t3/held-setup");
+    assert_eq!(statuses(&seen[0]), [
+        "fetch skipped", "checkout done", "submodules skipped", "setup-script running", "agent pending",
+    ]);
+    let ended = seen.last().unwrap();
+    assert_eq!(ended["phase"], "done", "{ended}");
+    assert_eq!(ended["stages"][3]["detail"], "exited with 0");
+    assert_eq!(statuses(ended), [
+        "fetch skipped", "checkout done", "submodules skipped", "setup-script done", "agent done",
+    ]);
     wait(&db, &run, "completed");
     assert!(worktree.join("setup-done").exists());
     assert!(!held(&run));
@@ -2118,10 +2187,65 @@ fn worktree_launches_run_the_project_setup_script() {
     let (run, _) = launch("failed-setup", marks(&["setup-failed"], 0, 3), true);
     wait(&db, &run, "failed");
     assert_eq!(job(&run).1.as_deref(), Some("Setup script exited with 3."));
+    let ended = progress("failed-setup", &|snapshot| snapshot["phase"] != "running").pop().unwrap();
+    assert_eq!(ended["phase"], "failed", "{ended}");
+    assert_eq!(ended["error"], "Setup script exited with 3.");
+    assert_eq!(statuses(&ended)[3..], ["setup-script failed", "agent pending"]);
     let status: String = db
         .query_row("SELECT status FROM orchestration_v2_projection_runs WHERE run_id=?1", [&run], |row| row.get(0))
         .unwrap();
     assert_eq!(status, "failed");
+
+    // A stopped held setup takes its worktree back and unbinds the thread from it.
+    let (run, worktree) = launch("stopped-setup", marks(&["setup-started", "setup-done"], 30, 0), true);
+    appears(&worktree.join("setup-started"));
+    db.execute("UPDATE orchestration_v2_projection_runs SET status='interrupted' WHERE run_id=?1", [&run])
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(30);
+    while held(&run) {
+        assert!(Instant::now() < end, "the stopped setup was never recorded");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!worktree.exists());
+    let unbound: bool = db
+        .query_row(
+            "SELECT json_extract(payload_json,'$.worktreePath') IS NULL
+                AND json_extract(payload_json,'$.branch') IS NULL
+             FROM orchestration_v2_projection_threads WHERE thread_id='stopped-setup'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(unbound);
+
+    // One stopped after the thread moved on leaves the thread where it is. One transaction, so the
+    // script's thread sees the stop and the move together.
+    let (run, worktree) = launch("moved-setup", marks(&["setup-started", "setup-done"], 30, 0), true);
+    appears(&worktree.join("setup-started"));
+    db.execute_batch(&format!(
+        "BEGIN IMMEDIATE;
+         UPDATE orchestration_v2_projection_runs SET status='interrupted' WHERE run_id='{run}';
+         UPDATE orchestration_v2_projection_threads
+         SET payload_json=json_set(payload_json,'$.worktreePath','elsewhere','$.branch','kept')
+         WHERE thread_id='moved-setup';
+         COMMIT;"
+    ))
+    .unwrap();
+    let end = Instant::now() + Duration::from_secs(30);
+    while held(&run) {
+        assert!(Instant::now() < end, "the stopped setup was never recorded");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!worktree.exists());
+    let binding: (String, String) = db
+        .query_row(
+            "SELECT json_extract(payload_json,'$.worktreePath'), json_extract(payload_json,'$.branch')
+             FROM orchestration_v2_projection_threads WHERE thread_id='moved-setup'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(binding, ("elsewhere".into(), "kept".into()));
 
     // A server that stops while it holds a launch fails it on restart instead of starting the agent.
     let (run, worktree) = launch("restarted-setup", marks(&["setup-started", "setup-done"], 4, 0), true);

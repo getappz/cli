@@ -27,6 +27,8 @@ pub(crate) mod attachments;
 pub(crate) mod auth;
 pub(crate) mod acp_registry;
 mod agent_sessions;
+mod agent_tools;
+pub(crate) use agent_sessions::repository_identity;
 mod activity;
 pub(crate) mod html_preview_theme;
 mod connect_activity;
@@ -40,10 +42,20 @@ mod development;
 pub(crate) mod diagnostics;
 pub(crate) mod editors;
 mod gc;
+mod git_branch;
+mod git_branch_name;
+mod forge_probe;
+mod git_create_pr;
+mod git_fetch;
+mod git_message;
+mod git_pr;
+mod git_push;
+mod git_stacked;
 pub(crate) mod git_vcs;
 mod keybindings;
 mod lifecycle;
 mod limit_sources;
+mod link_pairing;
 mod link_thread;
 pub(crate) use keybindings::parse_lenient_json;
 mod models;
@@ -57,12 +69,18 @@ pub(crate) mod pull_request_list;
 pub(crate) mod pull_request_options;
 pub(crate) mod pull_request_merge;
 pub(crate) mod pull_request_read;
+pub(crate) mod pull_request_review_guide;
 pub(crate) mod pull_request_respond;
 pub(crate) mod pull_request_review;
 pub(crate) mod pull_request_update;
 mod preview_sessions;
+pub(crate) mod issues;
 mod pull_requests;
+pub(crate) use pull_requests::handle as pull_request_handle;
+pub(crate) use pull_requests::create as pull_request_create;
+pub(crate) use pull_requests::{snapshots as pull_request_snapshots, stack::stack as pull_request_stack};
 pub(crate) mod managed_projects;
+mod thread_workspace;
 mod mcp_apps;
 pub(crate) mod project_clones;
 mod source_control;
@@ -70,15 +88,18 @@ pub(crate) use source_control::handle as handle_source_control;
 pub(crate) mod rpc_config;
 pub(crate) use rpc_config::{idle_compaction_mode, save_project_settings};
 pub(crate) mod provider_configuration;
-mod provider_secret_reference;
+pub(crate) mod provider_secret_reference;
 pub(crate) mod scheduled_tasks;
 pub(crate) mod shell;
-mod storage_cleanup;
+mod share;
+pub(crate) mod storage_cleanup;
 mod socket;
 mod terminal;
 mod thread_detail;
 mod thread_find;
-pub(crate) use thread_detail::{compact as compact_tool_output, truncate as truncate_detail};
+pub(crate) use thread_detail::{
+    compact as compact_tool_output, tool_attachment, truncate as truncate_detail,
+};
 pub(crate) mod usage;
 mod workflow_script;
 
@@ -93,6 +114,7 @@ struct Config {
     port: Option<u16>,
     browser: bool,
     dev_url: Option<url::Url>,
+    share: bool,
 }
 
 fn config(args: &[OsString], root: bool) -> Result<Config> {
@@ -111,6 +133,7 @@ fn config(args: &[OsString], root: bool) -> Result<Config> {
         .map(|value| boolean_literal(&value).ok_or("Invalid T3CODE_NO_BROWSER"))
         .transpose()?
         .unwrap_or_default();
+    let mut share = false;
     let mut args = args.iter().peekable();
     let mut cwd = None;
     let mut positional_only = false;
@@ -153,6 +176,7 @@ fn config(args: &[OsString], root: bool) -> Result<Config> {
                     _ => true,
                 };
             }
+            "--share" if inline.is_none() => share = true,
             "--mode" if value()? == "web" => {}
             _ => return Err(format!("Standalone serve does not support {raw}").into()),
         }
@@ -171,6 +195,7 @@ fn config(args: &[OsString], root: bool) -> Result<Config> {
         port,
         browser: root && !no_browser,
         dev_url,
+        share,
     })
 }
 
@@ -236,7 +261,7 @@ fn parse_port(text: &str) -> Result<u16> {
 
 struct Ready {
     connect_dir: PathBuf,
-    connector: crate::connect_cli::reachability::ConnectorState,
+    connector: Arc<crate::connect_cli::reachability::ConnectorState>,
     descriptor: Value,
     session: Value,
     rpc_config: Arc<Value>,
@@ -518,25 +543,32 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
         if path.starts_with(scheduled_tasks::HOOK_ROUTE) {
             return scheduled_tasks::hook(authority, request).await;
         }
+        if request.method() == Method::POST && path == link_pairing::ROUTE {
+            return link_pairing::handle(authority.clone(), request).await;
+        }
         if request.method() == Method::GET && link_thread::serves(path) {
             return link_thread::handle(authority.clone(), request).await;
         }
         let headers = request.headers();
         let local = same_origin(headers, &authority.origin) && !headers.contains_key("dpop");
-        if local && request.method() == Method::POST && path.starts_with(attachments::UPLOAD_PREFIX) {
+        // A signed link or a bearer token is the credential here, so any origin may use it.
+        if request.method() == Method::POST && path.starts_with(attachments::UPLOAD_PREFIX) {
             return attachments::receive(authority.clone(), request).await;
         }
-        if local && read && path.starts_with(attachments::VIEW_PREFIX) {
+        if read && path.starts_with(attachments::VIEW_PREFIX) {
             return attachments::view(authority.clone(), request).await;
         }
-        if local && read && path.starts_with(crate::project_coordination::references::PREFIX) {
+        if read && path.starts_with(crate::project_coordination::references::PREFIX) {
             return attachments::reference_view(authority.clone(), request).await;
         }
-        if local && (request.method() == Method::GET && path == "/oauth/mcp/authorize"
-            || request.method() == Method::POST && path.starts_with("/oauth/mcp/")) {
+        // A linked environment or MCP client carries its own credential and arrives under
+        // whatever name a tunnel, proxy or LAN gives this server. Browsers send `Origin`.
+        let machine = !headers.contains_key(header::ORIGIN) && !headers.contains_key("dpop");
+        if local && request.method() == Method::GET && path == "/oauth/mcp/authorize"
+            || (local || machine) && request.method() == Method::POST && path.starts_with("/oauth/mcp/") {
             return crate::environment_cli::oauth::handle(authority.clone(), request).await;
         }
-        if local && path == "/mcp" {
+        if (local || machine) && path == "/mcp" {
             let Some(token) = headers
                 .get(header::AUTHORIZATION)
                 .and_then(|v| v.to_str().ok())
@@ -589,8 +621,13 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
                 {
                     principal.runtime_mode_ceiling = mode.into();
                 }
+                // A link keeps its write scope, as in Node: the few tools it may call hold it
+                // to the narrowed modes. Other clients reach tools that do not, so lose it.
                 if interaction == "plan" || mode != "full-access" {
-                    principal.scopes.retain(|s| s == "orchestration:read");
+                    let link = principal.peer_link;
+                    principal.scopes.retain(|s| {
+                        s == "orchestration:read" || link && s == "orchestration:operate"
+                    });
                 }
             }
             let expires = principal.link_expires_at.take();
@@ -601,8 +638,8 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
             }
             return response;
         }
-        if local
-            && request.method() == Method::POST
+        // These read a bearer token and no cookie.
+        if request.method() == Method::POST
             && (path == "/api/projects/mutate"
                 || path == "/api/design/turn"
                 || path == crate::design::PATH
@@ -710,7 +747,12 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
         let delivered_files = request.method() == Method::GET && path == "/api/delivered-files";
         let reachability = request.method() == Method::POST && path == "/api/connect/reachability";
         let dpop_token = dpop_authorization(headers);
-        if (local || dpop_token.is_some()) && (path.starts_with("/api/auth/") || shell_snapshot || thread_snapshot.is_some() || delivered_files || reachability) {
+        // A page sends a bearer token on purpose, so it counts from any origin. A cookie does not.
+        let other_origin_bearer = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("Bearer "));
+        if (local || dpop_token.is_some() || other_origin_bearer) && (path.starts_with("/api/auth/") || shell_snapshot || thread_snapshot.is_some() || delivered_files || reachability) {
             let authorization = headers.get(header::AUTHORIZATION);
             let token = headers
                 .get(header::COOKIE)
@@ -857,7 +899,14 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
                                 .ok_or(StatusCode::BAD_REQUEST)?;
                             attachments::delivery::list(&a, sid, &thread).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
                         }
-                        None => shell::snapshot(a.dir(), false).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR),
+                        None => {
+                            let omits = |name: &str| url::form_urlencoded::parse(query.as_bytes())
+                                .any(|(key, value)| key == name && value == "1");
+                            shell::trimmed_snapshot(a.dir(), shell::Trims {
+                                idle_subagents: omits("omitIdleSubagents"),
+                                older_settled: omits("omitOlderSettled"),
+                            }).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+                        }
                     };
                     if !a.has_scope(sid, "orchestration:read") {
                         return Err(StatusCode::FORBIDDEN);
@@ -942,6 +991,7 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
                 ready.rpc_config.clone(),
                 ready.lifecycle.clone(),
                 codex.clone(),
+                ready.connector.clone(),
                 request,
             )
             .await;
@@ -1056,6 +1106,9 @@ async fn connect_request(dir: &Path, descriptor: &Value, request: Request, mint:
 
 fn assets() -> Option<PathBuf> {
     let exe = env::current_exe().ok()?;
+    // macOS reports the launcher's link; the web app sits beside the real file.
+    #[cfg(unix)]
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
     [
         env::var_os("T3CODE_DESKTOP_CLIENT_DIR").filter(|path| !path.is_empty()).map(PathBuf::from),
         Some(exe.parent()?.join("client")),
@@ -1159,6 +1212,7 @@ async fn run(config: Config) -> Result<()> {
     let dir = config.state_dir;
     let _ownership = ownership(&dir)?;
     observability::init(&dir);
+    git_pr::configure(&dir);
     let trial = trial::Trial::open(&dir).await?;
     if trial.is_none()
         && dir.file_name().is_some_and(|name| name == "userdata")
@@ -1200,11 +1254,10 @@ async fn run(config: Config) -> Result<()> {
     let shared = Shared::default();
     let development = config.dev_url.map(development::Development::new).map(Arc::new);
     let app = Router::new().fallback(handle).with_state(shared.clone());
-    let app = if let Some(development) = &development {
-        app.layer(axum::middleware::from_fn_with_state(development.clone(), development::cors))
-    } else {
-        app
-    };
+    let app = app.layer(axum::middleware::from_fn_with_state(
+        development.clone(),
+        development::cors,
+    ));
     let staged = trial.is_some();
     let (allow_http, http_allowed) = tokio::sync::oneshot::channel::<tokio::sync::oneshot::Sender<()>>();
     let (stop_notice, mut stop_requested) = tokio::sync::oneshot::channel();
@@ -1265,14 +1318,21 @@ async fn run(config: Config) -> Result<()> {
     } else {
         format!("t3_session_{}_{}", address.port(), &hash[..12])
     };
-    let mut descriptor = json!({"environmentId":id,"label":crate::host_label::label(&env::current_dir().unwrap_or_default()),"platform":{"os":match env::consts::OS {"macos"=>"darwin",os=>os},"arch":match env::consts::ARCH {"x86_64"=>"x64","aarch64"=>"arm64",_=>"other"}},"serverVersion":env!("CARGO_PKG_VERSION"),"orchestrationProtocolVersion":2,"databaseMigration":head,"capabilities":{"repositoryIdentity":true,"pullRequestChecks":true,"linkFence":true,"mcpModeLimitHeader":true,"projectCloneTracking":true}});
+    let mut descriptor = json!({"environmentId":id,"label":crate::host_label::label(&env::current_dir().unwrap_or_default()),"platform":{"os":match env::consts::OS {"macos"=>"darwin",os=>os},"arch":match env::consts::ARCH {"x86_64"=>"x64","aarch64"=>"arm64",_=>"other"}},"serverVersion":env!("CARGO_PKG_VERSION"),"orchestrationProtocolVersion":2,"databaseMigration":head,"capabilities":{"repositoryIdentity":true,"pullRequestChecks":true,"linkFence":true,"mcpModeLimitHeader":true,"projectCloneTracking":true,"threadTitleRegeneration":true,"shellThreadFamilies":true,"shellOlderSettled":true}});
     let session = json!({"authenticated":false,"auth":{"policy":if remote {"remote-reachable"}else{"loopback-browser"},"bootstrapMethods":["one-time-token"],"sessionMethods":["browser-session-cookie","bearer-access-token","dpop-access-token"],"sessionCookieName":cookie,"serverUpdateScope":"environment:maintain"}});
     descriptor["capabilities"]["htmlPreviewTheme"] = true.into();
     descriptor["capabilities"]["usageLimitSources"] = true.into();
+    descriptor["capabilities"]["secretRequestReferences"] = true.into();
     descriptor["capabilities"]["linkThreadStream"] = true.into();
+    descriptor["capabilities"]["linkClientPairing"] = true.into();
+    descriptor["capabilities"]["linkPairingForLink"] = true.into();
     let managed_policy = crate::policy_cli::installed_policy()?;
     let local_execution = !remote;
     let local_pairing = local_execution && managed_policy.is_none();
+    // A tunnel makes the server public, so it needs the pairing that guards it.
+    if config.share && !local_pairing {
+        return Err("--share needs a loopback --host and no managed policy".into());
+    }
     if local_pairing {
         descriptor["capabilities"]["scheduledTaskThreadModes"] = true.into();
         descriptor["capabilities"]["leanCtxWorkspaces"] = true.into();
@@ -1338,6 +1398,9 @@ async fn run(config: Config) -> Result<()> {
     if stop_requested.try_recv().is_ok() {
         return Ok(());
     }
+    if let Err(error) = rpc_config::sweep_project_settings(&dir) {
+        eprintln!("Failed to sweep orphaned project settings overrides: {error}");
+    }
     let mut ready_payload = json!({"at": rpc_config::server_time(), "environment": descriptor});
     // The trial must pass its commit gate before the service selection is reported.
     if (staged || env::var_os(crate::service_state::LAUNCHER_ENV).is_some_and(|value| value == "1"))
@@ -1370,7 +1433,7 @@ async fn run(config: Config) -> Result<()> {
     };
     shared.set(ready).map_err(|_| "Server ready twice")?;
     // Clients take the runtime file as the sign that requests are served.
-    tmp.persist(&state)?;
+    crate::environment_id::replace(tmp.into_temp_path(), &state, || Ok(false))?;
     let _published = Published(state);
     if staged {
         let (accepted, wait_for_http) = tokio::sync::oneshot::channel();
@@ -1415,6 +1478,12 @@ async fn run(config: Config) -> Result<()> {
     }
     let mut connector = None;
     let outcome = tokio::select! {
+        () = async {
+            if let Err(error) = share::run(dir.clone(), format!("http://{local_address}")).await {
+                eprintln!("Sharing stopped: {error}");
+            }
+            std::future::pending::<()>().await;
+        }, if config.share => Ok(()),
         result = server => result.map_err(|error| error.into()).and_then(|result| result.map_err(|error| error.into())),
         _ = &mut stop_requested => Ok(()),
         () = crate::project_coordination::schedule::run(&dir), if local_pairing => Ok(()),
@@ -1424,7 +1493,9 @@ async fn run(config: Config) -> Result<()> {
         () = database_storage::run(dir.clone()), if local_pairing => Ok(()),
         () = terminal::Manager::reap(authority.as_ref()) => Ok(()),
         () = connect_activity::run(&dir, &id) => Ok(()),
-        () = storage_cleanup::run(dir.clone()), if local_pairing => Ok(()),
+        () = storage_cleanup::run(dir.clone(), authority.clone()), if local_pairing => Ok(()),
+        () = crate::provider_jobs::pull_request_sync::run(dir.clone()), if local_execution => Ok(()),
+        () = crate::provider_jobs::thread_handoff::departure::run(dir.clone()), if local_execution => Ok(()),
         () = async {
             match crate::legacy_history::import_pending_transcripts(&dir).await {
                 Ok(0) => {}
@@ -1515,7 +1586,13 @@ pub fn start(args: &[OsString], root: bool) -> ExitCode {
     crate::provider_run::windows::keep_std_handles_private();
     let result = config(args, root).and_then(|config| {
         let runtime = tokio::runtime::Runtime::new()?;
-        let result = runtime.block_on(run_with_owner(config));
+        let shared = config.share.then(|| config.state_dir.clone());
+        let mut result = runtime.block_on(run_with_owner(config));
+        if let Some(dir) = shared
+            && result.as_ref().is_err_and(|error| error.is::<StateDirOwned>())
+        {
+            result = runtime.block_on(share::running(dir));
+        }
         // Dropping the runtime waits for every detached blocking task, such as startup provider
         // probes, which outlast the launcher's five-second stop grace. Node's exit does not wait.
         runtime.shutdown_timeout(Duration::from_secs(1));

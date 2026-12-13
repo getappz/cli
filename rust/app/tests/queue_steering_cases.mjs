@@ -210,6 +210,24 @@ export async function checkQueueSteering({ build, cli, cwd, gate, home, status, 
       changed(await queue("cancel", { queuedRunId: rejected.runId }));
     }
     const remaining = cli("thread", "send", target.threadId, "preserve after inactive caller");
+    const interrupt = (extra) =>
+      call(caller.mcp, { threadId: target.threadId, ...extra }, "t3_thread_interrupt");
+    NodeAssert.deepEqual(await interrupt({ runId: first.runId }), {
+      threadId: target.threadId,
+      runId: first.runId,
+      status: "cancelled",
+    });
+    // `stop` ignores runId and holds the queue, so `remaining` never starts.
+    NodeAssert.deepEqual(
+      await interrupt({ stop: true, runId: caller.runId, clientRequestId: "stop-target" }),
+      { threadId: target.threadId, runId: target.runId, status: "interrupt_requested" },
+    );
+    await waitFor(() => status(target.runId) === "interrupted", "Stop did not interrupt the turn");
+    NodeAssert.deepEqual(await interrupt({}), {
+      threadId: target.threadId,
+      runId: null,
+      status: "no_active_run",
+    });
     NodeFS.writeFileSync(gate, "");
     await waitFor(() => status(caller.runId) === "completed", "Calling run did not finish");
     denied(await queue("cancel", { queuedRunId: remaining.runId }));
@@ -389,7 +407,7 @@ export async function checkQueuePromotion(context) {
     console.log("Promotion into a restarting turn passed");
 
     // A queued attachment and model pick go with the message.
-    const rich = await running("attachment target");
+    const rich = await running("[finish:rich] attachment target");
     const bytes = "queued attachment bytes\n";
     const upload = {
       type: "file",
@@ -423,10 +441,11 @@ export async function checkQueuePromotion(context) {
       ),
       "gpt-5.6-sol",
     );
+    release("rich");
     console.log("Attachment and model pick promotion passed");
 
     // A command is never steered; promoting one only moves it first.
-    const commands = await running("command target");
+    const commands = await running("[finish:commands] command target");
     const plain = send(commands, "plain waiting");
     const slash = send(commands, "/status please");
     changed(await promote(commands, slash));
@@ -434,8 +453,10 @@ export async function checkQueuePromotion(context) {
     denied(await promote(commands, slash));
     changed(await queue(commands, "cancel", { queuedRunId: slash.runId }));
     changed(await queue(commands, "cancel", { queuedRunId: plain.runId }));
+    release("commands");
     console.log("Command promotion passed");
 
+    // Rust caps concurrent turns; finished targets keep this one from waiting out the load gate.
     // A compacting turn takes no input, so promoting skips the compaction.
     const compaction = start("[finish:history] compaction target");
     release("history");
@@ -451,6 +472,14 @@ export async function checkQueuePromotion(context) {
     await turnStart("past compaction");
     await waitFor(() => status(compact.runId) === "interrupted", "Compaction was not stopped");
     NodeAssert.equal(status(waiting.runId), "queued");
+    const skipped = db
+      .prepare(
+        `SELECT json_extract(payload_json,'$.message') AS message
+           FROM orchestration_v2_projection_turn_items
+          WHERE run_id=? AND type='run_interrupt_request'`,
+      )
+      .get(compact.runId);
+    NodeAssert.equal(skipped?.message, "Skipped compaction to send a queued message");
     changed(await queue(compaction, "cancel", { queuedRunId: waiting.runId }));
     console.log("Compaction skip passed");
 

@@ -264,11 +264,13 @@ fn main() {
             std::process::exit(1);
         }
     }
+    // Codex compacts its session in place; Claude continues in the replacement.
+    let compacted_claude = prompt == "fixture compact continuation" && args[0] != "exec";
     if prompt == "fixture compact continuation" {
-        assert!(args.iter().any(|arg| arg == replacement));
+        assert!(args.iter().any(|arg| arg == if compacted_claude { replacement } else { SESSION }));
     }
     let session = if merging { "12345678-1234-4abc-8123-123456789abe" }
-        else if switching || compact || handoff_progress || prompt == "fixture compact continuation" { replacement }
+        else if switching || compact || handoff_progress || compacted_claude { replacement }
         else { SESSION };
     let input_tokens = if prompt == "fixture huge context" { 120000 } else { 2 };
     assert!(forked || switching || merging || compact || handoff_progress || prompt.starts_with("fixture ") || prompt == "/compact" || prompt.is_empty());
@@ -541,6 +543,10 @@ fn agy_acp(args: &[String]) {
             writeln!(log, "{answer}").unwrap();
             update(r#"{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed","rawOutput":{"combinedOutput":"hi","exitCode":0}}"#);
             update(r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"agy done"}}"#);
+            // agy names the model it ran only in the session's transcript.
+            let logs = std::path::Path::new(&args[2]).join("antigravity-acp/brain/ag-session/.system_generated/logs");
+            fs::create_dir_all(&logs).unwrap();
+            fs::write(logs.join("transcript.jsonl"), concat!(r#"{"step_index":0,"type":"USER_INPUT"}"#, "\n", r#"{"step_index":1,"type":"PLANNER_RESPONSE","model":"gemini-ran"}"#, "\n")).unwrap();
             reply(r#"{"stopReason":"end_turn"}"#);
         }
     }

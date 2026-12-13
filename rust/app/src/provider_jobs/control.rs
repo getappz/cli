@@ -11,8 +11,8 @@ enum Command<'a> {
         run_id: &'a str,
         #[serde(default)]
         hold_queue: bool,
-        #[serde(rename = "reason")]
-        _reason: Option<&'a str>,
+        // Owned: an agent's reason can hold escapes a borrowed `&str` cannot decode.
+        reason: Option<String>,
     },
     #[serde(rename = "queue.resume")]
     Resume {
@@ -167,7 +167,7 @@ pub(crate) fn stop_instance_sessions(
     Ok(())
 }
 
-fn stop_native_job(
+pub(super) fn stop_native_job(
     tx: &Transaction,
     thread_id: &str,
     run_id: &str,
@@ -329,9 +329,10 @@ fn dispatch_command(
     }
 
     let at = now();
+    let mut stopped = vec![thread_id.to_owned()];
     let hold = match command {
         Command::Interrupt {
-            run_id, hold_queue, ..
+            run_id, hold_queue, ref reason, ..
         } => {
             let interruptible: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM native_provider_jobs AS job
@@ -340,12 +341,24 @@ fn dispatch_command(
                    AND job.state IN ('queued','running') AND run.status IN ('preparing','running'))",
                 params![run_id, thread_id], |row| row.get(0),
             )?;
-            if !interruptible {
+            if interruptible {
+                interrupt_run(&tx, thread_id, run_id, &at)?;
+            } else if hold_queue && delegating_run(&tx, thread_id)?.as_deref() == Some(run_id) {
+                projection::status(&tx, run_id, "interrupted", &at)?;
+            } else {
                 return Err("Run is not interruptible in this thread".into());
             }
-            interrupt_run(&tx, thread_id, run_id, &at)?;
+            request_interrupt(&tx, thread_id, run_id, reason.as_deref(), &at)?;
             if hold_queue {
-                link_request::close_pending(&tx, thread_id, &at)?;
+                hold_stopped_thread(
+                    &tx,
+                    thread_id,
+                    reason.as_deref(),
+                    &at,
+                    &mut stopped,
+                )?;
+            } else {
+                delegation::drop_wakes(&tx, thread_id, Some(run_id), &at)?;
             }
             hold_queue.then_some(true)
         }
@@ -423,12 +436,23 @@ fn dispatch_command(
     if let Some(hold) = hold {
         set_queue_held(&tx, thread_id, hold, &at)?;
     }
+    // A thread waiting to move, moving or moved starts nothing here: the run stays queued,
+    // where the worker's own fence holds it.
     if let Command::Start { run_id, .. } = command
         && !worker::is_load_gated()
+        && matches!(
+            organize::read_thread(&tx, thread_id)?["handoff"]["state"].as_str(),
+            None | Some("failed")
+        )
     {
         projection::status(&tx, run_id, "preparing", &at)?;
     }
-    commit(tx, thread_id, &key, input)
+    let result = commit(tx, thread_id, &key, input)?;
+    // The caller publishes its own thread; a Stop also changed its delegates'.
+    for thread in &stopped[1..] {
+        publish_projection(thread);
+    }
+    Ok(result)
 }
 
 pub(super) fn active_codex(db: &Connection, tid: &str) -> Result<Option<(String, Value)>> {
@@ -485,6 +509,16 @@ pub(super) fn cancel_steers(tx: &Transaction, tid: &str, rid: &str, at: &str) ->
 }
 
 pub(super) fn recover_steers(tx: &Transaction, tid: &str, rid: &str, at: &str) -> Result<()> {
+    // A deleted thread takes no more turns, so what it had not read goes with it.
+    if !tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_threads
+                       WHERE thread_id=?1 AND deleted_at IS NULL)",
+        [tid],
+        |row| row.get::<_, bool>(0),
+    )? {
+        cancel_steers(tx, tid, rid, at)?;
+        return Ok(());
+    }
     let steers = tx.prepare(
         "SELECT message_id,prompt,after_ordinal FROM native_provider_steers
          WHERE run_id=?1 ORDER BY rowid",
@@ -542,7 +576,343 @@ pub(super) fn recover_steers(tx: &Transaction, tid: &str, rid: &str, at: &str) -
             params![format!("item:{mid}"), followup, node, at], |row| row.get(0),
         )?;
         projection::event(tx, tid, Some(&followup), "turn-item.updated", &serde_json::from_str(&item)?, at)?;
+        super::delegation::show_wake(tx, tid, &mid, at)?;
         tx.execute("DELETE FROM native_provider_steers WHERE message_id=?1", [&mid])?;
+    }
+    Ok(())
+}
+
+/// `thread.stop`: interrupts the running turn, holds the queue, ends pull request watches, and
+/// stops app-owned delegated children the same way. Returns the run it interrupted; a retry with
+/// the same command id reports that run even after the turn has ended.
+pub(crate) fn stop_thread(
+    dir: &Path,
+    command_id: &str,
+    thread_id: &str,
+    reason: &str,
+    authorized: impl Fn() -> bool,
+) -> Result<Option<String>> {
+    if !valid_browser_id(command_id) || !valid_browser_id(thread_id) {
+        return Err("Invalid command or thread identifier".into());
+    }
+    let input = json!({"type": "thread.stop", "commandId": command_id, "threadId": thread_id});
+    let key = serde_json::to_string(&("thread.stop", command_id))?;
+    let mut db = open(dir)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !authorized() {
+        return Err("Missing orchestration permission".into());
+    }
+    if let Some(result) = request_receipt(&tx, &key, &input)? {
+        return Ok(result["runId"].as_str().map(str::to_owned));
+    }
+    let at = now();
+    let mut stopped = Vec::new();
+    let run = stop_tree(&tx, thread_id, Some(reason), &at, true, &mut stopped)?;
+    save_receipt(&tx, &key, &input, &json!({"runId": run}))?;
+    tx.commit()?;
+    for thread in &stopped {
+        publish_projection(thread);
+    }
+    worker::notify();
+    Ok(run)
+}
+
+fn stop_tree(
+    tx: &Transaction,
+    thread_id: &str,
+    reason: Option<&str>,
+    at: &str,
+    mark: bool,
+    stopped: &mut Vec<String>,
+) -> Result<Option<String>> {
+    if stopped.iter().any(|seen| seen == thread_id) {
+        return Ok(None);
+    }
+    stopped.push(thread_id.to_owned());
+    let run: Option<String> = tx
+        .query_row(
+            "SELECT run.run_id FROM orchestration_v2_projection_runs AS run
+             JOIN native_provider_jobs AS job ON job.run_id=run.run_id AND job.thread_id=run.thread_id
+             WHERE run.thread_id=?1 AND job.state IN ('queued','running')
+               AND run.status IN ('preparing','running')
+             ORDER BY run.ordinal DESC LIMIT 1",
+            [thread_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let run = match run {
+        Some(run) => {
+            interrupt_run(tx, thread_id, &run, at)?;
+            Some(run)
+        }
+        None => {
+            let run = delegating_run(tx, thread_id)?;
+            if let Some(run) = &run {
+                projection::status(tx, run, "interrupted", at)?;
+            }
+            run
+        }
+    };
+    match &run {
+        Some(run) => request_interrupt(tx, thread_id, run, reason, at)?,
+        None if mark => mark_stopped(tx, thread_id, reason, at)?,
+        None => {}
+    }
+    hold_stopped_thread(tx, thread_id, reason, at, stopped)?;
+    Ok(run)
+}
+
+/// Node's `agentStopReason`: what a Stop an agent asked for says.
+pub(crate) fn agent_stop_reason(reason: Option<&str>) -> String {
+    match reason {
+        Some(reason) => format!("Stopped by an agent: {reason}"),
+        None => "Stopped by an agent".into(),
+    }
+}
+
+/// Node's `run_interrupt_request` item: the transcript's record of a Stop and why. A run keeps
+/// the first one, as Node's `markStoppedRun` does.
+pub(super) fn request_interrupt(
+    tx: &Transaction,
+    thread_id: &str,
+    run_id: &str,
+    reason: Option<&str>,
+    at: &str,
+) -> Result<()> {
+    write_signal(tx, thread_id, run_id, "interrupt-request", reason.unwrap_or("Stopped by user"), at, true)?;
+    // A running turn gets its result from the worker once its provider has stopped.
+    let running: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM native_provider_jobs WHERE run_id=?1 AND state='running')",
+        [run_id],
+        |row| row.get(0),
+    )?;
+    if !running {
+        interrupt_result(tx, run_id, at)?;
+    }
+    Ok(())
+}
+
+/// Node's `markStoppedRun`: a Stop with nothing to interrupt is still recorded on the last run
+/// the thread executed, with no provider turn and no change to the run.
+pub(super) fn mark_stopped(
+    tx: &Transaction,
+    thread_id: &str,
+    reason: Option<&str>,
+    at: &str,
+) -> Result<()> {
+    let run: Option<String> = tx
+        .query_row(
+            "SELECT run_id FROM (SELECT run_id,ordinal,status,
+                     json_extract(payload_json,'$.startedAt') AS started,
+                     json_extract(payload_json,'$.completedAt') AS completed,
+                     json_extract(payload_json,'$.providerThreadId') AS provider_thread,
+                     json_extract(payload_json,'$.rootNodeId') AS root
+                 FROM orchestration_v2_projection_runs
+                 WHERE thread_id=?1 AND status<>'queued'
+                   AND NOT (status='cancelled' AND json_extract(payload_json,'$.startedAt') IS NULL)
+                 ORDER BY completed IS NULL DESC,completed DESC,ordinal DESC LIMIT 1)
+             WHERE provider_thread IS NOT NULL AND root IS NOT NULL",
+            [thread_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match run {
+        Some(run) => {
+            write_signal(tx, thread_id, &run, "interrupt-request", reason.unwrap_or("Stopped by user"), at, false)
+        }
+        None => Ok(()),
+    }
+}
+
+/// Node's `childNeedsStop`: whether a parent's Stop reaches this child at all.
+fn child_needs_stop(tx: &Transaction, parent: &str, child: &str) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_subagents
+                WHERE thread_id=?1 AND child_thread_id=?2 AND origin='app_owned'
+                  AND status IN ('idle','pending','running','waiting'))
+            OR EXISTS(SELECT 1 FROM orchestration_v2_projection_runs
+                WHERE thread_id=?2 AND (status IN ('queued','preparing','starting','running')
+                  OR json_extract(payload_json,'$.delegatedCompletion.delivery') IS NOT NULL))
+            OR EXISTS(SELECT 1 FROM (SELECT run_id,status FROM orchestration_v2_projection_runs
+                    WHERE thread_id=?2 AND status<>'queued' ORDER BY ordinal DESC LIMIT 1) AS latest
+                WHERE latest.status='cancelled' OR (latest.status='failed' AND NOT EXISTS(
+                    SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id=?2
+                      AND json_extract(payload_json,'$.limitRecovery.runId')=latest.run_id
+                      AND json_extract(payload_json,'$.limitRecovery.autoResume')=0)))
+            OR EXISTS(SELECT 1 FROM orchestration_v2_projection_threads AS thread
+                WHERE thread.thread_id=?2
+                  AND (json_extract(payload_json,'$.limitRecovery.autoResume')=1
+                    OR EXISTS(SELECT 1 FROM json_each(thread.payload_json,'$.pullRequests')
+                        WHERE json_extract(value,'$.watch') IS NOT NULL)))
+            OR EXISTS(SELECT 1 FROM orchestration_v2_projection_turn_items
+                WHERE thread_id=?2 AND status IN ('pending','running','waiting')
+                  AND type IN ('command_execution','dynamic_tool','subagent','link_request'))
+            OR EXISTS(SELECT 1 FROM orchestration_v2_projection_subagents WHERE thread_id=?2
+                AND ((origin='app_owned' AND (status IN ('idle','pending','running','waiting')
+                      OR (json_extract(payload_json,'$.runId') IS NOT NULL
+                        AND coalesce(json_extract(payload_json,'$.completionDelivery.state'),'')
+                          NOT IN ('acknowledged','delivered','disposed'))))
+                  OR (origin='provider_native' AND json_extract(payload_json,'$.runId') IS NOT NULL
+                      AND status IN ('idle','pending','running','waiting'))))",
+        [parent, child],
+        |row| row.get(0),
+    )?)
+}
+
+/// Node's `run_interrupt_result` item: the transcript's Stop row, which the clients show in place
+/// of the request it pairs with. It ends a stopped run once, carrying the request's reason.
+pub(super) fn interrupt_result(tx: &Transaction, run_id: &str, at: &str) -> Result<()> {
+    let request: Option<(String, String)> = tx
+        .query_row(
+            "SELECT thread_id,json_extract(payload_json,'$.message') FROM orchestration_v2_projection_turn_items
+             WHERE turn_item_id=?1 AND status<>'cancelled'",
+            [signal_item(run_id, "interrupt-request")],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    match request {
+        Some((thread_id, reason)) => write_signal(tx, &thread_id, run_id, "interrupt-result", &reason, at, true),
+        None => Ok(()),
+    }
+}
+
+/// Node's `IdAllocator.derive.runSignalTurnItem`.
+fn signal_item(run_id: &str, signal: &str) -> String {
+    use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+    // `encodeURIComponent`, as Node's `IdAllocator` joins id parts.
+    const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
+        .remove(b'-').remove(b'_').remove(b'.').remove(b'!').remove(b'~')
+        .remove(b'*').remove(b'\'').remove(b'(').remove(b')');
+    format!("turn-item:run:{}:signal:{signal}", utf8_percent_encode(run_id, COMPONENT))
+}
+
+fn write_signal(
+    tx: &Transaction,
+    thread_id: &str,
+    run_id: &str,
+    signal: &str,
+    message: &str,
+    at: &str,
+    with_turn: bool,
+) -> Result<()> {
+    let item = signal_item(run_id, signal);
+    let (kind, status, title, parent) = match signal {
+        "interrupt-request" => ("run_interrupt_request", "completed", "Interrupt requested", None),
+        _ => ("run_interrupt_result", "interrupted", "Interrupted", Some(signal_item(run_id, "interrupt-request"))),
+    };
+    let (run, turn, ordinal): (String, Option<String>, i64) = tx.query_row(
+        "SELECT run.payload_json,
+            (SELECT turn.provider_turn_id FROM orchestration_v2_projection_provider_turns AS turn
+             WHERE turn.thread_id=run.thread_id
+               AND turn.run_attempt_id=json_extract(run.payload_json,'$.activeAttemptId')
+             ORDER BY turn.ordinal DESC LIMIT 1),
+            (SELECT coalesce(max(ordinal),0)+1 FROM orchestration_v2_projection_turn_items WHERE thread_id=?2)
+         FROM orchestration_v2_projection_runs AS run WHERE run.run_id=?1",
+        params![run_id, thread_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let run: Value = serde_json::from_str(&run)?;
+    let node = run["rootNodeId"].as_str().map_or_else(|| format!("node:{run_id}"), str::to_owned);
+    let payload = json!({"id":item,"threadId":thread_id,"runId":run_id,"nodeId":node,
+        "providerThreadId":run["providerThreadId"],"providerTurnId":turn.filter(|_| with_turn),"nativeItemRef":null,
+        "parentItemId":parent,"ordinal":ordinal,"status":status,"title":title,
+        "startedAt":at,"completedAt":at,"updatedAt":at,"type":kind,"message":message});
+    let inserted = tx.execute(
+        "INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(turn_item_id) DO NOTHING",
+        params![item, thread_id, run_id, node, ordinal, kind, status, at, payload.to_string()],
+    )?;
+    if inserted > 0 {
+        projection::event(tx, thread_id, Some(run_id), "turn-item.updated", &payload, at)?;
+    }
+    Ok(())
+}
+
+/// The completed latest turn of a thread whose delegated tasks still run. Node's Stop reaches it
+/// and ends it as interrupted.
+pub(super) fn delegating_run(tx: &Transaction, thread_id: &str) -> Result<Option<String>> {
+    Ok(tx
+        .query_row(
+            "SELECT run_id FROM (SELECT run_id,status FROM orchestration_v2_projection_runs
+                 WHERE thread_id=?1 AND status<>'queued' ORDER BY ordinal DESC LIMIT 1)
+             WHERE status='completed' AND EXISTS(SELECT 1 FROM orchestration_v2_projection_subagents
+                 WHERE thread_id=?1 AND origin='app_owned' AND status IN ('idle','pending','running','waiting'))",
+            [thread_id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// Node's `holdStoppedThread` and `delegated-tasks.stop`: what a Stop ends besides its turn.
+/// `stopped` collects the threads already reached.
+fn hold_stopped_thread(
+    tx: &Transaction,
+    thread_id: &str,
+    reason: Option<&str>,
+    at: &str,
+    stopped: &mut Vec<String>,
+) -> Result<()> {
+    set_queue_held(tx, thread_id, true, at)?;
+    link_request::close_pending(tx, thread_id, at)?;
+    delegation::drop_wakes(tx, thread_id, None, at)?;
+    delegation::remote::stop_all(tx, thread_id, reason, at)?;
+    if let Ok(mut thread) = organize::read_thread(tx, thread_id) {
+        let mut ended = false;
+        for link in thread["pullRequests"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object_mut)
+        {
+            if let Some(watch) = link.remove("watch") {
+                link.insert("endedWatch".into(), watch);
+                ended = true;
+            }
+        }
+        if ended {
+            thread["updatedAt"] = at.into();
+            organize::save_thread(tx, thread_id, "thread.pull-request-synced", &thread, at)?;
+        }
+    }
+    let children: Vec<String> = tx
+        .prepare(
+            "SELECT DISTINCT child_thread_id FROM orchestration_v2_projection_subagents
+             WHERE thread_id=?1 AND origin='app_owned' AND child_thread_id IS NOT NULL",
+        )?
+        .query_map([thread_id], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for child in children {
+        let mark = child_needs_stop(tx, thread_id, &child)?;
+        stop_tree(tx, &child, reason, at, mark, stopped)?;
+    }
+    Ok(())
+}
+
+/// Node's archive cancels the runs that have not started: the queued and the preparing ones.
+pub(super) fn cancel_unstarted(tx: &Transaction, thread_id: &str, at: &str) -> Result<()> {
+    let runs = tx
+        .prepare(
+            "SELECT run_id FROM orchestration_v2_projection_runs
+             WHERE thread_id=?1 AND status IN ('queued','preparing') ORDER BY ordinal",
+        )?
+        .query_map([thread_id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for run_id in runs {
+        tx.execute(
+            "UPDATE native_provider_jobs SET state='cancelled' WHERE run_id=?1 AND state='queued'",
+            [&run_id],
+        )?;
+        for table in [
+            "native_provider_rebase_waits",
+            "native_provider_setup_waits",
+        ] {
+            tx.execute(&format!("DELETE FROM {table} WHERE run_id=?1"), [&run_id])?;
+        }
+        tx.execute(
+            "DELETE FROM native_queued_steers WHERE queued_run_id=?1",
+            [&run_id],
+        )?;
+        projection::status(tx, &run_id, "cancelled", at)?;
     }
     Ok(())
 }
@@ -654,6 +1024,80 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_stop_with_nothing_to_interrupt_is_still_recorded() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        crate::migrations::startup::standalone(&dir.join("statev2.sqlite"), |_| Ok(())).unwrap();
+        let _workers = worker::prepare(dir, None).unwrap();
+        let mut db = open(dir).unwrap();
+        let at = now();
+        let tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at,tracked_folders_json)
+            VALUES('project','Project',?1,'[]',?2,?2,'[]')", params![dir.to_str(), at]).unwrap();
+        let selection = json!({"instanceId":"codex","model":"gpt-5","options":[]});
+        // `idle` has a delegate that finished and was delivered; `busy` finished its turn
+        // while its own delegate still runs.
+        for thread in ["idle", "done", "busy"] {
+            projection::create_thread(
+                &tx, thread, "project", "Thread", &selection, "codex", "approval-required",
+                "default", "web", None, None, None, None, &at,
+            )
+            .unwrap();
+            let run = format!("{thread}-run");
+            projection::create_run(
+                &tx, thread, &run, &format!("{thread}-message"), &selection, "codex", "completed",
+                false, None, &at,
+            )
+            .unwrap();
+            tx.execute(
+                "UPDATE orchestration_v2_projection_runs
+                 SET payload_json=json_set(payload_json,'$.providerThreadId','provider','$.completedAt',?2)
+                 WHERE run_id=?1",
+                params![run, at],
+            )
+            .unwrap();
+        }
+        for (task, parent, child, status) in
+            [("a", "idle", "done", "completed"), ("b", "busy", "grandchild", "running")]
+        {
+            tx.execute(
+                "INSERT INTO orchestration_v2_projection_subagents(subagent_id,thread_id,parent_node_id,provider,
+                   child_thread_id,origin,status,updated_at,payload_json)
+                 VALUES(?1,?2,'node','codex',?3,'app_owned',?4,?5,?6)",
+                params![task, parent, child, status, at,
+                    json!({"id":task,"threadId":parent,"parentNodeId":"node","childThreadId":child,
+                        "status":status}).to_string()],
+            )
+            .unwrap();
+        }
+        delegation::stop_child(&tx, "busy", 16, "Stopped by an agent", &at, &mut Vec::new())
+            .unwrap();
+        tx.commit().unwrap();
+
+        assert_eq!(stop_thread(dir, "stop-1", "idle", "Stopped by an agent", || true).unwrap(), None);
+
+        let stops: Vec<(String, bool, String)> = db
+            .prepare(
+                "SELECT item.run_id,json_extract(item.payload_json,'$.providerTurnId') IS NULL,run.status
+                 FROM orchestration_v2_projection_turn_items AS item
+                 JOIN orchestration_v2_projection_runs AS run USING(run_id)
+                 WHERE item.type='run_interrupt_request' ORDER BY item.run_id",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            stops,
+            [
+                ("busy-run".into(), true, "interrupted".into()),
+                ("idle-run".into(), true, "completed".into()),
+            ]
+        );
+    }
+
+    #[test]
     fn credential_change_interrupts_only_the_changed_instance() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
@@ -691,5 +1135,142 @@ mod tests {
         };
         assert_eq!(status("changed-run"), "interrupted");
         assert_eq!(status("other-run"), "running");
+    }
+
+    #[test]
+    fn send_now_starts_nothing_on_a_moving_or_moved_thread() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        crate::migrations::startup::standalone(&dir.join("statev2.sqlite"), |_| Ok(())).unwrap();
+        let _workers = worker::prepare(dir, None).unwrap();
+        let mut db = open(dir).unwrap();
+        let at = now();
+        let tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at,tracked_folders_json)
+            VALUES('project','Project',?1,'[]',?2,?2,'[]')", params![dir.to_str(), at]).unwrap();
+        let selection = json!({"instanceId":"codex","model":"gpt-5","options":[]});
+        for state in ["pending", "departing", "departed", "failed"] {
+            projection::create_thread(
+                &tx, state, "project", "Thread", &selection, "codex", "approval-required",
+                "default", "web", None, None, None, None, &at,
+            )
+            .unwrap();
+            let run = format!("{state}-run");
+            projection::create_run(
+                &tx, state, &run, &format!("{state}-message"), &selection, "codex", "queued",
+                false, None, &at,
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO native_provider_jobs(run_id,thread_id,project_id,selection,mode,prompt,state)
+                 VALUES(?1,?2,'project','{}','default','go','queued')",
+                params![run, state],
+            )
+            .unwrap();
+            tx.execute(
+                "UPDATE orchestration_v2_projection_threads
+                 SET payload_json=json_set(payload_json,'$.handoff',json_object('state',?1,'label','Laptop'))
+                 WHERE thread_id=?1",
+                [state],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+
+        for state in ["pending", "departing", "departed", "failed"] {
+            let run = format!("{state}-run");
+            let input = json!({"type":"queued-run.start","commandId":format!("start-{state}"),
+                "threadId":state,"runId":run});
+            dispatch(dir, &input, || true).unwrap();
+            let status: String = db
+                .query_row("SELECT status FROM orchestration_v2_projection_runs WHERE run_id=?1", [&run], |row| row.get(0))
+                .unwrap();
+            assert_eq!(status, if state == "failed" { "preparing" } else { "queued" }, "{state}");
+        }
+    }
+
+    #[test]
+    fn stop_ends_watches_and_delegated_tasks_and_a_retry_reports_the_same_run() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        crate::migrations::startup::standalone(&dir.join("statev2.sqlite"), |_| Ok(())).unwrap();
+        let _workers = worker::prepare(dir, None).unwrap();
+        let mut db = open(dir).unwrap();
+        let at = now();
+        let tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at,tracked_folders_json)
+            VALUES('project','Project',?1,'[]',?2,?2,'[]')", params![dir.to_str(), at]).unwrap();
+        let selection = json!({"instanceId":"codex","model":"gpt-5","options":[]});
+        for thread in ["parent", "child"] {
+            projection::create_thread(
+                &tx, thread, "project", "Thread", &selection, "codex", "approval-required",
+                "default", "web", None, None, None, None, &at,
+            )
+            .unwrap();
+            let run = format!("{thread}-run");
+            projection::create_run(
+                &tx, thread, &run, &format!("{thread}-message"), &selection, "codex", "running",
+                false, None, &at,
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO native_provider_jobs(run_id,thread_id,project_id,selection,mode,prompt,state)
+                 VALUES(?1,?2,'project','{}','default','go','running')",
+                params![run, thread],
+            )
+            .unwrap();
+        }
+        tx.execute(
+            "UPDATE orchestration_v2_projection_threads
+             SET payload_json=json_set(payload_json,'$.pullRequests',json('[{\"number\":1,\"watch\":{\"since\":\"x\"}}]'))
+             WHERE thread_id='parent'",
+            [],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO orchestration_v2_projection_subagents(subagent_id,thread_id,parent_node_id,provider,
+               child_thread_id,origin,status,updated_at,payload_json)
+             VALUES('task','parent','node','codex','child','app_owned','completed',?1,'{}')",
+            [&at],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+
+        assert_eq!(stop_thread(dir, "stop-1", "parent", "Stopped by an agent: done", || true).unwrap().as_deref(), Some("parent-run"));
+
+        let status = |run: &str| -> String {
+            db.query_row("SELECT status FROM orchestration_v2_projection_runs WHERE run_id=?1", [run], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(status("parent-run"), "interrupted");
+        assert_eq!(status("child-run"), "interrupted");
+        let link: String = db
+            .query_row(
+                "SELECT json_extract(payload_json,'$.pullRequests[0]') FROM orchestration_v2_projection_threads WHERE thread_id='parent'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(link, r#"{"number":1,"endedWatch":{"since":"x"}}"#);
+        let stops: Vec<(String, String)> = db
+            .prepare(
+                "SELECT turn_item_id,json_extract(payload_json,'$.message') FROM orchestration_v2_projection_turn_items
+                 WHERE type='run_interrupt_request' ORDER BY turn_item_id",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            stops,
+            [
+                ("turn-item:run:child-run:signal:interrupt-request".into(), "Stopped by an agent: done".into()),
+                ("turn-item:run:parent-run:signal:interrupt-request".into(), "Stopped by an agent: done".into()),
+            ]
+        );
+        // The turn has ended, so only a retry of the same stop still names the run.
+        assert_eq!(stop_thread(dir, "stop-1", "parent", "Stopped by an agent: done", || true).unwrap().as_deref(), Some("parent-run"));
+        assert_eq!(stop_thread(dir, "stop-2", "parent", "Stopped by an agent", || true).unwrap(), None);
     }
 }

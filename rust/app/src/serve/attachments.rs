@@ -190,22 +190,63 @@ fn sweep(dir: &Path, now: i64) {
     }
 }
 
-pub(super) fn delete(authority: &auth::Authority, input: &Value) {
-    let Some(id) = input["attachmentId"].as_str().map(str::trim) else {
-        return;
-    };
+/// The stored file of a pending upload; `None` when `id` does not name one.
+pub(crate) fn pending_upload_file(dir: &Path, id: &str) -> Option<Option<PathBuf>> {
     let Some(("pending", suffix)) = attachment_id(id) else {
-        return;
+        return None;
     };
-    let dir = authority.dir().join("attachments");
-    if let Some(ext) = suffix {
-        let _ = fs::remove_file(dir.join(format!("{id}.{ext}")));
-        let _ = fs::remove_file(dir.join(format!("{id}.{ext}.txt")));
-        return;
+    let dir = dir.join("attachments");
+    let extensions: Vec<&str> = match suffix {
+        Some(ext) => vec![ext],
+        None => IMAGE_TYPES.iter().map(|(_, ext)| *ext).collect(),
+    };
+    Some(
+        extensions
+            .into_iter()
+            .map(|ext| dir.join(format!("{id}.{ext}")))
+            .find(|path| path.is_file()),
+    )
+}
+
+pub(super) fn delete(authority: &auth::Authority, input: &Value) {
+    if let Some(id) = input["attachmentId"].as_str().map(str::trim) {
+        delete_pending(authority.dir(), id);
     }
-    for (_, ext) in IMAGE_TYPES {
-        let _ = fs::remove_file(dir.join(format!("{id}.{ext}")));
+}
+
+pub(crate) fn delete_pending(dir: &Path, id: &str) {
+    if attachment_segment(id) == Some("pending") {
+        let _ = delete_stored(dir, id);
     }
+}
+
+/// The thread segment of a well-formed attachment id.
+pub(crate) fn attachment_segment(id: &str) -> Option<&str> {
+    attachment_id(id).map(|(segment, _)| segment)
+}
+
+/// Removes an attachment's stored file and its extracted text.
+pub(crate) fn delete_stored(dir: &Path, id: &str) -> std::io::Result<()> {
+    let Some((_, suffix)) = attachment_id(id) else {
+        return Ok(());
+    };
+    let dir = dir.join("attachments");
+    // An image id carries no extension, so each stored image type is tried.
+    let extensions: Vec<&str> = match suffix {
+        Some(ext) => vec![ext],
+        None => IMAGE_TYPES.iter().map(|(_, ext)| *ext).collect(),
+    };
+    let mut result = Ok(());
+    for ext in extensions {
+        for name in [format!("{id}.{ext}"), format!("{id}.{ext}.txt")] {
+            if let Err(error) = fs::remove_file(dir.join(name))
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                result = Err(error);
+            }
+        }
+    }
+    result
 }
 
 #[derive(PartialEq, Eq)]

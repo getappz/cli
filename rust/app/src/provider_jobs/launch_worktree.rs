@@ -1,12 +1,15 @@
 use super::*;
+use crate::worktree_setup;
 use std::process::{Command, Stdio};
 use std::io::{Read, Seek};
 use crate::serve::layout_commands::Asked;
 use std::time::Instant;
+use sha2::Digest;
 
 mod task_folder;
+pub(crate) use task_folder::add_repository;
 
-fn revision(root: &Path, reference: &str) -> Result<String> {
+pub(super) fn revision(root: &Path, reference: &str) -> Result<String> {
     git_project_value(
         root,
         &[
@@ -18,7 +21,39 @@ fn revision(root: &Path, reference: &str) -> Result<String> {
     )
 }
 
-fn primary_remote(root: &Path) -> Option<String> {
+/// Node's `resolveWorktreesDirectory`: the setting, else `worktrees` beside the state folder.
+/// Cleanup only removes what is inside these folders.
+pub(super) fn worktrees_directory(state: &Path, settings: &Value) -> Result<PathBuf> {
+    let setting = settings["worktreesDirectory"].as_str().unwrap_or("");
+    if setting.is_empty() {
+        let base = state.parent().ok_or("the state folder has no parent")?;
+        return Ok(std::path::absolute(base.join("worktrees"))?);
+    }
+    let expanded = PathBuf::from(crate::serve::provider_configuration::expand_home_path(setting));
+    if expanded.is_absolute() {
+        let resolved = std::path::absolute(&expanded)?;
+        if resolved.parent().is_some() {
+            return Ok(resolved);
+        }
+    }
+    Err(format!("The worktree location \"{setting}\" must be an absolute folder on this machine, not a drive root. Change it in Settings → Worktrees.").into())
+}
+
+/// Node's folder name: at most 23 bytes of the branch, then a hash.
+fn folder_prefix(root: &Path, branch: &str) -> String {
+    let mut prefix = String::new();
+    for character in branch.replace('/', "-").chars() {
+        if prefix.len() + character.len_utf8() > 23 {
+            break;
+        }
+        prefix.push(character);
+    }
+    let hash = sha2::Sha256::digest(format!("{}\0{branch}", root.display()));
+    let hash: String = hash[..8].iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{prefix}-{hash}-")
+}
+
+pub(super) fn primary_remote(root: &Path) -> Option<String> {
     let remotes = git_project_value(root, &["remote"]).ok()?;
     remotes
         .lines()
@@ -218,6 +253,7 @@ fn base_commit(
     strategy: &Value,
     scheduled: bool,
     authorized: &dyn Fn() -> bool,
+    fetching: &dyn Fn(),
 ) -> Result<(String, Option<String>)> {
     let base = strategy["baseRef"]
         .as_str()
@@ -266,6 +302,7 @@ fn base_commit(
                 || tracking.is_some()
                 || revision(root, &format!("refs/remotes/{remote}/{branch}")).is_ok()
             {
+                fetching();
                 if let Some(fetched) = fetch_base(root, remote, branch, authorized)? {
                     return Ok(fetched);
                 }
@@ -319,12 +356,34 @@ pub(super) struct Checkout {
     branch: String,
     submodules: Option<String>,
     worktrees: Vec<Worktree>,
+    thread: String,
+}
+
+/// A project override that is present wins, even when null; null defers to t3.json.
+pub(super) fn submodules(config: &Value, project: &str) -> Option<String> {
+    config["projectSettingsOverrides"][project]
+        .get("worktreeSubmodules")
+        .unwrap_or(&config["worktreeSubmodules"])
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// Links a task folder's project files again, leaving its repositories for their worktrees.
+pub(super) fn relink_project(
+    tx: &Transaction,
+    project: &str,
+    root: &Path,
+    target: &Path,
+    recorded: &[PathBuf],
+) -> Result<()> {
+    task_folder::relink(tx, project, root, target, recorded)
 }
 
 impl Checkout {
     pub(super) fn create(
         tx: &Transaction,
         dir: &Path,
+        thread: &str,
         project: &str,
         root: &Path,
         strategy: &Value,
@@ -332,46 +391,71 @@ impl Checkout {
         asked: Asked,
         authorized: &dyn Fn() -> bool,
     ) -> Result<Self> {
-        crate::serve::layout_commands::guard_create(tx, project, root, asked)?;
+        let layout = crate::serve::layout_commands::guard_create(tx, project, root, asked)?;
         let root = fs::canonicalize(root)?;
         let branch = strategy["branch"]
             .as_str()
             .map(str::to_owned)
             .unwrap_or_else(|| format!("t3-{}", &id()[..8]));
-        let parent = std::path::absolute(dir.join("worktrees"))?;
-        fs::create_dir_all(&parent)?;
-        let container = tempfile::Builder::new()
-            .prefix("thread-")
-            .tempdir_in(parent)?;
-        let path = container.path().join("checkout");
         let config = super::settings(dir)?;
-        // A project override that is present wins, even when null; null defers to t3.json.
-        let submodules = config["projectSettingsOverrides"][project]
-            .get("worktreeSubmodules")
-            .unwrap_or(&config["worktreeSubmodules"])
-            .as_str()
-            .map(str::to_owned);
+        let parent = worktrees_directory(dir, &config)?
+            .join(root.file_name().unwrap_or("workspace".as_ref()));
+        fs::create_dir_all(&parent)?;
+        // Claimed here, not just found free: two launches must not share a folder.
+        let container = tempfile::Builder::new()
+            .prefix(&folder_prefix(&root, &branch))
+            .tempdir_in(parent)?;
+        let path = container.path().to_path_buf();
+        let submodules = submodules(&config, project);
         let mut checkout = Self {
             container: Some(container),
             path,
             branch,
             submodules,
             worktrees: Vec::new(),
+            thread: thread.to_owned(),
         };
-        if let Some(plan) = task_folder::Plan::read(tx, project, &root, strategy)? {
-            plan.provision(tx, project, strategy, scheduled, authorized, &mut checkout)?;
-        } else {
-            let root =
-                checkpoint::root(&root)?.ok_or("Project workspace must be a Git checkout root")?;
-            checkout.add(
-                &root,
-                checkout.path.clone(),
-                strategy,
-                scheduled,
-                authorized,
-            )?;
-        }
+        worktree_setup::begin(
+            thread,
+            strategy["branch"].as_str(),
+            strategy["baseRef"].as_str(),
+            &["fetch", "checkout", "submodules", "setup-script", "agent"],
+        );
+        // `worktreeSetup.cancel` stops the Git steps as a lost permission does.
+        let asking = authorized;
+        let authorized = &|| asking() && !worktree_setup::cancelled(thread);
+        let filled = match layout {
+            Some(cleared) => task_folder::Plan::read(tx, project, &root, strategy)?
+                .unwrap_or_else(|| task_folder::Plan::bare(&root))
+                .lay_out(tx, project, strategy, cleared, asked, authorized, &mut checkout),
+            None => checkout.fill(tx, project, &root, strategy, scheduled, authorized),
+        };
+        filled
+            // Still open: a script the launch waits for can be cancelled too.
+            .and_then(|()| match worktree_setup::cancelled(thread) {
+                true => Err("Worktree setup cancelled.".into()),
+                false => Ok(()),
+            })
+            .inspect_err(|error| worktree_setup::finish(thread, "failed", Some(&error.to_string())))?;
+        worktree_setup::settle(thread, "submodules");
+        worktree_setup::prepared(thread, &checkout.branch, &checkout.path.to_string_lossy());
         Ok(checkout)
+    }
+
+    fn fill(
+        &mut self,
+        tx: &Transaction,
+        project: &str,
+        root: &Path,
+        strategy: &Value,
+        scheduled: bool,
+        authorized: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        if let Some(plan) = task_folder::Plan::read(tx, project, root, strategy)? {
+            return plan.provision(tx, project, strategy, scheduled, authorized, self);
+        }
+        let root = checkpoint::root(root)?.ok_or("Project workspace must be a Git checkout root")?;
+        self.add(&root, self.path.clone(), strategy, scheduled, authorized)
     }
 
     fn add(
@@ -382,8 +466,11 @@ impl Checkout {
         scheduled: bool,
         authorized: &dyn Fn() -> bool,
     ) -> Result<()> {
+        let fetching = || worktree_setup::stage(&self.thread, "fetch", "running", None);
         let (commit, remote_base) =
-            Worktree::resolve(root, &self.branch, strategy, scheduled, authorized)?;
+            Worktree::resolve(root, &self.branch, strategy, scheduled, authorized, &fetching)?;
+        worktree_setup::settle(&self.thread, "fetch");
+        worktree_setup::stage(&self.thread, "checkout", "running", None);
         self.worktrees.push(Worktree {
             root: root.to_owned(),
             path,
@@ -392,6 +479,7 @@ impl Checkout {
             added: false,
         });
         self.worktrees.last_mut().unwrap().provision(
+            &self.thread,
             remote_base.as_deref(),
             self.submodules.as_deref(),
             authorized,
@@ -402,8 +490,40 @@ impl Checkout {
         (&self.path, &self.branch)
     }
 
-    pub(super) fn keep(mut self) {
-        let _ = self.container.take().expect("worktree directory").keep();
+    /// The launch committed, so the checkout stays unless its setup is cancelled.
+    pub(super) fn keep(mut self) -> Created {
+        Created {
+            folder: self.container.take().expect("worktree directory").keep(),
+            worktrees: std::mem::take(&mut self.worktrees),
+        }
+    }
+}
+
+/// A committed launch's checkout, held so a cancelled setup can take it back.
+pub(super) struct Created {
+    pub(super) folder: PathBuf,
+    worktrees: Vec<Worktree>,
+}
+
+impl Created {
+    /// Removes it as Node's cancelled launch does, forced and with the branches it made.
+    /// False when part of it stays.
+    pub(super) fn remove(mut self) -> bool {
+        let mut clean = true;
+        for checkout in self.worktrees.iter_mut().rev() {
+            // The setup script may have moved the branch on; it goes all the same.
+            if !checkout.commit.is_empty()
+                && let Ok(at) = revision(&checkout.root, &format!("refs/heads/{}", checkout.branch))
+            {
+                checkout.commit = at;
+            }
+            clean &= checkout.cleanup();
+        }
+        clean
+            && fs::remove_dir_all(&self.folder).map_or_else(
+                |error| error.kind() == std::io::ErrorKind::NotFound,
+                |()| true,
+            )
     }
 }
 
@@ -412,6 +532,7 @@ impl Drop for Checkout {
         if self.container.is_none() {
             return;
         }
+        worktree_setup::finish(&self.thread, "failed", None);
         let mut clean = true;
         for checkout in self.worktrees.iter().rev() {
             clean &= checkout.cleanup();
@@ -425,12 +546,12 @@ impl Drop for Checkout {
     }
 }
 
-struct Worktree {
-    root: PathBuf,
-    path: PathBuf,
-    branch: String,
-    commit: String,
-    added: bool,
+pub(super) struct Worktree {
+    pub(super) root: PathBuf,
+    pub(super) path: PathBuf,
+    pub(super) branch: String,
+    pub(super) commit: String,
+    pub(super) added: bool,
 }
 
 impl Worktree {
@@ -440,6 +561,7 @@ impl Worktree {
         strategy: &Value,
         scheduled: bool,
         authorized: &dyn Fn() -> bool,
+        fetching: &dyn Fn(),
     ) -> Result<(String, Option<String>)> {
         git_project_value(root, &["check-ref-format", "--branch", branch])
             .ok()
@@ -448,11 +570,12 @@ impl Worktree {
         if revision(root, &format!("refs/heads/{branch}")).is_ok() {
             return Err(format!("Worktree branch {branch:?} already exists").into());
         }
-        base_commit(root, strategy, scheduled, authorized)
+        base_commit(root, strategy, scheduled, authorized, fetching)
     }
 
     fn provision(
         &mut self,
+        thread: &str,
         remote_base: Option<&str>,
         submodules: Option<&str>,
         authorized: &dyn Fn() -> bool,
@@ -494,11 +617,17 @@ impl Worktree {
             ],
         )
         .map_err(|_| "Could not record the thread worktree base")?;
-        self.update_submodules(submodules, authorized)
+        worktree_setup::settle(thread, "checkout");
+        self.update_submodules(thread, submodules, authorized)
     }
 
     /// `worktree add` leaves submodules empty, so they are filled the way the Node server does.
-    fn update_submodules(&self, setting: Option<&str>, authorized: &dyn Fn() -> bool) -> Result<()> {
+    pub(super) fn update_submodules(
+        &self,
+        thread: &str,
+        setting: Option<&str>,
+        authorized: &dyn Fn() -> bool,
+    ) -> Result<()> {
         const MODES: [&str; 3] = ["recursive", "top-level", "none"];
         // HEAD, not the working tree: sparse patterns can leave .gitmodules and t3.json out.
         let Ok(listed) = git_project_value(&self.path, &["ls-tree", "HEAD", "--", ".gitmodules"])
@@ -518,8 +647,15 @@ impl Worktree {
                 .unwrap_or_else(|| "recursive".into()),
         };
         if mode == "none" {
+            let source = if setting.is_some_and(|mode| MODES.contains(&mode)) {
+                "disabled in settings"
+            } else {
+                "disabled in t3.json"
+            };
+            worktree_setup::stage(thread, "submodules", "skipped", Some(source));
             return Ok(());
         }
+        worktree_setup::stage(thread, "submodules", "running", None);
         let mut command = checkpoint::git(&self.path);
         command.args(["-c", "core.hooksPath=/dev/null", "submodule", "update", "--init"]);
         if mode == "recursive" {
@@ -557,5 +693,25 @@ impl Worktree {
                 .output();
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worktrees_go_where_cleanup_looks() {
+        let home = std::env::temp_dir().join("home");
+        let at = |setting: &str| {
+            worktrees_directory(&home.join("userdata"), &json!({"worktreesDirectory":setting}))
+        };
+        assert_eq!(at("").unwrap(), home.join("worktrees"));
+        let chosen = home.join("chosen");
+        assert_eq!(at(chosen.to_str().unwrap()).unwrap(), chosen);
+        assert!(at("relative").is_err());
+        assert!(at(if cfg!(windows) { "C:\\" } else { "/" }).is_err());
+        let prefix = folder_prefix(Path::new("repo"), "feature/a-very-long-branch-name-here");
+        assert!(prefix.starts_with("feature-a-very-long-bra-"), "{prefix}");
     }
 }

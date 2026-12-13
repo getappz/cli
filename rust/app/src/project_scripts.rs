@@ -6,6 +6,7 @@ const DEFAULTS: &str = "defaultProjectScripts";
 const OVERRIDES: &str = "projectSettingsOverrides";
 const LEGACY: &str = "projectScriptOverrides";
 const FOLDED: &str = "projectSettingsFolded";
+const MCP_SERVERS: &str = "mcpServers";
 pub(crate) const LEGACY_OVERRIDES: [(&str, &str); 3] = [
     (LEGACY, DEFAULTS),
     ("projectAutoPullOverrides", "defaultAutoPull"),
@@ -68,6 +69,7 @@ pub(crate) fn normalize_worktree_setting(key: &str, value: &Value) -> Option<Val
 fn override_field(key: &str, value: &Value) -> Option<Value> {
     match key {
         DEFAULTS => scripts(value),
+        MCP_SERVERS => crate::mcp_server::mcp_servers::settings::project_servers(value),
         DEFAULT_MODEL_SELECTION
         | "sourceControlWriterModelSelection"
         | "reviewGuideModelSelection" => normalize_default(value),
@@ -83,7 +85,7 @@ fn override_field(key: &str, value: &Value) -> Option<Value> {
 }
 
 fn known_override(key: &str) -> bool {
-    matches!(key, DEFAULTS | DEFAULT_MODEL_SELECTION)
+    matches!(key, DEFAULTS | DEFAULT_MODEL_SELECTION | MCP_SERVERS)
         || WORKTREE_SETTINGS.contains(&key)
         || EXTRA_OVERRIDES.contains(&key)
 }
@@ -100,6 +102,19 @@ fn resolve<'a>(settings: &'a Value, project: &str, stored: &'a Value) -> &'a Val
         }
     }
     &settings[DEFAULTS]
+}
+
+/// Whether a project's default branch follows its upstream. `stored` is the record's old flag.
+pub(crate) fn auto_pull(settings: &Value, project: &str, stored: bool) -> bool {
+    let found = settings[OVERRIDES][project]["defaultAutoPull"]
+        .as_bool()
+        .or_else(|| {
+            (settings[FOLDED] != true).then_some(())?;
+            settings["projectAutoPullOverrides"][project]
+                .as_bool()
+                .or(stored.then_some(true))
+        });
+    found.unwrap_or_else(|| settings["defaultAutoPull"] == true)
 }
 
 /// Puts the default model and actions Settings holds for a project onto its record.
@@ -324,4 +339,23 @@ pub(crate) fn scripts(value: &Value) -> Option<Value> {
         cleaned.push(Value::Object(entry));
     }
     Some(json!(cleaned))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_pull_takes_the_project_override_then_the_old_flags_then_the_default() {
+        let mut settings = json!({"defaultAutoPull":true});
+        assert!(auto_pull(&settings, "p", false));
+        settings[OVERRIDES]["p"]["defaultAutoPull"] = false.into();
+        assert!(!auto_pull(&settings, "p", true));
+        let mut old = json!({});
+        assert!(auto_pull(&old, "p", true));
+        old["projectAutoPullOverrides"]["p"] = false.into();
+        assert!(!auto_pull(&old, "p", true));
+        old[FOLDED] = true.into();
+        assert!(!auto_pull(&old, "p", true));
+    }
 }

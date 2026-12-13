@@ -5,9 +5,13 @@ use super::{
 use crate::mcp_server::WorkflowFeed;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+mod command_output;
 mod desktop;
+mod relay;
 mod vcs;
-pub(super) use vcs::changed as repository_changed;
+mod worktree_setup;
+pub(in crate::serve) use vcs::changed as repository_changed;
+pub(in crate::serve) use vcs::refresh_upstream;
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -21,6 +25,7 @@ enum Kind {
     ScheduledTasks,
     Shell {
         completion: bool,
+        trims: shell::Trims,
     },
     Thread {
         completion: bool,
@@ -61,6 +66,9 @@ pub(super) struct Subscriptions {
     active: BTreeMap<RpcId, Subscription>,
     desktop: BTreeMap<RpcId, desktop::Subscription>,
     vcs: BTreeMap<RpcId, vcs::Watch>,
+    setups: BTreeMap<RpcId, worktree_setup::Watch>,
+    outputs: BTreeMap<RpcId, command_output::Watch>,
+    relays: relay::Relays,
     finds: BTreeMap<RpcId, Find>,
     lifecycle: tokio::sync::watch::Receiver<Arc<Value>>,
     http_sources: bool,
@@ -75,6 +83,9 @@ impl Subscriptions {
             active: BTreeMap::new(),
             desktop: BTreeMap::new(),
             vcs: BTreeMap::new(),
+            setups: BTreeMap::new(),
+            outputs: BTreeMap::new(),
+            relays: relay::Relays::new(),
             finds: BTreeMap::new(),
             lifecycle: lifecycle.subscribe(),
             http_sources,
@@ -85,6 +96,9 @@ impl Subscriptions {
         self.active.contains_key(id)
             || self.desktop.contains_key(id)
             || self.vcs.contains_key(id)
+            || self.setups.contains_key(id)
+            || self.outputs.contains_key(id)
+            || self.relays.contains(id)
             || self.finds.contains_key(id)
     }
 
@@ -148,6 +162,23 @@ impl Subscriptions {
         true
     }
 
+    pub(super) fn start_relay(&mut self, id: &RpcId, dir: &std::path::Path, input: &Value) -> bool {
+        self.relays.start(id, dir, &input["payload"])
+    }
+
+    /// The next frame of a linked environment's thread stream.
+    /// Waits for a lifecycle change or a relayed frame. `None` means the lifecycle channel closed.
+    pub(super) async fn wake(&mut self) -> Option<Option<Value>> {
+        tokio::select! {
+            changed = self.lifecycle.changed() => {
+                changed.ok()?;
+                self.mark_lifecycle_dirty();
+                Some(None)
+            }
+            frame = self.relays.next() => Some(Some(frame)),
+        }
+    }
+
     pub(super) fn start(&mut self, id: &RpcId, input: &Value) -> bool {
         if !input["payload"].is_object() {
             return false;
@@ -160,6 +191,20 @@ impl Subscriptions {
                 return false;
             };
             self.vcs.insert(id.clone(), watch);
+            return true;
+        }
+        if input["tag"] == "orchestration.subscribeCommandOutput" {
+            let Some(watch) = command_output::Watch::new(input) else {
+                return false;
+            };
+            self.outputs.insert(id.clone(), watch);
+            return true;
+        }
+        if input["tag"] == "subscribeWorktreeSetup" {
+            let Some(watch) = worktree_setup::Watch::new(input) else {
+                return false;
+            };
+            self.setups.insert(id.clone(), watch);
             return true;
         }
         let changes = match input["payload"].get("changes") {
@@ -176,6 +221,10 @@ impl Subscriptions {
             Some("scheduledTasks.subscribe") => Kind::ScheduledTasks,
             Some("orchestration.subscribeShell") => Kind::Shell {
                 completion: input["payload"]["requestCompletionMarker"] == true,
+                trims: shell::Trims {
+                    idle_subagents: input["payload"]["omitIdleSubagents"] == true,
+                    older_settled: input["payload"]["omitOlderSettled"] == true,
+                },
             },
             Some("orchestration.subscribeThread") => {
                 let Some(id) = thread_id(input) else {
@@ -198,7 +247,11 @@ impl Subscriptions {
                     after_sequence,
                 }
             }
-            Some("pullRequests.subscribeRefreshes" | "pullRequests.subscribeLinkedThreadRefreshes" | "subscribeWorktreeSetup") => Kind::Idle,
+            Some(
+                "pullRequests.subscribeRefreshes"
+                | "pullRequests.subscribeLinkedThreadRefreshes"
+                | "orchestration.subscribePromptSuggestion",
+            ) => Kind::Idle,
             _ => Kind::Runs { changes },
         };
         let thread_encoding = thread_detail::Encoding {
@@ -237,6 +290,12 @@ impl Subscriptions {
         if let Some(watch) = self.vcs.get_mut(id) {
             watch.ack();
         }
+        if let Some(watch) = self.setups.get_mut(id) {
+            watch.ack();
+        }
+        if let Some(watch) = self.outputs.get_mut(id) {
+            watch.ack();
+        }
     }
 
     pub(super) fn has_threads(&self) -> bool {
@@ -254,22 +313,23 @@ impl Subscriptions {
     pub(super) fn needs_refresh(&self) -> bool {
         self.active.values().any(|stream| stream.dirty && !stream.waiting_for_ack)
             || self.vcs.values().any(vcs::Watch::is_new)
+            || self.setups.values().any(worktree_setup::Watch::is_new)
+            || self.outputs.values().any(command_output::Watch::is_new)
     }
 
-    pub(super) async fn lifecycle_changed(&mut self) -> bool {
-        if self.lifecycle.changed().await.is_err() {
-            return false;
-        }
+    fn mark_lifecycle_dirty(&mut self) {
         for stream in self.active.values_mut().filter(|stream| matches!(stream.kind, Kind::Lifecycle)) {
             stream.dirty = true;
         }
-        true
     }
 
     pub(super) fn interrupt(&mut self, id: &RpcId) -> Option<Value> {
         if self.active.remove(id).is_none()
             && self.desktop.remove(id).is_none()
             && self.vcs.remove(id).is_none()
+            && self.setups.remove(id).is_none()
+            && self.outputs.remove(id).is_none()
+            && !self.relays.interrupt(id)
             && self.finds.remove(id).is_none()
         {
             return None;
@@ -293,6 +353,12 @@ impl Subscriptions {
         if !vcs::update(&mut self.vcs, authority, sid, socket).await {
             return false;
         }
+        if !worktree_setup::update(&mut self.setups, authority, sid, socket).await {
+            return false;
+        }
+        if !command_output::update(&mut self.outputs, authority, sid, socket).await {
+            return false;
+        }
         if self.active.is_empty() {
             self.threads = thread_detail::Feed::default();
             return true;
@@ -303,7 +369,7 @@ impl Subscriptions {
         let mut settings = false;
         let mut automations = false;
         let mut wants_telemetry = false;
-        let mut wants_shell = false;
+        let mut shell_trims = Vec::new();
         let active_threads: BTreeSet<_> = self
             .active
             .values()
@@ -323,7 +389,11 @@ impl Subscriptions {
                 Kind::Lifecycle | Kind::Idle => {}
                 Kind::ResourceTelemetry => wants_telemetry = true,
                 Kind::ScheduledTasks => automations = true,
-                Kind::Shell { .. } => wants_shell = true,
+                Kind::Shell { trims, .. } => {
+                    if !shell_trims.contains(&trims) {
+                        shell_trims.push(trims);
+                    }
+                }
                 Kind::Thread { after_sequence, .. } => {
                     if let Some(thread) = &stream.thread {
                         let after = stream
@@ -361,9 +431,10 @@ impl Subscriptions {
             let tasks = automations
                 .then(|| scheduled_tasks::list(a.dir(), a.has_scope(&sid, OPERATE_SCOPE)).map(Arc::new).map_err(|_| ()))
                 .transpose();
-            let snapshot = wants_shell
-                .then(|| shell.read(a.dir()).map_err(|_| ()))
-                .transpose();
+            let snapshot = shell_trims
+                .into_iter()
+                .map(|trims| Ok((trims, shell.read_trimmed(a.dir(), trims).map_err(|_| ())?)))
+                .collect::<Result<Vec<_>, ()>>();
             let details = threads
                 .read(a.dir(), &active_threads, &requested_threads)
                 .map_err(|_| ());
@@ -449,7 +520,10 @@ impl Subscriptions {
                 Kind::Lifecycle => &lifecycle,
                 Kind::ResourceTelemetry => &telemetry,
                 Kind::ScheduledTasks => &tasks,
-                Kind::Shell { .. } => &snapshot,
+                Kind::Shell { trims, .. } => &snapshot
+                    .iter()
+                    .find(|entry| entry.0 == trims)
+                    .map(|entry| entry.1.clone()),
                 Kind::Thread { .. } => &thread_snapshot,
                 Kind::Idle => &None,
             };
@@ -520,7 +594,7 @@ impl Subscriptions {
             if initial
                 && matches!(
                     stream.kind,
-                    Kind::Shell { completion: true }
+                    Kind::Shell { completion: true, .. }
                         | Kind::Thread {
                             completion: true,
                             ..
@@ -609,7 +683,7 @@ mod tests {
         ];
         for (idx, tag) in tags.iter().enumerate() {
             let id = RpcId::Text(format!("req-{idx}"));
-            let input = json!({ "tag": tag, "payload": { "cwd": "." } });
+            let input = json!({ "tag": tag, "payload": { "cwd": ".", "threadId": "thread" } });
             assert!(subs.start(&id, &input), "failed to start {tag}");
         }
         let thread_id = RpcId::Text("req-thread".to_owned());
@@ -618,7 +692,7 @@ mod tests {
             "payload": { "threadId": "thread-1", "afterSequence": null }
         });
         assert!(subs.start(&thread_id, &thread_input));
-        assert_eq!(subs.active.len() + subs.vcs.len(), 12);
+        assert_eq!(subs.active.len() + subs.vcs.len() + subs.setups.len(), 12);
     }
 
     #[tokio::test]
@@ -642,7 +716,7 @@ mod tests {
 
         let complete = json!({"status":"complete","totalThreadCount":2});
         lifecycle.publish("legacyThreadMigration", complete.clone());
-        assert!(subscriptions.lifecycle_changed().await);
+        assert_eq!(subscriptions.wake().await, Some(None));
         assert!(!subscriptions.needs_refresh());
         subscriptions.ack(&id);
         assert!(subscriptions.needs_refresh());

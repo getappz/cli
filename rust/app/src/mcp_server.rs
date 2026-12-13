@@ -18,22 +18,29 @@ use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc, time::Duration};
 mod html_browser;
 mod html_render;
+mod interrupt;
 pub(crate) mod access;
+mod configure;
 mod environment;
 mod links;
-mod mcp_servers;
-mod forward;
+pub(crate) mod mcp_servers;
+pub(crate) mod forward;
 pub(crate) mod link_origin;
 mod preview_tabs;
 mod pull_requests;
 mod queue;
+mod requests;
 mod search;
+pub(crate) mod tool_search;
 mod threads;
+pub(crate) use threads::text_boundary;
+mod transfer;
 mod project;
 mod worktree;
 
 pub(crate) use search::client as client_thread_search;
 
+use crate::serve::issues::mcp as issue_tools;
 const TOOLS: &[(&str, &str)] = &[
     ("t3_project_list", "List projects. Pages can shift."),
     ("t3_project_read", "Read one project: workspace and saved scripts."),
@@ -53,7 +60,19 @@ const TOOLS: &[(&str, &str)] = &[
     ("t3_thread_interrupt","Interrupt a top-level thread's running turn. No `runId`: newest running turn. No effect when idle. For a delegate, use `task_cancel`."),
     ("t3_workflow_stop","Stop a running Claude workflow in a thread. `subagentId`: coordinator from `t3_thread_read` 'activity'. Stops only the workflow, not the thread."),
     ("t3_thread_organize", "Pin, snooze, settle, archive, or mark a thread unread. Omit `threadId` for this thread. `snooze` needs `snoozedUntil`. Settling this thread applies at turn end. A failed turn or queued message leaves it active."),
+    ("t3_pending_request", "Pending user questions in a thread. Omit `threadId` for this thread. list: their ids; approvals are not listed. read: one by `requestId`. respond: answer one with `answers`; this cannot approve a permission request."),
+    ("t3_thread_transfer", "Move context between threads. Omit `threadId` for this thread. fork: copy it from `sourcePoint` (default latest stable run) into a new thread with the same setup; no turn runs yet. merge_back: merge it from `sourcePoint` into a related `targetThreadId` in the same project. status: its context transfers."),
+    ("t3_thread_configure", "Read a thread's provider, model, and modes, or set its provider, model, and options with `modelSelection`. Omit `threadId` for this thread. Permission modes stay. Values from `orchestrator_capabilities`."),
+    ("t3_thread_update", "Rename a thread (`action:'rename'` with `title`) or regenerate its title. Omit `threadId` for this thread. Workspace and branch cannot change here."),
+    ("create_threads", "Create new top-level threads in this checkout. Not delegation. One thread or its own worktree: `t3_thread_launch`. Project, branch, and worktree inherit."),
+    ("request_secret", "Ask for secrets in a private card, one value per single-line input; never combine values in one. Open it, don't offer it. Returns one-use `secretRef`, or `delivery: \"file\"` a file read only in its command, e.g. `adb pair <ip:port> \"$(cat <file>)\"`. Asked how: call now. Sign-in link: `url`. Pasted secret for child/script: `value`. Never from an old thread."),
+    ("orchestrator_capabilities", "List providers, models, options, and runtime modes for `delegate_task`. Short list. `search` finds others. Any catalog model works."),
+    ("delegate_task", "Start one child agent with only `task`. No parent history. Separate checkout or PR per child: `isolation:'worktree'`. Keep `taskId` for `task_status` and `task_cancel`. No secrets in `task`."),
+    ("task_status", "Read one delegated task you started. Do not call it on a running task before its completion wakes you. `workState`: working, waiting_for_children, result_available. A finished turn with live child work is not done. `summary`: final result. Reading it marks it delivered."),
+    ("task_cancel", "Stop one delegated task by `taskId`. Stops its running and queued turns, its delegates, and its PR watches, including later runs in its child thread. A finished task keeps its result."),
+    ("t3_thread_import", "Create a thread here that continues a conversation handed off from another T3 Code environment. `messages` become its history; `continuationPrompt` starts its first run. A retry with the same `source` returns the same thread."),
     ("t3_submit_output", "Submit JSON matching the output schema requested for your current run."),
+    ("send_to_user", "Show the user a Markdown message in this thread, exactly as written, before your turn ends. Use it for content the user must read in full mid-turn, such as a draft, a code block, or what a question you are about to ask refers to. Don't repeat it in your reply."),
     ("html_preview", "Check HTML before html_render. Returns PNG, contentHeight, and console output. Self-contained: inline <style> and <script>. Local images as absolute paths are inlined. Remote URLs load as-is. Theme and layout rules are in html_render."),
     ("html_render", "Show a finished HTML page (chart, diagram, mockup) inline in this thread, above your final reply. Do not announce or restate the page. Frame fits height to 20000px. On mobile, content past the given height scrolls. Frame width is reply width (728px desktop, about 360px phones), on the thread background. Leave html, body, and the outer element with no background color, no outer card, border, banner title, or side padding. This wins over any rule that sets a page background. T3 adds an overridable 8px html gutter for selection rings and shadows. Use fluid widths within it. A box that needs its own background gets 16px padding and var(--radius) corners. Give charts fixed pixel heights. Let content set the height. Do not use vh units or height:100% on html or body. Both are rejected or loop. Use theme CSS variables on :root, not fixed colors: --background, --foreground, --muted, --card, --popover, --secondary, --border, --ring, --primary, --accent, --destructive, --warning, --success, --info, --code-background (most have a matching -foreground; accent, destructive, and warning also have -surface), --chart-1 to --chart-6, --radius, --font-sans, --font-mono. The base sheet sets background, text, and font."),
     ("t3_attachment_prepare_upload", "Get an upload URL. POST the file's exact bytes to `uploadUrl` (else this server's `relativeUrl`), then send via `t3_thread_send_attachments` with the returned `attachmentId`."),
@@ -64,11 +83,15 @@ const TOOLS: &[(&str, &str)] = &[
     ("list_scheduled_tasks", "List scheduled tasks in this thread's project, or all projects for an outside client."),
     ("delete_scheduled_task", "Delete a scheduled task by scheduledTaskId."),
     ("run_scheduled_task_now", "Run a scheduled task now with full access."),
+    ("list_thread_issues", "List the issues linked to a thread."),
+    ("link_issue", "Link an issue to a thread so T3 Code shows it beside the thread. Link every issue you work on or file."),
+    ("unlink_issue", "Remove an issue link from a thread. The issue itself is not changed."),
     ("t3_theme_read", "Read T3 Code's own themes and the guide to restyle it: color roles and CSS selectors. Call before `t3_theme_set`."),
     ("t3_environment_read", "Read this server's identity and preferences."),
     ("t3_environment_preferences_update", "Update environment-wide preferences. Live full-access or default caller thread only. Omitted fields are unchanged; `customInstructions: ''` clears it."),
     ("t3_environment_links", "List linked environments (the user's other machines) and whether each answers now. Pass one's `environmentId` to a tool to act there; `delegate_task` takes `target.environmentId`. Expired: link it again with `t3_environment_link`."),
     ("t3_environment_link", "Ask the user to link another machine, in a card. For a machine the user names that is not linked. Pass `hint` from their words, `environmentId` when one names it (already linked: returns `linked`), `url` only when the user gave an address. Returns `pending`; the outcome arrives as a message in this thread. Do not wait, poll, or call it again to check. Never ask for a pairing code in chat."),
+    ("t3_thread_handoff", "Move THIS thread with its code and edits. Call this even if the destination is unlinked or unknown: the move card handles linking. Stop at a safe point when the user is leaving. `environmentId` suggests a machine. Call this instead of asking in chat, then end your turn. Put remaining work in `continuationPrompt`."),
     ("t3_environment_unlink", "Forget a linked environment. Its session on that machine ends too when the machine answers."),
     ("t3_mcp_servers_read", "List the MCP servers this environment gives agents, or with `projectId` that project's own entries. A secret shows as `{ stored }`."),
     ("t3_mcp_server_update", "Add, replace or remove (`server: null`) an MCP server this environment gives agents. Live full-access or default caller only. `command` (+ `args`, `env`) or `url` (+ `headers`, `oauth` for a client the user registered with a server that needs one, such as Google's). Values are saved as written, so a secret is `${ENV_VAR}`, `{ secretRef, prefix? }` from `request_secret`, or `{ stored: true }` to keep one. With `projectId`, that project only; there `{ enabled }` alone switches the environment's server."),
@@ -76,6 +99,7 @@ const TOOLS: &[(&str, &str)] = &[
 ];
 fn tool_schema(name: &str) -> Value {
     if pull_requests::serves(name) {return pull_requests::schema(name)}
+    if issue_tools::serves(name) {return issue_tools::schema(name)}
     if preview_tabs::serves(name) {return preview_tabs::schema(name)}
     if matches!(name,"schedule_task"|"list_scheduled_tasks"|"delete_scheduled_task"|"run_scheduled_task_now") {return crate::serve::scheduled_tasks::mcp::schema(name)}
     let integer = json!({"type":"integer"});
@@ -84,6 +108,15 @@ fn tool_schema(name: &str) -> Value {
     let mut required = vec![];
     match name {
         "t3_worktree_status" => {}
+        "list_thread_issues" => {
+            props = json!({"threadId":{"type":"string","description":"Thread to act on. Omit for this thread."}});
+        }
+        "link_issue" | "unlink_issue" => {
+            props = json!({"url":{"type":"string","description":"The issue's web URL. Preferred when you have it."},
+                "key":{"type":"string","description":"The issue's key in the project's tracker, such as its number."},
+                "projectId":{"type":"string","description":"Project whose tracker holds key. Defaults to this thread's project."},
+                "threadId":{"type":"string","description":"Thread to act on. Omit for this thread."}});
+        }
         "t3_project_read" | "t3_project_delete" => {
             props = json!({"environmentId":string,"projectId":string});
             required.push("projectId");
@@ -222,13 +255,6 @@ fn tool_schema(name: &str) -> Value {
             else{props["mode"]=string.clone();props["freshContext"]=json!({"type":"boolean"});}
             required.extend([key,"message"]);
         }
-        "t3_thread_interrupt" => {
-            for k in ["threadId", "runId", "reason", "clientRequestId"] {
-                props[k] = string.clone()
-            }
-            props["stop"] = json!({"type":"boolean"});
-            required.push("threadId");
-        }
         "t3_workflow_stop" => {
             for key in ["environmentId", "threadId", "subagentId"] {
                 props[key] = string.clone();
@@ -245,6 +271,11 @@ fn tool_schema(name: &str) -> Value {
             props["reason"] = json!({"type":"string","description":"One sentence for the card."});
             props["requestedAccess"] = json!({"type":"string","enum":["read-only","approval-required","auto-accept-edits","auto","full-access"],"description":"Suggested access. The user picks; default approval-required."});
             props["clientRequestId"] = json!({"type":"string","maxLength":256});
+        }
+        "t3_thread_handoff" => {
+            props["environmentId"] = json!({"type":"string","description":"Suggested machine, linked or not. Omit to let the user pick."});
+            props["projectId"] = json!({"type":"string","description":"That environment's project; omit for the one with this thread's repository."});
+            props["continuationPrompt"] = json!({"type":"string","minLength":1,"maxLength":120000});
         }
         "t3_environment_unlink" => {
             props["environmentId"] = json!({"type":"string","description":"The linked environment to forget, from t3_environment_links."});
@@ -302,6 +333,10 @@ fn tool_schema(name: &str) -> Value {
             },"required":["name","appearance"]});
             props["appearance"] = json!({"type":"string","enum":["light","dark","system"]});
         }
+        "send_to_user" => {
+            props["message"] = json!({"type":"string","minLength":1,"maxLength":4000,"description":"Markdown, shown verbatim."});
+            required.push("message");
+        }
         "t3_submit_output" => {
             props["json"] = string.clone();
             required.push("json");
@@ -311,6 +346,20 @@ fn tool_schema(name: &str) -> Value {
                 props[key] = string.clone();
             }
             props["action"] = json!({"type":"string","enum":["pin","unpin","snooze","unsnooze","settle","unsettle","archive","unarchive","mark_unread"]});
+            required.push("action");
+        }
+        "t3_thread_configure" => {
+            props["environmentId"] = string.clone();
+            props["threadId"] = string.clone();
+            props["modelSelection"] = json!({"type":"object"});
+        }
+        "t3_thread_update" => {
+            for key in ["environmentId", "threadId"] {
+                props[key] = string.clone();
+            }
+            props["action"] = json!({"type":"string","enum":["rename","regenerate_title"]});
+            props["title"] = json!({"type":"string","minLength":1,"maxLength":512,"description":"New concise display title. Required only when action is rename."});
+            props["clientRequestId"] = json!({"type":"string","minLength":1,"maxLength":256,"description":"Stable idempotency key to reuse when retrying this mutation."});
             required.push("action");
         }
         "html_preview" => {
@@ -332,6 +381,105 @@ fn tool_schema(name: &str) -> Value {
             props["limit"] = json!({"type":"integer","minimum":1,"maximum":50});
             required.push("query");
         }
+        "t3_pending_request" => {
+            props["action"] = json!({"type":"string","enum":["list","read","respond"]});
+            for key in ["environmentId", "threadId", "requestId"] {
+                props[key] = string.clone();
+            }
+            props["answers"] = json!({"type":"object"});
+            required.push("action");
+        }
+        "t3_thread_transfer" => {
+            props["action"] = json!({"type":"string","enum":["fork","merge_back","status"]});
+            for key in ["environmentId", "threadId", "targetThreadId", "title"] {
+                props[key] = string.clone();
+            }
+            props["sourcePoint"] = json!({"type":"object","properties":{
+                "type":{"type":"string","enum":["latest_stable","run","checkpoint"]},
+                "runId":{"type":"string"},"checkpointId":{"type":"string"}},"required":["type"]});
+            required.push("action");
+        }
+        "t3_thread_import" => {
+            props["source"] = json!({"type":"object","properties":{
+                "environmentId":{"type":"string"},"threadId":{"type":"string"},
+                "handoffId":{"type":"string","maxLength":128}},"required":["environmentId","threadId","handoffId"]});
+            props["projectId"] = string.clone();
+            props["title"] = json!({"type":"string","maxLength":512});
+            props["modelSelection"] = json!({"type":"object","properties":{
+                "instanceId":{"type":"string"},"model":{"type":"string"},"options":{}},"required":["instanceId","model"]});
+            props["runtimeMode"] = json!({"type":"string","enum":["approval-required","auto-accept-edits","auto","full-access"]});
+            props["interactionMode"] = json!({"type":"string","enum":["default","plan"]});
+            props["worktreePath"] = string.clone();
+            props["branch"] = string.clone();
+            props["bundle"] = json!({"type":"object","properties":{
+                "attachmentId":{"type":"string"},"branch":{"type":["string","null"]},
+                "tip":{"type":"string"},"snapshot":{"type":"string"}},"required":["attachmentId","branch","tip","snapshot"]});
+            props["messages"] = json!({"type":"array","maxItems":2000,"items":{"type":"object","properties":{
+                "role":{"type":"string","enum":["user","assistant"]},
+                "text":{"type":"string","maxLength":200000},
+                "createdAt":{"type":"string"}},"required":["role","text","createdAt"]}});
+            props["continuationPrompt"] = json!({"type":"string","maxLength":120000});
+            required.extend(["source", "projectId", "title", "modelSelection", "messages"]);
+        }
+        "create_threads" => {
+            let inherit = |modes: &[&str]| json!({"type":"string","enum":modes});
+            props["threads"] = json!({"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","properties":{
+                "prompt":{"type":"string","maxLength":120000},
+                "title":{"type":"string","maxLength":512},
+                "target":{"type":"object","properties":{
+                    "providerInstanceId":{"type":"string","description":"Provider instance id from `orchestrator_capabilities`."},
+                    "driverKind":{"type":"string","description":"Prefer `providerInstanceId`."},
+                    "model":{"type":"string"},
+                    "options":{"description":"Ids vary by provider; see `orchestrator_capabilities`. Given values override inherited. [] or {} clears."}}},
+                "runtimeMode":inherit(&["inherit","approval-required","auto-accept-edits","auto","full-access"]),
+                "interactionMode":inherit(&["inherit","default","plan"])}}});
+            props["clientRequestId"] = json!({"type":"string","maxLength":256});
+            required.push("threads");
+        }
+        "delegate_task" => {
+            let choice = |values: &[&str], description: &str| json!({"type":"string","enum":values,"description":description});
+            props["task"] = json!({"type":"string","maxLength":120000});
+            props["target"] = json!({"type":"object","properties":{
+                "providerInstanceId":{"type":"string","description":"Provider instance id from `orchestrator_capabilities`."},
+                "driverKind":{"type":"string","description":"Prefer `providerInstanceId`."},
+                "model":{"type":"string"},
+                "options":{"description":"Ids vary by provider; see `orchestrator_capabilities`. Given values override inherited. [] or {} clears."}}});
+            props["title"] = json!({"type":"string","maxLength":512});
+            props["role"] = json!({"type":"string","enum":["implementation","research","review","design","test","general"]});
+            props["isolation"] = choice(&["shared","worktree"], "'shared' (default): parent checkout. 'worktree': new prepared checkout from the parent commit, for a separate checkout or PR per child. Uncommitted edits stay out.");
+            props["mode"] = choice(&["async","wait"], "Default 'async'. 'wait' only if this turn needs the result. A question or approval ends the wait.");
+            props["timeoutMs"] = json!({"type":"number","description":"Mode 'wait' only. At most 45 s. A timeout does not cancel the child."});
+            props["clientRequestId"] = json!({"type":"string","maxLength":256});
+            props["runtimeMode"] = choice(&["inherit","approval-required","auto-accept-edits","auto","full-access"], "Omit unless the user asks for a supervised child. Narrow modes pause for human approval, not read-only. Above yours is rejected.");
+            props["interactionMode"] = json!({"type":"string","enum":["inherit","default","plan"]});
+            required.push("task");
+        }
+        "request_secret" => {
+            props["label"] = json!({"type":"string","description":"Card title, such as 'GitHub webhook secret'."});
+            props["reason"] = json!({"type":"string","description":"What it is for and where to get it. A link goes in `url`."});
+            props["url"] = json!({"type":"string","description":"Sign-in or setup page for the value. Shown as a button."});
+            props["placeholder"] = string.clone();
+            props["delivery"] = json!({"type":"string","enum":["secretRef","file"],"description":"secretRef (default) for a T3 tool; file for a command."});
+            props["fields"] = json!({"type":"array","minItems":1,"maxItems":8,"description":"Values only the user has, in one card, e.g. email + password, with delivery \"file\". Returns `files` by name.",
+                "items":{"type":"object","properties":{"name":{"type":"string","pattern":"^[A-Za-z][A-Za-z0-9_]{0,31}$"},"label":{"type":"string"},"placeholder":{"type":"string"},
+                    "secret":{"type":"boolean","description":"false shows the typed value, e.g. an email."}},"required":["name","label"]}});
+            props["value"] = json!({"type":"string","description":"Pasted in this thread; no card."});
+            props["timeoutMs"] = json!({"type":"integer","minimum":1000,"maximum":3600000});
+            props["clientRequestId"] = json!({"type":"string","maxLength":256,"description":"Retry key."});
+            required.extend(["label", "reason"]);
+        }
+        "orchestrator_capabilities" => {
+            props = json!({"environmentId":string,"search":{"type":"string","minLength":1,"maxLength":200,
+                "description":"Match model ids and labels. Replaces the short list."}});
+        }
+        "task_status" | "task_cancel" => {
+            props["taskId"] = string.clone();
+            required.push("taskId");
+            if name == "task_cancel" {
+                props["reason"] = json!({"type":"string","maxLength":2000});
+                props["clientRequestId"] = json!({"type":"string","maxLength":256});
+            }
+        }
         "t3_queue" => {
             props["action"] = json!({"type":"string","enum":queue::ACTIONS});
             for key in ["threadId", "queuedRunId", "targetRunId", "text"] {
@@ -341,6 +489,14 @@ fn tool_schema(name: &str) -> Value {
             props["limit"] = json!({"type":"integer","minimum":1,"maximum":100});
             props["cursor"] = json!({"type":"integer","minimum":0});
             required.push("action");
+        }
+        "t3_thread_interrupt" => {
+            props["threadId"] = string.clone();
+            props["runId"] = string.clone();
+            props["reason"] = json!({"type":"string","maxLength":2000});
+            props["clientRequestId"] = string.clone();
+            props["stop"] = json!({"type":"boolean","description":"Stop the thread as its Stop button does instead: interrupt its running turn whichever run that is and hold its queued messages. `runId` is then not used."});
+            required.push("threadId");
         }
         "t3_thread_wait" => {
             props["threadId"] = string.clone();
@@ -367,8 +523,24 @@ fn tool_schema(name: &str) -> Value {
     json!({"type":"object","properties":props,"required":required})
 }
 
-const READ_ONLY_ATTACHMENT: &str =
+/// A link reaches a thread only within its own modes, then only its own link's, in Node's order.
+fn assert_link_target(db: &Connection, principal: &McpPrincipal, thread: &str) -> Result<(), String> {
+    let coded = |(code, message): (&str, String)| json!({"code":code,"message":message}).to_string();
+    if principal.peer_link && let Some(target) = configure::load(db, thread).map_err(coded)? {
+        let limits = configure::limits(principal, None);
+        return configure::assert_within(db, principal, thread, &target, limits).map_err(coded);
+    }
+    link_origin::assert_same_link(db, principal, thread)
+}
+pub(crate) fn may_receive_move(principal: &McpPrincipal) -> bool {
+    principal.scopes.iter().any(|s| s == "orchestration:operate")
+}
+pub(crate) const READ_ONLY_ATTACHMENT: &str =
     "This tool changes the environment, and this MCP client was approved for read-only access.";
+
+/// A moved thread's import is the largest call: 4 MiB of conversation, then its prompt, which
+/// escaping can take near 1 MiB. Node sets no limit here.
+const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 
 /// `environment` is this server's descriptor.
 pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, environment: Value, request: Request) -> Response {
@@ -387,7 +559,10 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
         return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
     }
     let origin = crate::serve::mcp_public_origin(request.headers());
-    let Ok(bytes) = to_bytes(request.into_body(), 4 * 1024 * 1024).await else {
+    let exposure = tool_search::Mode::parse(
+        request.headers().get("t3-tool-exposure").and_then(|h| h.to_str().ok()),
+    );
+    let Ok(bytes) = to_bytes(request.into_body(), MAX_REQUEST_BYTES).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
     let Ok(msg) = serde_json::from_slice::<Value>(&bytes) else {
@@ -404,7 +579,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
     let params = &msg["params"];
     let result = match method {
         "initialize" => {
-            let result = json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"t3-code","version":env!("CARGO_PKG_VERSION")}});
+            let result = json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"t3-code","version":env!("CARGO_PKG_VERSION")}});
             if principal.peer_link {
                 let mut response = Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response();
                 if let Ok(session) = principal.session_id.parse() {
@@ -416,22 +591,47 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
         }
         "ping" => json!({}),
         "tools/list" => {
-            let links_on = crate::environment_cli::enabled(dir);
-            json!({"tools":TOOLS.iter().chain(pull_requests::TOOLS).chain(preview_tabs::TOOLS).filter(|(name,_)|
-                (!(matches!(*name, "t3_submit_output" | "t3_worktree_status" | "html_render" | "html_preview") || preview_tabs::serves(name))
-                    || principal.thread_id.is_some())
-                    && (links_on || !links::TOOLS.contains(name))
-                    && crate::environment_cli::allowed_tool(&principal,name,&json!({}))
-            ).map(|(name,description)|json!({"name":name,"description":description,"inputSchema":tool_schema(name)})).collect::<Vec<_>>()})
+            let mut tools = listed(dir, &principal);
+            if principal.thread_id.is_some()
+                && let Some(mode) = exposure
+            {
+                tools.extend(tool_search::listings());
+                tools.retain(|tool| {
+                    let name = tool["name"].as_str().unwrap_or_default();
+                    authority.tool_exposure.is_listed(&principal.session_id, name, mode)
+                });
+            }
+            json!({"tools":tools})
         }
         "tools/call" => {
+            let unwrapped;
+            let params = if params["name"] == tool_search::CALL {
+                if principal.thread_id.is_none() {
+                    return rpc_error(id, -32602, "tool_call requires an active T3 thread session.");
+                }
+                unwrapped = match tool_search::unwrap(params) {
+                    Ok(call) => call,
+                    Err(message) => return rpc_error(id, -32602, &message),
+                };
+                &unwrapped
+            } else {
+                params
+            };
+            if params["name"] == tool_search::SEARCH {
+                let result = search_tools(&authority, &principal, exposure, &params["arguments"]);
+                return match result {
+                    Ok(result) => search_reply(id, exposure, result),
+                    Err(message) => rpc_error(id, -32602, &message),
+                };
+            }
             let tool = params["name"].as_str().unwrap_or("").to_owned();
             // Node hides these from a client outside a thread, so it cannot find them, and does
             // not register a thread's own status for such a client.
-            if (!TOOLS.iter().any(|(name, _)| *name == tool) && !pull_requests::serves(&tool)
+            if (!TOOLS.iter().any(|(name, _)| *name == tool) && !pull_requests::serves(&tool) && !issue_tools::serves(&tool)
                 && !(preview_tabs::serves(&tool) && principal.thread_id.is_some()))
-                || (links::TOOLS.contains(&tool.as_str()) && !crate::environment_cli::enabled(dir))
-                || (tool == "t3_worktree_status" && principal.thread_id.is_none())
+                || ((links::TOOLS.contains(&tool.as_str()) || tool == "t3_thread_handoff") && !crate::environment_cli::enabled(dir))
+                || (matches!(tool.as_str(), "t3_worktree_status" | "send_to_user" | "create_threads" | "delegate_task" | "task_status" | "task_cancel" | "request_secret") && principal.thread_id.is_none())
+                || (tool == "t3_thread_import" && !principal.peer_link)
             {
                 return rpc_error(
                     id,
@@ -443,7 +643,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
             // This tool's refusals carry their own code.
             let plain = pull_requests::serves(&tool);
             let preview = tool == "html_preview";
-            let coded = plain || preview
+            let coded = plain || preview || issue_tools::serves(&tool)
                 || preview_tabs::serves(&tool)
                 || matches!(
                     tool.as_str(),
@@ -470,6 +670,22 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                         | "t3_project_clone"
                         | "t3_thread_interrupt"
                         | "t3_workflow_stop"
+                        | "t3_thread_configure"
+                        | "t3_thread_update"
+                        | "t3_pending_request"
+                        | "t3_thread_transfer"
+                        | "send_to_user"
+                        | "list_thread_issues"
+                        | "link_issue"
+                        | "unlink_issue"
+                        | "create_threads"
+                        | "t3_thread_import"
+                        | "t3_thread_handoff"
+                        | "delegate_task"
+                        | "orchestrator_capabilities"
+                        | "request_secret"
+                        | "task_status"
+                        | "task_cancel"
                 )
                 // A forwarded call's refusal keeps the code the linked environment gave it.
                 || args.get("environmentId").is_some_and(|v| !v.is_null());
@@ -484,13 +700,19 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                     return crate::serve::scheduled_tasks::mcp::route(authority.dir(),&principal,&tool,&args);
                 }
                 // Here `environmentId` names the machine to link or forget, not where to run.
-                let linking = matches!(tool.as_str(), "t3_environment_link" | "t3_environment_unlink");
+                let linking = matches!(tool.as_str(), "t3_environment_link" | "t3_environment_unlink" | "t3_thread_handoff");
                 if !linking {
                     if let Some(target) = forward::target(authority.dir(), &args)? {
                         if !forward::FORWARDED.contains(&tool.as_str()) {
                             return Err("Linked environment routing is unavailable.".into());
                         }
-                        return forward::call(authority.dir(), &principal, &tool, &target, &args);
+                        let done = forward::call(authority.dir(), &principal, &tool, &target, &args)?;
+                        return if tool == "t3_thread_send" {
+                            let session = &principal.session_id;
+                            crate::provider_jobs::follow_up(authority.dir(), session, &target, &args, done)
+                        } else {
+                            Ok(done)
+                        };
                     }
                 }
                 // Naming this environment is the same as naming none.
@@ -499,7 +721,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                     fields.remove("environmentId");
                 }
                 if matches!(tool.as_str(), "t3_attachment_prepare_upload" | "t3_attachment_discard") {
-                    if !principal.scopes.iter().any(|s| s == "orchestration:operate") {
+                    if !may_receive_move(&principal) {
                         return Err(READ_ONLY_ATTACHMENT.into());
                     }
                     return attachments::mcp_call(
@@ -525,6 +747,45 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                     let server = authority.clone();
                     let close = move |thread: &str| server.close_idle_terminals(thread);
                     return crate::provider_jobs::organize::mcp_call(&dir, &args, &principal, plan, close)
+                        .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
+                if tool == "send_to_user" {
+                    return configure::send_to_user(&dir, &principal, &args)
+                        .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
+                if tool == "t3_thread_configure" {
+                    return configure::call(&dir, &principal, &args)
+                        .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
+                if tool == "t3_pending_request" {
+                    return requests::call(&dir, &principal, &args)
+                        .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
+                if tool == "t3_thread_transfer" {
+                    return transfer::call(&dir, &principal, &args)
+                        .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
+                if tool == "create_threads" {
+                    return crate::provider_jobs::create_threads(&dir, &principal, &args)
+                        .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
+                let delegation = match tool.as_str() {
+                    "orchestrator_capabilities" => Some(crate::provider_jobs::orchestrator_capabilities(&dir, &principal, &args)),
+                    "delegate_task" => Some(crate::provider_jobs::delegate_task(&dir, &principal, &args)),
+                    "task_status" => Some(crate::provider_jobs::task_status(&dir, &principal, &args)),
+                    "task_cancel" => Some(crate::provider_jobs::task_cancel(&dir, &principal, &args)),
+                    "request_secret" => Some(crate::provider_jobs::secret_request::request(&dir, &principal, &args)),
+                    _ => None,
+                };
+                if let Some(result) = delegation {
+                    return result.map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
+                if tool == "t3_thread_import" {
+                    return crate::provider_jobs::thread_import(&dir, &principal, &args)
+                        .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
+                if tool == "t3_thread_update" {
+                    return configure::update(&dir, &principal, &args)
                         .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
                 }
                 if preview {
@@ -555,6 +816,29 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                     }
                     return pull_requests::call(&dir, &principal, &tool, &args);
                 }
+                if issue_tools::serves(&tool) {
+                    if !issue_tools::reads(&tool) && !principal.scopes.iter().any(|s| s == "orchestration:operate") {
+                        return Err(READ_ONLY_ATTACHMENT.into());
+                    }
+                    return issue_tools::call(&dir, principal.thread_id.as_deref(), &tool, &args, &|tag, payload| {
+                        crate::serve::issues::rpc::handle(&dir, tag, payload)
+                    })
+                    .map_err(|error| error.to_string());
+                }
+                if matches!(tool.as_str(), "link_issue" | "unlink_issue") {
+                    if !principal.scopes.iter().any(|s| s == "orchestration:operate") {
+                        return Err(READ_ONLY_ATTACHMENT.into());
+                    }
+                    let plan = crate::serve::scheduled_tasks::mcp::plan_caller(&dir, &principal.session_id)?;
+                    return crate::provider_jobs::issue_links::mcp_call(
+                        &dir, &tool, &args, &principal, plan, crate::serve::issues::read_metadata,
+                    )
+                    .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
+                if tool == "list_thread_issues" {
+                    return crate::provider_jobs::issue_links::thread_issues(&dir, principal.thread_id.as_deref(), &args)
+                        .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
                 if tool == "t3_theme_read" {
                     return crate::theme_cli::mcp::read(&dir, &args)
                         .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
@@ -576,6 +860,10 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                     return crate::provider_jobs::link_request::request(&dir, &principal.session_id, &args, check)
                         .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
                 }
+                if tool == "t3_thread_handoff" {
+                    return crate::provider_jobs::thread_handoff::propose(&dir, &principal, &args)
+                        .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
                 if tool == "t3_environment_unlink" {
                     let check = || access::writes_environment(&dir, &principal);
                     return links::unlink(&dir, &args, check)
@@ -587,7 +875,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                 }
                 if tool == "t3_mcp_server_update" {
                     let check = || access::writes_environment(&dir, &principal);
-                    return mcp_servers::update(&dir, &args, check)
+                    return mcp_servers::update(&dir, &args, principal.thread_id.as_deref(), check)
                         .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
                 }
                 if tool == "t3_theme_set" {
@@ -606,7 +894,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                     if tool == "t3_thread_send" && let Some(thread) = args["threadId"].as_str() {
                         let db = Connection::open_with_flags(dir.join("statev2.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)
                             .map_err(|e| e.to_string())?;
-                        link_origin::assert_same_link(&db, &principal, thread)?;
+                        assert_link_target(&db, &principal, thread)?;
                     }
                     return crate::provider_jobs::submit(&dir,&tool,&args,&principal)
                 }
@@ -620,7 +908,10 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                     if let Some(thread) = args["threadId"].as_str() {
                         let db = Connection::open_with_flags(dir.join("statev2.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)
                             .map_err(|e| e.to_string())?;
-                        link_origin::assert_same_link(&db, &principal, thread)?;
+                        assert_link_target(&db, &principal, thread)?;
+                    }
+                    if args["stop"] == true {
+                        return interrupt::stop(&dir, &principal, &args).map_err(|e| e.to_string());
                     }
                     return crate::provider_jobs::interrupt::mcp_call(&dir, &principal, &args);
                 }
@@ -678,6 +969,12 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                 let mut page = crate::project_cli::list_page(&tx, cursor, limit).map_err(|e| e.to_string())?;
                 for listed in page["projects"].as_array_mut().into_iter().flatten() {
                     *listed = project::with_saved_settings(&dir, listed.take());
+                    // A linked environment matches a moving thread's repository against these.
+                    if let Some(root) = listed["workspaceRoot"].as_str()
+                        && let Some(identity) = crate::serve::repository_identity(Path::new(root))
+                    {
+                        listed["repositoryIdentity"] = identity;
+                    }
                 }
                 Ok(page)
             })
@@ -723,6 +1020,70 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
     };
     Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
 }
+/// Every tool this caller lists when it defers nothing.
+fn listed(dir: &Path, principal: &McpPrincipal) -> Vec<Value> {
+    let links_on = crate::environment_cli::enabled(dir);
+    TOOLS.iter().chain(issue_tools::TOOLS).chain(pull_requests::TOOLS).chain(preview_tabs::TOOLS).filter(|(name,_)|
+        (!(matches!(*name, "t3_submit_output" | "t3_worktree_status" | "html_render" | "html_preview" | "send_to_user" | "create_threads" | "delegate_task" | "task_status" | "task_cancel") || preview_tabs::serves(name))
+            || principal.thread_id.is_some())
+            && (links_on || !(links::TOOLS.contains(name) || *name == "t3_thread_handoff"))
+            // A linked environment's handoff calls this; nothing else is offered it.
+            && (*name != "t3_thread_import" || principal.peer_link)
+            && crate::environment_cli::allowed_tool(principal,name,&json!({}))
+    ).map(|(name,description)|{
+        let mut tool = json!({"name":name,"description":description,"inputSchema":tool_schema(name)});
+        // Claude Code defers MCP tools behind ToolSearch; this one loads from the first request.
+        if matches!(*name, "send_to_user" | "request_secret") {
+            tool["_meta"] = json!({"anthropic/alwaysLoad":true});
+        }
+        tool
+    }).collect()
+}
+
+fn search_tools(
+    authority: &Authority,
+    principal: &McpPrincipal,
+    mode: Option<tool_search::Mode>,
+    args: &Value,
+) -> Result<Value, String> {
+    if principal.thread_id.is_none() {
+        let error = json!({"code":"thread_credential_required","message":"tool_search acts as the calling T3 thread, so it needs an agent running inside T3 Code. This MCP client signed in from outside a thread."});
+        return Ok(json!({"isError":true,"content":[{"type":"text","text":error.to_string()}]}));
+    }
+    let query = args["query"]
+        .as_str()
+        .filter(|query| query.encode_utf16().count() <= 500)
+        .ok_or("tool_search needs a `query` of at most 500 characters.")?;
+    if !principal.scopes.iter().any(|s| s == "orchestration:read") {
+        return Ok(json!({"isError":true,"content":[{"type":"text","text":"Access denied."}]}));
+    }
+    let data = tool_search::search(
+        &authority.tool_exposure,
+        &principal.session_id,
+        mode,
+        query,
+        &listed(authority.dir(), principal),
+    );
+    Ok(json!({"structuredContent":data,"content":[{"type":"text","text":data.to_string()}]}))
+}
+
+/// Where a search added tools to the session's list, Node says so ahead of the answer, on the
+/// same stream. A proxying client keeps its fixed list.
+fn search_reply(id: Value, mode: Option<tool_search::Mode>, result: Value) -> Response {
+    let listed = !matches!(mode, Some(tool_search::Mode::Proxy))
+        && result["structuredContent"]["tools"].as_array().is_some_and(|tools| !tools.is_empty());
+    let reply = json!({"jsonrpc":"2.0","id":id,"result":result});
+    if !listed {
+        return Json(reply).into_response();
+    }
+    let changed = json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"});
+    (
+        [("content-type", "text/event-stream")],
+        format!("data: {changed}\n\ndata: {reply}\n\n"),
+    )
+        .into_response()
+}
+
 fn rpc_error(id: Value, code: i32, message: &str) -> Response {
     Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})).into_response()
 }
@@ -1646,6 +2007,27 @@ mod workflow_tests {
         let response: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(response["result"]["structuredContent"]["run"]["status"], "cancelled", "{response}");
         assert_eq!(workflow_run_detail(dir.path(), "run").unwrap()["run"]["detail"], "superseded");
+    }
+
+    /// A moved thread's import carries 4 MiB of conversation and a 120,000-unit prompt on top,
+    /// which escaping can make six times as long.
+    #[tokio::test]
+    async fn a_full_thread_import_is_not_too_large() {
+        let (dir, _db) = state();
+        let body = json!({
+            "id": 1, "jsonrpc": "2.0", "method": "ping",
+            "params": {"messages": "a".repeat(4 * 1024 * 1024), "continuationPrompt": "\u{1}".repeat(120_000)}
+        });
+        let request = Request::builder()
+            .method(Method::POST)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let authority = Arc::new(
+            Authority::new(dir.path(), "test".into(), "http://127.0.0.1".into()).unwrap(),
+        );
+        let response = handle(authority, operator(), json!({}), request).await;
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     fn ids(value: &Value) -> Vec<&str> {

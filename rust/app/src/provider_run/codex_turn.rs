@@ -212,6 +212,17 @@ pub(super) fn run(
     result
 }
 
+pub(super) fn thread_config(turn: &Turn) -> Result<Map<String, Value>, String> {
+    let mut config: Map<_, _> = turn.user_mcp_servers.iter()
+        .map(|server| (format!("mcp_servers.{}", server["name"].as_str().unwrap_or_default()), super::user_mcp::codex(server)))
+        .chain(turn.mcp_servers()?.into_iter().map(|(name, config)| (format!("mcp_servers.{name}"), config)))
+        .collect();
+    if let Some(preview) = &turn.preview {
+        config.insert("mcp_servers.t3-preview".into(), preview.codex_server());
+    }
+    Ok(config)
+}
+
 fn open_thread(
     server: &mut AppServer,
     turn: &Turn,
@@ -219,12 +230,7 @@ fn open_thread(
     startup: Instant,
     active: &mut impl FnMut() -> bool,
 ) -> Result<String, String> {
-    let mut config: Map<_, _> = turn.mcp_servers()?.into_iter()
-        .map(|(name, config)| (format!("mcp_servers.{name}"), config))
-        .collect();
-    if let Some(preview) = &turn.preview {
-        config.insert("mcp_servers.t3-preview".into(), preview.codex_server());
-    }
+    let config = thread_config(turn)?;
     let mut params = json!({"cwd":turn.cwd,"approvalPolicy":approval_policy(&turn.runtime_mode),"config":config,"sandbox":match sandbox {
         "workspaceWrite" => "workspace-write",
         "dangerFullAccess" => "danger-full-access",
@@ -301,8 +307,16 @@ fn run_on(
     if let Some(tier) = &turn.service_tier {
         params["serviceTier"] = json!(tier);
     }
+    let compact = turn.resume.is_some() && turn.images.is_empty()
+        && turn.prompt.trim().eq_ignore_ascii_case("/compact");
     let start_id = server.next_id();
-    server.send(json!({"id":start_id,"method":"turn/start","params":params}))?;
+    if compact {
+        server.send(json!({"id":start_id,"method":"thread/compact/start","params":{"threadId":session}}))?;
+    } else {
+        server.send(json!({"id":start_id,"method":"turn/start","params":params}))?;
+    }
+    // A compaction's turn id arrives only with turn/started; its acknowledgement starts the run.
+    let mut acknowledged = false;
 
     let mut turn_id = None::<String>;
     let mut tokens = None;
@@ -332,7 +346,7 @@ fn run_on(
                 server.send(json!({"id":interrupt_id,"method":"turn/interrupt","params":{"threadId":session,"turnId":id}}))?;
                 interrupt_sent = true;
             }
-        } else if now >= end || (turn_id.is_none() && now >= startup) {
+        } else if now >= end || (turn_id.is_none() && !acknowledged && now >= startup) {
             return Err("Provider turn timed out".into());
         }
         if cancel_deadline.is_none() && turn_id.is_some() && now >= next_read {
@@ -404,6 +418,13 @@ fn run_on(
         }
         if frame["id"] == start_id && frame["method"].is_null() {
             let result = AppServer::result(frame)?;
+            if compact {
+                if turn_id.is_none() && !acknowledged && cancel_deadline.is_none() {
+                    emit(&Event::Started(session.to_owned()))?;
+                }
+                acknowledged = true;
+                continue;
+            }
             let id = result["turn"]["id"]
                 .as_str()
                 .filter(|id| !id.is_empty())
@@ -511,7 +532,7 @@ fn run_on(
             && let Some(id) = params["turn"]["id"].as_str().filter(|id| !id.is_empty())
         {
             turn_id = Some(id.into());
-            if cancel_deadline.is_none() {
+            if cancel_deadline.is_none() && !acknowledged {
                 emit(&Event::Started(session.to_owned()))?;
             }
         }
@@ -619,6 +640,11 @@ fn run_on(
                 emit(&Event::Item(
                     json!({"id":"plan","type":"todo_list","items":items}),
                 ))?;
+            }
+            "model/rerouted" => {
+                if let Some(model) = params["toModel"].as_str() {
+                    emit(&Event::Model(model.to_owned()))?;
+                }
             }
             "thread/tokenUsage/updated" => {
                 tokens = params["tokenUsage"]["last"]["totalTokens"]

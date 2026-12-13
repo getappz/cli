@@ -42,6 +42,12 @@ function encodeCursor(id, ordinal) {
 
 async function startServer(kind, base) {
   const fallbackLog = NodePath.join(base, "rust-fallback.log");
+  // The fixtures carry fixed dates, which age-based auto-settle would act on.
+  NodeFS.mkdirSync(NodePath.join(base, "userdata"), { recursive: true });
+  NodeFS.writeFileSync(
+    NodePath.join(base, "userdata/settings.json"),
+    JSON.stringify({ sidebarAutoSettleAfterDays: null }),
+  );
 
   const env = {
     ...Object.fromEntries(
@@ -1762,6 +1768,184 @@ async function runHydrationContention(kind) {
   }
 }
 
+// The web client's requests (`deferWork=1`) over turns whose work groups fold, so a page's rows
+// are far fewer than the rows it covers.
+async function runFolded(kind) {
+  const base = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-history-folded-"));
+  try {
+    await using server = await startServer(kind, base);
+    using db = new NodeSqlite.DatabaseSync(NodePath.join(base, "userdata/statev2.sqlite"));
+    const threadId = "fixture-thread";
+    const common = { threadId, createdAt: at, updatedAt: at };
+    db.exec("BEGIN");
+    db.prepare(
+      "INSERT INTO projection_projects (project_id,title,workspace_root,scripts_json,created_at,updated_at) VALUES ('fixture-project','P',?,'[]',?,?)",
+    ).run(base, at, at);
+    db.prepare(
+      "INSERT INTO orchestration_v2_projection_threads (thread_id,project_id,title,default_provider,provider_instance_id,runtime_mode,interaction_mode,created_at,updated_at,payload_json) VALUES (?,'fixture-project','T','codex','codex','full-access','default',?,?,?)",
+    ).run(
+      threadId,
+      at,
+      at,
+      JSON.stringify({
+        ...common,
+        id: threadId,
+        projectId: "fixture-project",
+        title: "T",
+        providerInstanceId: "codex",
+        modelSelection: { instanceId: "codex", model: "gpt-test" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        forkedFrom: null,
+        activeProviderThreadId: null,
+        lineage: { rootThreadId: threadId, parentThreadId: null, relationshipToParent: null },
+        createdBy: "user",
+        creationSource: "web",
+        archivedAt: null,
+        deletedAt: null,
+      }),
+    );
+    const run = db.prepare(
+      "INSERT INTO orchestration_v2_projection_runs (run_id,thread_id,ordinal,provider,provider_instance_id,status,requested_at,completed_at,payload_json) VALUES (?,?,?,'codex','codex','completed',?,?,?)",
+    );
+    const item = db.prepare(
+      "INSERT INTO orchestration_v2_projection_turn_items (turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json) VALUES (?,?,?,?,?,?,'completed',?,?)",
+    );
+    let ordinal = 0;
+    for (let turn = 1; turn <= 200; turn++) {
+      const runId = "run-" + turn;
+      const nodeId = "node-" + turn;
+      run.run(
+        runId,
+        threadId,
+        turn,
+        at,
+        at,
+        JSON.stringify({
+          id: runId,
+          threadId,
+          ordinal: turn,
+          providerInstanceId: "codex",
+          modelSelection: { instanceId: "codex", model: "gpt-test" },
+          providerThreadId: null,
+          userMessageId: "user-" + turn,
+          rootNodeId: nodeId,
+          activeAttemptId: null,
+          status: "completed",
+          queueHeld: false,
+          requestedAt: at,
+          startedAt: at,
+          completedAt: at,
+          checkpointId: null,
+          contextHandoffId: null,
+        }),
+      );
+      const add = (id, type, extra) => {
+        ordinal++;
+        item.run(
+          id,
+          threadId,
+          runId,
+          nodeId,
+          ordinal,
+          type,
+          at,
+          JSON.stringify({
+            ...common,
+            id,
+            runId,
+            nodeId,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal,
+            status: "completed",
+            title: null,
+            startedAt: at,
+            completedAt: at,
+            type,
+            ...extra,
+          }),
+        );
+      };
+      const say = (id, intent) =>
+        add(id, "user_message", {
+          messageId: id.replace("u-", "user-"),
+          text: id,
+          inputIntent: intent,
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+        });
+      const commands = (from, count) => {
+        for (let index = from; index < from + count; index++)
+          add(`c-${turn}-${index}`, "command_execution", {
+            input: "ls",
+            output: "file",
+            exitCode: 0,
+          });
+      };
+      say("u-" + turn, "turn_start");
+      if (turn > 120 && turn <= 126) commands(1, 400);
+      else if (turn === 131) {
+        commands(1, 200);
+        add("stop-" + turn, "run_interrupt_request", { message: "stop" });
+        add("stopped-" + turn, "run_interrupt_result", { message: "stopped" });
+      } else if (turn === 132) {
+        commands(1, 300);
+        say("steer-" + turn, "steer");
+        commands(301, 100);
+      } else commands(1, 3);
+      add("a-" + turn, "assistant_message", {
+        messageId: "assistant-" + turn,
+        text: "Answer " + turn,
+        streaming: false,
+        createdBy: "agent",
+        creationSource: "server",
+      });
+    }
+    db.exec("COMMIT");
+
+    const shape = (rows) =>
+      rows.map((row) => [row.sourceItemId, row.visibility, row.item.deferredWork ?? null]);
+    const anchor = (cursor) => cursor && JSON.parse(Buffer.from(cursor, "base64url").toString()).si;
+    const open = await server.get(
+      "/bounded?deferWork=1&compactTurnItems=1&dedupeBodies=1&compactIds=1",
+    );
+    expand(open.projection, open.ids ?? []);
+    const pages = [
+      [shape(open.projection.visibleTurnItems), anchor(open.historyCursor), open.hasMoreHistory],
+    ];
+    const page = async (query) => {
+      const body = await server.get("/history?" + query);
+      pages.push([
+        query.replace(/cursor=[^&]*/, "cursor=" + anchor(/cursor=([^&]*)/.exec(query)[1])),
+        shape(body.items),
+        anchor(body.nextCursor),
+        body.detached ?? false,
+      ]);
+      return body;
+    };
+    for (let cursor = open.historyCursor; cursor;)
+      cursor = (await page("cursor=" + cursor + "&deferWork=1")).nextCursor;
+    const newest = encodeCursor("a-200", ordinal);
+    for (const target of ["user-2", "c-123-200", "user-121", "c-131-5", "user-132"]) {
+      const jumped = await page(`cursor=${newest}&throughEntryId=${target}&detach=1&deferWork=1`);
+      if (jumped.nextCursor) await page("cursor=" + jumped.nextCursor + "&deferWork=1");
+    }
+    NodeAssert.ok(
+      pages.some((entry) => entry[3] === true),
+      "no jump was detached",
+    );
+    return pages;
+  } finally {
+    cleanup(base);
+  }
+}
+
 if (process.argv[2] === "hydration") {
   const only = process.argv[3];
   for (const kind of only ? [only] : ["node", "rust"]) await runHydrationContention(kind);
@@ -1777,7 +1961,7 @@ const results = [];
 NodeFS.accessSync(rust);
 for (const kind of kinds) {
   const legacy = await runLegacy(kind);
-  results.push({ legacy, ...(await run(kind)) });
+  results.push({ legacy, folded: await runFolded(kind), ...(await run(kind)) });
   console.log(
     `${kind}: authenticated bounded snapshots, history cursors, tool details, counts, deletion, and ${results.at(-1).richEvents.length} rich replay records passed`,
   );

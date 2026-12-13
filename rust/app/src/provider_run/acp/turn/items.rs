@@ -611,7 +611,7 @@ fn extract_content(content: &[Value]) -> (Vec<Value>, Option<String>) {
 }
 
 /// `acpContentBlockDisplayText`.
-fn display_text(block: &Value) -> String {
+pub(in crate::provider_run) fn display_text(block: &Value) -> String {
     let meta = |value: &Value, max: usize| head(value.as_str().map_or("", js_trim), max).to_owned();
     let uri = |value: &Value| {
         let uri = meta(value, 4_096);

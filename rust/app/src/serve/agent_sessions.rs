@@ -1535,6 +1535,47 @@ fn normalize_git_remote_url(value: &str) -> String {
     lower_case_remote(&format!("{scheme}://{login}{rest}"), true)
 }
 
+/// Node's `RepositoryIdentityResolver` for the common case: the `upstream` or `origin` fetch
+/// remote, else the first by name. It omits `gh repo set-default`, `insteadOf` and SSH aliases.
+pub(crate) fn repository_identity(cwd: &std::path::Path) -> Option<Value> {
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let mut command = std::process::Command::new("git");
+        command.current_dir(dir).args(args).env_remove("GIT_DIR").env_remove("GIT_WORK_TREE");
+        let output = command.output().ok()?;
+        output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    };
+    let root = git(cwd, &["rev-parse", "--show-toplevel"])?.trim().to_owned();
+    let listed = git(cwd, &["remote", "-v"])?;
+    let mut remotes = std::collections::BTreeMap::new();
+    for line in listed.lines() {
+        let Some((name, rest)) = line.split_once('\t') else {
+            continue;
+        };
+        let Some(url) = rest.split(" (fetch)").next().filter(|url| url.len() < rest.len()) else {
+            continue;
+        };
+        // A path or `file:` remote names no repository another machine shares.
+        if url.starts_with("file:") || !url.contains(':') || std::path::Path::new(url).exists() {
+            continue;
+        }
+        let clean = match url::Url::parse(url) {
+            Ok(mut parsed) if parsed.has_host() && parsed.scheme().starts_with("http") => {
+                let _ = parsed.set_username("");
+                let _ = parsed.set_password(None);
+                parsed.to_string()
+            }
+            _ => url.to_owned(),
+        };
+        remotes.insert(name.to_owned(), clean);
+    }
+    let (name, url) = ["upstream", "origin"]
+        .iter()
+        .find_map(|name| remotes.get_key_value(*name))
+        .or_else(|| remotes.iter().next())?;
+    Some(json!({"canonicalKey":normalize_git_remote_url(url),"rootPath":root,
+        "locator":{"source":"git-remote","remoteName":name,"remoteUrl":url}}))
+}
+
 fn repository_path_from_remote_url(url: &str) -> Option<String> {
     let remote = url.trim();
     let scheme = regex::Regex::new(r"(?i)^(?:ssh|https?|git)://").unwrap();

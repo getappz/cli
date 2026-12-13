@@ -462,6 +462,7 @@ impl SignIn {
             };
             let succeeded = result.is_ok();
             if succeeded {
+                crate::provider_status::acp_auth_state::set(&dir, &id, true);
                 changed(&id);
             }
             flow.stopped.store(true, Ordering::Release);
@@ -802,6 +803,7 @@ impl SignIn {
         };
         self.with_slot(instance, |slot| slot.reset(instance, phase, message));
         result?;
+        crate::provider_status::acp_auth_state::set(dir, instance, false);
         changed(instance);
         Ok(self.view(instance, ""))
     }

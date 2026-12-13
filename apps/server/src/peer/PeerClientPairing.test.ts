@@ -78,25 +78,31 @@ const makeLaptop = Effect.gen(function* () {
 
 const metadata = { deviceType: "mobile" as const };
 
-/** Asks the box's route directly, as anything holding `bearer` could, and answers its status. */
-const askBox = (b: ServedPeer, bearer: string | undefined, headers: Record<string, string> = {}) =>
+/** Asks the box's route directly, as anything holding `bearer` could. */
+const sendToBox = (
+  b: ServedPeer,
+  bearer: string | undefined,
+  headers: Record<string, string> = {},
+  body = JSON.stringify({ scopes: AuthStandardClientScopes, clientLabel: "Phone" }),
+) =>
   HttpClient.execute(
     HttpClientRequest.post(`${b.url}/api/peer-link/client-pairing`).pipe(
       HttpClientRequest.setHeaders({
         ...(bearer === undefined ? {} : { authorization: `Bearer ${bearer}` }),
         ...headers,
       }),
-      HttpClientRequest.setBody(
-        HttpBody.text(
-          JSON.stringify({ scopes: AuthStandardClientScopes, clientLabel: "Phone" }),
-          "application/json",
-        ),
-      ),
+      HttpClientRequest.setBody(HttpBody.text(body, "application/json")),
     ),
   ).pipe(
-    Effect.map((response) => response.status),
+    Effect.flatMap((response) =>
+      response.text.pipe(Effect.map((text) => ({ status: response.status, text }))),
+    ),
     Effect.provide(FetchHttpClient.layer),
   );
+
+/** Asks the box's route directly, as anything holding `bearer` could, and answers its status. */
+const askBox = (b: ServedPeer, bearer: string | undefined, headers: Record<string, string> = {}) =>
+  sendToBox(b, bearer, headers).pipe(Effect.map((response) => response.status));
 
 const linkTokenOf = (a: Effect.Success<typeof makeLaptop>) =>
   a.links.resolve(box.environmentId).pipe(Effect.map((resolved) => resolved.token));
@@ -226,6 +232,33 @@ it.effect("only a full-access link's own session reaches the box's pairing route
       expect(yield* b.auth.listPairingLinks()).toEqual([]);
 
       expect(yield* askBox(b, linkToken)).toBe(200);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a request that is not a client pairing request is refused before its sender", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveBox();
+      const notARequest = JSON.stringify({ scopes: [] });
+      const refused = { status: 400, text: "" };
+      expect(yield* sendToBox(b, undefined, {}, notARequest)).toEqual(refused);
+      expect(yield* sendToBox(b, "nope", { origin: "https://example.com" }, notARequest)).toEqual(
+        refused,
+      );
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a session store that cannot be read is a server error, not a refusal", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveBox();
+      const a = yield* makeLaptop;
+      yield* linkTo(a.links, b, "full-access");
+      const linkToken = yield* linkTokenOf(a);
+      yield* b.sql`DROP TABLE auth_sessions`;
+      expect(yield* askBox(b, linkToken)).toBe(500);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

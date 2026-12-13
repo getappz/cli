@@ -24,10 +24,11 @@ pub(crate) fn create_imported_thread(
     session: &str,
     title: Option<&str>,
     updated_at: Option<&str>,
+    model: &str,
 ) -> Result<String> {
     let tid = id();
-    let (project, instance, session) =
-        (project.to_owned(), instance.to_owned(), session.to_owned());
+    let (project, instance, session, model) =
+        (project.to_owned(), instance.to_owned(), session.to_owned(), model.to_owned());
     let mut metadata = json!({"itemIdentityVersion":2});
     if let Some(title) = title {
         metadata["title"] = title.into();
@@ -40,7 +41,7 @@ pub(crate) fn create_imported_thread(
     SqliteWriter::for_dir(dir)?.write(move |tx| {
         let at = now();
         let driver = "acpRegistry";
-        let selection = json!({"instanceId":instance,"model":"default"});
+        let selection = json!({"instanceId":instance,"model":model});
         projection::create_thread(
             tx, &thread, &project, &title, &selection, driver, "approval-required", "default", "web",
             Some("user"), None, None, None, &at,

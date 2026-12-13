@@ -1,5 +1,6 @@
 mod install;
 mod oauth;
+pub(crate) use install::install_with_progress;
 pub(crate) mod reachability;
 pub(crate) mod relay;
 
@@ -59,7 +60,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
 ];
 const ROOT_DESC: &str = "Set up T3 Connect for this machine. Same as `t3 up --connect`.";
 
-fn configured_value(name: &str, built: Option<&str>) -> Option<String> {
+pub(crate) fn configured_value(name: &str, built: Option<&str>) -> Option<String> {
     env::var(name)
         .ok()
         .filter(|value| !value.trim().is_empty())
@@ -266,25 +267,47 @@ fn identity_suffix(token: &oauth::Token) -> String {
 }
 
 fn require_allowed() -> Result<()> {
-    if let Some((_, policy)) = crate::policy_cli::installed_policy()? {
-        let limits = &policy["limits"];
-        if limits["connect"] == false
-            || limits["clients"]
-                .as_array()
-                .is_some_and(|clients| !clients.iter().any(|client| client == "remote"))
-        {
-            return Err("T3 Connect is disabled by managed policy.".into());
-        }
+    if connect_refusal()?.is_some() {
+        return Err("T3 Connect is disabled by managed policy.".into());
     }
     Ok(())
 }
 
-struct Secrets(PathBuf);
+/// Node's `ManagedLimits.refuseConnect` message when the installed policy turns T3 Connect off.
+fn connect_refusal() -> std::result::Result<Option<String>, String> {
+    let Some((_, policy)) = crate::policy_cli::installed_policy()? else {
+        return Ok(None);
+    };
+    let limits = &policy["limits"];
+    let disallowed = limits["connect"] == false
+        || limits["clients"]
+            .as_array()
+            .is_some_and(|clients| !clients.iter().any(|client| client == "remote"));
+    Ok(disallowed.then(|| {
+        let organization = policy["organization"].as_str().unwrap_or("Your organization");
+        format!("{organization}'s policy does not allow T3 Connect")
+    }))
+}
+
+pub(crate) struct Secrets(PathBuf);
 
 #[derive(serde::Serialize)]
 pub(crate) struct SetupStatus {
     pub(crate) enabled: bool,
     pub(crate) revoked: bool,
+}
+
+/// The `cloudflared` for `serve --share`, installing the pinned release when none is present.
+pub(crate) fn cloudflared(
+    state_dir: &Path,
+) -> std::result::Result<PathBuf, String> {
+    if relay_client(state_dir)["status"] != "available" {
+        println!("Downloading cloudflared {PINNED}...");
+    }
+    let client = install::acquire(state_dir, false).map_err(|error| error.to_string())?;
+    client
+        .and_then(|client| client["executablePath"].as_str().map(PathBuf::from))
+        .ok_or_else(|| "cloudflared is unavailable".into())
 }
 
 pub(crate) fn setup_status(state_dir: &Path) -> io::Result<Option<SetupStatus>> {
@@ -303,7 +326,7 @@ pub(crate) fn setup_status(state_dir: &Path) -> io::Result<Option<SetupStatus>> 
 }
 
 impl Secrets {
-    fn open(state_dir: &Path) -> io::Result<Self> {
+    pub(crate) fn open(state_dir: &Path) -> io::Result<Self> {
         let dir = state_dir.join("secrets");
         fs::create_dir_all(&dir)?;
         #[cfg(unix)]
@@ -316,17 +339,17 @@ impl Secrets {
     fn path(&self, name: &str) -> PathBuf {
         self.0.join(format!("{name}.bin"))
     }
-    fn get(&self, name: &str) -> io::Result<Option<String>> {
+    pub(crate) fn get(&self, name: &str) -> io::Result<Option<String>> {
         match fs::read(self.path(name)) {
             Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
         }
     }
-    fn set(&self, name: &str, value: &[u8]) -> io::Result<()> {
+    pub(crate) fn set(&self, name: &str, value: &[u8]) -> io::Result<()> {
         crate::theme_cli::atomic(&self.path(name), value)
     }
-    fn remove(&self, name: &str) -> io::Result<()> {
+    pub(crate) fn remove(&self, name: &str) -> io::Result<()> {
         match fs::remove_file(self.path(name)) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             result => result,
@@ -434,7 +457,8 @@ fn probe_relay_executable(path: PathBuf, source: &str, timeout: Duration) -> Opt
         }))
 }
 
-fn relay_client(state_dir: &Path) -> Value {
+/// Node's `RelayClient.resolve`, which `cloud.getRelayClientStatus` answers with.
+pub(crate) fn relay_client(state_dir: &Path) -> Value {
     let (platform, arch) = relay_platform();
     let executable = relay_executable_name();
     let probe = |path, source| probe_relay_executable(path, source, Duration::from_secs(10));

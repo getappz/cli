@@ -156,11 +156,11 @@ fn option(s: Option<&str>) -> Value {
 fn auth(status: &str, account: Option<&str>, host: Option<&str>, detail: Option<&str>) -> Value {
     json!({"status":status,"account":option(account),"host":option(host),"detail":option(detail)})
 }
-struct Output {
-    ok: bool,
-    code: Option<i32>,
+pub(in crate::serve) struct Output {
+    pub(in crate::serve) ok: bool,
+    pub(in crate::serve) code: Option<i32>,
     out: String,
-    err: String,
+    pub(in crate::serve) err: String,
 }
 fn drain(pipe: impl Read + Send + 'static, bytes: u64) -> mpsc::Receiver<String> {
     let (send, recv) = mpsc::channel();
@@ -218,6 +218,16 @@ fn run(spec: &Probe, args: &[&str], settings: &Value) -> io::Result<Output> {
     capture(&mut cmd, limit, 8000)
 }
 
+/// What `glab auth status` says about one host, both output streams together.
+pub(in crate::serve) fn gitlab_auth_status(host: &str) -> io::Result<String> {
+    let glab = PROVIDERS
+        .iter()
+        .find(|spec| spec.exe == "glab")
+        .ok_or(io::ErrorKind::NotFound)?;
+    let args = ["auth", "status", "--hostname", host];
+    run(glab, &args, &Value::Null).map(|output| format!("{}\n{}", output.out, output.err))
+}
+
 fn executable(path: &Path) -> bool {
     let Ok(metadata) = path.metadata() else {
         return false;
@@ -260,7 +270,12 @@ fn gitlab_token_in_scope(args: &[&str], default: Option<&str>) -> bool {
         .any(|pair| pair[0] == "--hostname" && Some(pair[1]) == default)
 }
 
-fn capture(cmd: &mut Command, limit: Duration, bytes: u64) -> io::Result<Output> {
+/// Runs a command to its end or its limit, then kills whatever it left running.
+pub(in crate::serve) fn capture(
+    cmd: &mut Command,
+    limit: Duration,
+    bytes: u64,
+) -> io::Result<Output> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -382,24 +397,44 @@ fn discover(spec: &Probe, host: &Value) -> Value {
     item
 }
 fn feature(name: &str) -> Option<String> {
-    env::var("T3CODE_FEATURE_FLAGS")
-        .ok()
-        .or_else(|| {
-            shell::environment()
-                .variables
-                .get("T3CODE_FEATURE_FLAGS")
-                .cloned()
-        })?
-        .split(',')
-        .filter_map(|entry| {
-            let (k, v) = entry
-                .trim()
-                .split_once('=')
-                .unwrap_or((entry.trim(), "true"));
-            (k.trim() == name).then(|| v.trim().to_owned())
-        })
-        .last()
+    let list = env::var("T3CODE_FEATURE_FLAGS").ok().or_else(|| {
+        shell::environment()
+            .variables
+            .get("T3CODE_FEATURE_FLAGS")
+            .cloned()
+    })?;
+    flag_in(&list, name)
 }
+const TRUE: [&str; 5] = ["true", "yes", "on", "1", "y"];
+const FALSE: [&str; 5] = ["false", "no", "off", "0", "n"];
+/// Node's `FeatureFlags`: the last entry of a name wins, and one unreadable boolean turns every
+/// flag off.
+fn flag_in(list: &str, name: &str) -> Option<String> {
+    let flags: std::collections::HashMap<&str, &str> = list
+        .split(',')
+        .map(|entry| {
+            let (k, v) = entry.split_once('=').unwrap_or((entry, "true"));
+            (k.trim(), v.trim())
+        })
+        .collect();
+    let readable = ["secret_providers", "tanstack_source"].iter().all(|flag| {
+        flags
+            .get(flag)
+            .is_none_or(|v| TRUE.contains(v) || FALSE.contains(v))
+    });
+    readable.then(|| flags.get(name).map(|v| (*v).to_owned()))?
+}
+/// The saved `sourceControlHosts` settings with their secrets read back.
+pub(in crate::serve) fn bitbucket_authorization(settings: &Value) -> Option<String> {
+    accounts::bitbucket_credential(settings).map(|(header, _)| header)
+}
+
+pub(in crate::serve) fn host_settings(dir: &Path) -> Value {
+    let mut hosts = effective_saved_settings(dir)["sourceControlHosts"].take();
+    read_host_secrets(dir, &mut hosts);
+    hosts
+}
+
 fn read_host_secrets(dir: &Path, hosts: &mut Value) {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as ENCODE};
     for (kind, field, domain) in [
@@ -477,6 +512,27 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(4));
     }
     #[test]
+    fn feature_flags_read_as_node_reads_them() {
+        for on in [
+            "tanstack_source",
+            " tanstack_source = yes ",
+            "tanstack_source=0,tanstack_source=1",
+        ] {
+            let value = flag_in(on, "tanstack_source").unwrap();
+            assert!(TRUE.contains(&value.as_str()), "{on}");
+        }
+        assert_eq!(flag_in("a=b=c", "a").as_deref(), Some("b=c"));
+        assert_eq!(flag_in("", "tanstack_source"), None);
+        for broken in [
+            "tanstack_source,secret_providers=maybe",
+            "github_app_client_id=x,tanstack_source=TRUE",
+        ] {
+            assert_eq!(flag_in(broken, "tanstack_source"), None, "{broken}");
+            assert_eq!(flag_in(broken, "github_app_client_id"), None, "{broken}");
+        }
+    }
+
+    #[test]
     fn discovery_hydrates_only_configured_redacted_credentials() {
         let dir = tempfile::tempdir().unwrap();
         let secrets = dir.path().join("secrets");
@@ -520,6 +576,12 @@ impl SourceControlDiscovery {
             return previous.value.clone();
         }
         let value = discover_source_control(hosts);
+        if snapshot
+            .as_ref()
+            .is_some_and(|previous| previous.value != value)
+        {
+            crate::serve::forge_probe::forget();
+        }
         *snapshot = Some(DiscoverySnapshot {
             checked_at: Instant::now(),
             settings_digest,
@@ -527,6 +589,11 @@ impl SourceControlDiscovery {
         });
         value
     }
+}
+
+/// Node offers TanStack Source only while its feature flag is on.
+pub(in crate::serve) fn tanstack_source_enabled() -> bool {
+    feature("tanstack_source").is_some_and(|v| TRUE.contains(&v.as_str()))
 }
 
 fn discover_source_control(hosts: &Value) -> Value {
@@ -537,7 +604,7 @@ fn discover_source_control(hosts: &Value) -> Value {
             .collect();
         let providers: Vec<_> = PROVIDERS
             .iter()
-            .filter(|p| p.exe != "src" || feature("tanstack_source").as_deref() == Some("true"))
+            .filter(|p| p.exe != "src" || tanstack_source_enabled())
             .map(|p| {
                 scope.spawn(move || {
                     let host = &hosts[p.kind];

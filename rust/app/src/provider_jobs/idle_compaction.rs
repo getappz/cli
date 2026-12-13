@@ -113,6 +113,7 @@ fn enqueue(dir: &Path, tid: &str, rid: &str, clock: SystemTime) -> Result<bool> 
          WHERE t.thread_id=?1 AND r.run_id=?2 AND r.status='completed' AND r.completed_at IS NOT NULL
            AND t.archived_at IS NULL AND t.deleted_at IS NULL AND p.archived_at IS NULL AND p.deleted_at IS NULL
            AND json_extract(t.payload_json,'$.settledAt') IS NULL
+           AND coalesce(json_extract(t.payload_json,'$.handoff.state'),'failed')='failed'
            AND json_extract(t.payload_json,'$.settledOverride') IS NOT 'settled'
            AND coalesce(julianday(json_extract(t.payload_json,'$.snoozedUntil')) > julianday(?3),0)=0
            AND json_extract(t.payload_json,'$.lineage.relationshipToParent') IS NOT 'subagent'
@@ -303,6 +304,10 @@ mod tests {
         db.execute("UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.settledOverride','settled')", []).unwrap();
         assert!(!enqueue(dir, "thread", "run", clock).unwrap());
         db.execute("UPDATE orchestration_v2_projection_threads SET payload_json=json_remove(payload_json,'$.settledOverride')", []).unwrap();
+        // A thread waiting to move, moving or moved starts nothing here.
+        db.execute("UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.handoff.state','pending')", []).unwrap();
+        assert!(!enqueue(dir, "thread", "run", clock).unwrap());
+        db.execute("UPDATE orchestration_v2_projection_threads SET payload_json=json_remove(payload_json,'$.handoff')", []).unwrap();
 
         let mut result = provider_run::Completed {
             session_id: session.into(),
@@ -358,6 +363,8 @@ mod tests {
             driver(&settings(dir).unwrap(), "custom-claude").unwrap().1,
             binary
         );
+        // A turn waits out whatever holds its folder, such as a worktree removal.
+        let lease = crate::workspace_lease::acquire(dir);
         let mut epoch = worker::settled_epoch();
         workers.activate();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -367,6 +374,9 @@ mod tests {
             })
             .unwrap()
         };
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!(state().0, "running");
+        drop(lease);
         while matches!(state().0.as_str(), "queued" | "running")
             && std::time::Instant::now() < deadline
         {

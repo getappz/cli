@@ -18,9 +18,17 @@ pub(crate) fn call(dir: &Path, action: &str, input: &Value) -> Result<Value> {
 }
 
 fn start(dir: &Path, input: &Value, environment: &str) -> Result<Value> {
-    if !input["issue"].is_null() {
-        return Err("Issue-linked workflow agents require server services".into());
+    let turn = start_turn(dir, input, environment)?;
+    if let (Some(thread), false) = (turn["threadId"].as_str(), input["issue"].is_null()) {
+        // A tracker that is down must not cost the step its agent.
+        if let Err((_, detail)) = issue_links::link_for_workflow(dir, thread, &input["issue"]) {
+            eprintln!("Could not link a workflow agent's thread to its issue: {detail}");
+        }
     }
+    Ok(turn)
+}
+
+fn start_turn(dir: &Path, input: &Value, environment: &str) -> Result<Value> {
     let key = input["key"]
         .as_str()
         .filter(|key| !key.is_empty())
@@ -219,17 +227,23 @@ fn interrupt(dir: &Path, input: &Value) -> Result<Value> {
     let (thread, turn) = target(input)?;
     let mut db = open(dir)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let active = tx.query_row(
+    let (active, queued) = tx.query_row(
         "SELECT j.state IN ('queued','running')
-             AND r.status IN ('queued','preparing','starting','running','waiting')
+             AND r.status IN ('queued','preparing','starting','running','waiting'),
+             r.status='queued'
          FROM native_provider_jobs j JOIN orchestration_v2_projection_runs r USING(run_id, thread_id)
          WHERE j.run_id=?1 AND j.thread_id=?2",
-        params![turn, thread], |row| row.get::<_, bool>(0),
+        params![turn, thread], |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
     ).optional()?.ok_or("Workflow turn was not found in the native provider queue")?;
     if !active {
         return Ok(json!("ended"));
     }
-    control::interrupt_run(&tx, thread, turn, &now())?;
+    let at = now();
+    control::interrupt_run(&tx, thread, turn, &at)?;
+    // Node cancels a queued turn, which leaves no Stop in the transcript.
+    if !queued {
+        control::request_interrupt(&tx, thread, turn, Some("Its workflow run was cancelled"), &at)?;
+    }
     tx.commit()?;
     publish_projection(thread);
     worker::notify();

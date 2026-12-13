@@ -20,6 +20,8 @@ pub(crate) const IMAGE_ID: &str = concat!(
 );
 const BIN: &str = if cfg!(windows) { "appz-code.exe" } else { "appz-code" };
 const LAUNCHER: &str = if cfg!(windows) { "appz-code.cmd" } else { "appz-code" };
+/// The web app the server reads from beside its executable.
+const CLIENT: &str = "client";
 fn metadata(p: &Path) -> Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(p) {
         Ok(m) => Ok(Some(m)),
@@ -75,6 +77,65 @@ fn real_image(path: &Path, version: &str) -> Result<bool> {
     };
     let id = format!("T3CODE-STANDALONE-RUST/1/v{version}/END");
     Ok(prefix && regex::bytes::Regex::new(&regex::escape(&id))?.is_match(&bytes))
+}
+fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    fs::create_dir(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+/// cmd reads a batch file in the console's code page, so only plain ASCII survives it. A user
+/// folder outside that is left out by writing the target relative to the launcher (`%~dp0`).
+#[cfg(windows)]
+const LAUNCHER_HEAD: &str = "@echo off\r\nsetlocal DisableDelayedExpansion\r\n";
+// cmd reads a batch file line by line, and uninstall and update delete or rewrite this one while
+// it runs. `(goto)` leaves the batch file first, so there is nothing left to read afterwards.
+#[cfg(windows)]
+const LAUNCHER_LEAVE: &str = "(goto) 2>nul & ";
+#[cfg(windows)]
+fn batch_path(launcher_dir: &Path, target: &Path) -> Option<String> {
+    let safe = |path: &&str| path.is_ascii() && !path.contains(['%', '"', '\n', '\r']);
+    if let Some(path) = target.to_str().filter(safe) {
+        return Some(path.to_owned());
+    }
+    let shared = launcher_dir
+        .components()
+        .zip(target.components())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if shared == 0 {
+        return None;
+    }
+    let mut relative = PathBuf::new();
+    for _ in launcher_dir.components().skip(shared) {
+        relative.push("..");
+    }
+    relative.extend(target.components().skip(shared));
+    relative.to_str().filter(safe).map(|path| format!("%~dp0{path}"))
+}
+/// The executable a launcher written by `batch_path` starts.
+#[cfg(windows)]
+fn launcher_target(launcher_dir: &Path, written: &str) -> PathBuf {
+    let Some(relative) = written.strip_prefix("%~dp0") else {
+        return PathBuf::from(written);
+    };
+    let mut path = launcher_dir.to_owned();
+    for part in Path::new(relative).components() {
+        match part {
+            std::path::Component::ParentDir => {
+                path.pop();
+            }
+            part => path.push(part),
+        }
+    }
+    path
 }
 struct Layout {
     base: PathBuf,
@@ -146,13 +207,15 @@ impl Layout {
                 return Ok(None);
             }
             let text = fs::read_to_string(link).unwrap_or_default();
+            // 0.1.13 wrote the program call without `LAUNCHER_LEAVE`.
             let Some(p) = text
-                .strip_prefix("@echo off\r\nsetlocal DisableDelayedExpansion\r\n\"")
-                .and_then(|s| s.strip_suffix("\" %*\r\n"))
+                .strip_prefix(LAUNCHER_HEAD)
+                .map(|s| s.strip_prefix(LAUNCHER_LEAVE).unwrap_or(s))
+                .and_then(|s| s.strip_prefix('"')?.strip_suffix("\" %*\r\n"))
             else {
                 return Ok(None);
             };
-            PathBuf::from(p)
+            launcher_target(link.parent().unwrap(), p)
         };
         let Some(v) = target
             .parent()
@@ -202,7 +265,7 @@ impl Layout {
         let existing = metadata(link)?.is_some();
         if existing && self.target(link)?.is_none() {
             return Err(format!(
-                "Another t3 is already at {}. Remove it, then run this again.",
+                "Another appz-code is already at {}. Remove it, then run this again.",
                 link.display()
             )
             .into());
@@ -223,15 +286,10 @@ impl Layout {
         }
         #[cfg(windows)]
         {
-            let s = target.to_str().ok_or("Unsupported launcher target")?;
-            if !s.is_ascii() || s.contains(['%', '"', '\n', '\r']) {
-                return Err("This path cannot be represented safely in a Windows launcher.".into());
-            }
+            let s = batch_path(parent, target)
+                .ok_or("This path cannot be represented safely in a Windows launcher.")?;
             let mut tmp = NamedTempFile::new_in(parent)?;
-            write!(
-                tmp,
-                "@echo off\r\nsetlocal DisableDelayedExpansion\r\n\"{s}\" %*\r\n"
-            )?;
+            write!(tmp, "{LAUNCHER_HEAD}{LAUNCHER_LEAVE}\"{s}\" %*\r\n")?;
             if existing {
                 tmp.persist(link)?;
             } else {
@@ -254,13 +312,20 @@ impl Layout {
             fs::copy(env::current_exe()?, temp.path())?;
             release::persist_durably(temp.into_temp_path(), &target)?;
         }
+        let source = fs::canonicalize(env::current_exe()?)?.with_file_name(CLIENT);
+        let client = target.with_file_name(CLIENT);
+        if source.is_dir() && metadata(&client)?.is_none() {
+            let staged = tempfile::tempdir_in(target.parent().unwrap())?;
+            copy_tree(&source, &staged.path().join(CLIENT))?;
+            fs::rename(staged.path().join(CLIENT), &client)?;
+        }
         Ok(target)
     }
     fn install(&self) -> Result<()> {
         let link = self.bin.join(LAUNCHER);
         if metadata(&link)?.is_some() && self.target(&link)?.is_none() {
             return Err(format!(
-                "Another t3 is already at {}. Remove it, then run this again.",
+                "Another appz-code is already at {}. Remove it, then run this again.",
                 link.display()
             )
             .into());
@@ -268,7 +333,7 @@ impl Layout {
         let target = self.pin_current()?;
         self.record(&link)?;
         self.link(&link, &target)?;
-        println!("Installed t3 {VERSION} at {}.", link.display());
+        println!("Installed appz-code {VERSION} at {}.", link.display());
         Ok(())
     }
     fn uninstall(&self, yes: bool) -> Result<()> {
@@ -299,11 +364,11 @@ impl Layout {
             }
         }
         if !service && links.is_empty() && images.is_empty() {
-            println!("No standalone t3 installation was found.");
+            println!("No standalone appz-code installation was found.");
             return Ok(());
         }
         println!(
-            "Uninstall t3 from {}. Projects, threads, and settings will be kept.",
+            "Uninstall appz-code from {}. Projects, threads, and settings will be kept.",
             self.base.display()
         );
         if !yes && !confirm("Remove this installation?")? {
@@ -320,6 +385,11 @@ impl Layout {
         }
         for (p, v) in images {
             if real_image(&p, &v)? {
+                let client = p.with_file_name(CLIENT);
+                check_dir(&client)?;
+                if client.is_dir() {
+                    fs::remove_dir_all(&client)?;
+                }
                 remove_image(&p)?;
                 let _ = fs::remove_dir(p.parent().unwrap());
             }
@@ -493,7 +563,7 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
             && !layout.runtime.exists()
             && !crate::service_cli::owned_for_lifecycle(&layout.base)?
         {
-            println!("No standalone t3 installation was found.");
+            println!("No standalone appz-code installation was found.");
             return Ok(());
         }
         let _lock = layout.lock()?;

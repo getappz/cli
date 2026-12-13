@@ -1,6 +1,7 @@
 //! What the ACP turns of Kiro and fx (`kiro.rs`, `fx.rs`) share: the prompt, the session
 //! updates a prompt streams, and how the agent's own permission requests are answered.
 mod items;
+pub(in super::super) use items::display_text;
 
 use super::super::{Event, Turn};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -256,6 +257,7 @@ mod tests {
         let mut events = Vec::new();
         let mut emit = |event: &Event| {
             events.push(match event {
+                Event::Model(model) => serde_json::json!({"model":model}),
                 Event::Request { .. } | Event::SteerFinished { .. } => unreachable!("Only Codex app-server emits runtime requests"),
                 Event::Started(_) => json!("started"),
                 Event::AssistantText(text) | Event::AssistantOutput { text, .. } => json!({"text":text}),

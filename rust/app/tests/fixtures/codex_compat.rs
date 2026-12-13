@@ -44,6 +44,14 @@ pub fn run(args: &[String]) {
                     {"id":"older","status":"completed","items":[]},turn]}}}));
             }
             Some("turn/start") => {
+                if params["input"][0]["text"] == "fixture rerouted" {
+                    println!("{}", json!({"id":id,"result":{"turn":{"id":TURN}}}));
+                    notification("turn/started", &session, json!({"turn":{"id":TURN}}));
+                    notification("model/rerouted", &session,
+                        json!({"turnId":TURN,"fromModel":"gpt-5","toModel":"gpt-5.4-mini","reason":"highRiskCyberActivity"}));
+                    notification("turn/completed", &session, json!({"turn":{"id":TURN,"status":"completed"}}));
+                    continue;
+                }
                 if params["input"][0]["text"] == "fixture missing completion" {
                     missing_completion = true;
                     println!("{}", json!({"id":id,"result":{"turn":{"id":TURN}}}));
@@ -179,6 +187,16 @@ pub fn run(args: &[String]) {
                         );
                     }
                 });
+            }
+            Some("thread/compact/start") => {
+                assert_eq!(params["threadId"], session);
+                if std::path::Path::new("reject-compaction").exists() {
+                    println!("{}", json!({"id":id,"error":{"code":-32603,"message":"fixture rejected compaction"}}));
+                    continue;
+                }
+                println!("{}", json!({"id":id,"result":{}}));
+                notification("turn/started", &session, json!({"turn":{"id":TURN}}));
+                notification("turn/completed", &session, json!({"turn":{"id":TURN,"status":"completed"}}));
             }
             Some("thread/unsubscribe") => {
                 println!("{}", json!({"id":id,"result":{"status":"unsubscribed"}}));

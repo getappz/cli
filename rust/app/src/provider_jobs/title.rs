@@ -1,3 +1,5 @@
+pub(super) mod regeneration;
+
 use super::*;
 use crate::provider_run::title_launch as launch;
 use std::{
@@ -43,13 +45,12 @@ pub(super) fn run(dir: &Path, tid: &str, rid: &str, stop: &AtomicBool) -> Result
     let Some((seed, project, project_title, cwd, raw)) = row else {
         return Ok(());
     };
+    let message: Value = serde_json::from_str(&raw)?;
     let generated = generate(
         dir,
-        tid,
         &project,
-        &project_title,
         Path::new(&cwd),
-        &serde_json::from_str(&raw)?,
+        &|instructions| initial_prompt(dir, tid, &project_title, instructions, &message),
         stop,
     );
     let generated = generated.map_err(|error| error.to_string());
@@ -109,34 +110,14 @@ fn finish(
     Ok(true)
 }
 
-fn generate(
+/// The first title's prompt and images, from the message that started the thread.
+fn initial_prompt(
     dir: &Path,
     tid: &str,
-    project: &str,
     project_title: &str,
-    cwd: &Path,
+    instructions: &str,
     message: &Value,
-    stop: &AtomicBool,
-) -> Result<String> {
-    if crate::policy_cli::installed_policy()?.is_some() {
-        return Err("Managed title generation is unavailable".into());
-    }
-    let config = settings(dir)?;
-    let overrides = &config["projectSettingsOverrides"][project];
-    let defaults: Value = serde_json::from_str(include_str!("../policy/defaults.json"))?;
-    let (selection, driver, launch) = select_provider(dir, &config, overrides, &defaults)?;
-    let selection = &selection;
-    let instance = selection["instanceId"]
-        .as_str()
-        .ok_or("Missing title provider")?;
-    // Text generation waits for an update of the instance's installation, as in Node.
-    let _running = crate::provider_status::update::enter(instance);
-    let model = selection["model"].as_str().ok_or("Missing title model")?;
-    let effort = model_option(selection, "reasoningEffort").unwrap_or("low");
-    let instructions = overrides["threadTitleInstructions"]
-        .as_str()
-        .or_else(|| config["threadTitleInstructions"].as_str())
-        .unwrap_or("");
+) -> Result<(String, Vec<PathBuf>)> {
     let attachments = message["attachments"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
@@ -152,9 +133,97 @@ Title instructions: {instructions}
 User request:
 {text}"
     );
+    Ok((prompt, images))
+}
+
+/// Builds the prompt and its images from the title instructions.
+type Prompt<'a> = &'a dyn Fn(&str) -> Result<(String, Vec<PathBuf>)>;
+
+fn generate(
+    dir: &Path,
+    project: &str,
+    cwd: &Path,
+    request: Prompt,
+    stop: &AtomicBool,
+) -> Result<String> {
+    parse_title(&generate_json(
+        dir, project, cwd, request, SCHEMA, false, stop,
+    )?)
+}
+
+/// Asks the source control writer for a JSON object matching `schema`.
+pub(crate) fn write_source_control_text(
+    dir: &Path,
+    project: &str,
+    cwd: &Path,
+    prompt: &str,
+    schema: &str,
+) -> Result<Value> {
+    let request = |_: &str| Ok((prompt.to_owned(), Vec::new()));
+    let stop = AtomicBool::new(false);
+    generate_json(dir, project, cwd, &request, schema, true, &stop)
+}
+
+/// Asks the text generation model for a JSON object matching `schema`. `writer` prefers the
+/// source control writer's model, and takes only the CLIs that enforce a schema.
+fn generate_json(
+    dir: &Path,
+    project: &str,
+    cwd: &Path,
+    request: Prompt,
+    schema: &str,
+    writer: bool,
+    stop: &AtomicBool,
+) -> Result<Value> {
+    if crate::policy_cli::installed_policy()?.is_some() {
+        return Err("Managed title generation is unavailable".into());
+    }
+    let config = settings(dir)?;
+    let overrides = &config["projectSettingsOverrides"][project];
+    let defaults: Value = serde_json::from_str(include_str!("../policy/defaults.json"))?;
+    let chosen = writer
+        .then(|| {
+            Some(&overrides["sourceControlWriterModelSelection"])
+                .filter(|selection| !selection.is_null())
+                .unwrap_or(&config["sourceControlWriterModelSelection"])
+        })
+        .filter(|selection| !selection.is_null());
+    // An unusable writer leaves the text generation model in charge.
+    let written = chosen.and_then(|chosen| {
+        let mut config = config.clone();
+        config["textGenerationModelSelection"] = chosen.clone();
+        let mut overrides = overrides.clone();
+        if overrides.is_object() {
+            overrides["textGenerationModelSelection"] = chosen.clone();
+        }
+        select_provider(dir, &config, &overrides, &defaults)
+            .ok()
+            .filter(|(selection, ..)| selection == chosen)
+    });
+    let (selection, driver, launch) = match written {
+        Some(written) => written,
+        None => select_provider(dir, &config, overrides, &defaults)?,
+    };
+    if writer && !matches!(driver, "codex" | "claudeAgent") {
+        return Err("This server writes commit messages with Codex or Claude only".into());
+    }
+    let limit = Duration::from_secs(if writer { 180 } else { 60 });
+    let selection = &selection;
+    let instance = selection["instanceId"]
+        .as_str()
+        .ok_or("Missing title provider")?;
+    // Text generation waits for an update of the instance's installation, as in Node.
+    let _running = crate::provider_status::update::enter(instance);
+    let model = selection["model"].as_str().ok_or("Missing title model")?;
+    let effort = model_option(selection, "reasoningEffort").unwrap_or("low");
+    let instructions = overrides["threadTitleInstructions"]
+        .as_str()
+        .or_else(|| config["threadTitleInstructions"].as_str())
+        .unwrap_or("");
+    let (prompt, images) = request(instructions)?;
     let command = || launch.command();
     if driver == "opencode" {
-        return parse_title(&provider_run::opencode_title::generate(
+        return Ok(provider_run::opencode_title::generate(
             command(),
             cwd,
             &launch.config,
@@ -165,7 +234,7 @@ User request:
         )?);
     }
     if driver == "muse" {
-        return parse_title(&provider_run::muse_title::generate(
+        return Ok(provider_run::muse_title::generate(
             command(),
             model,
             effort,
@@ -183,20 +252,20 @@ User request:
             &prompt,
             stop,
         )?;
-        return parse_title(&json);
+        return Ok(json);
     }
     if driver == "antigravity" {
         let json = provider_run::antigravity::generate_title(
             dir, instance, &launch, selection, model, &prompt, stop,
         )?;
-        return parse_title(&json);
+        return Ok(json);
     }
     let temp = tempfile::tempdir()?;
-    let schema = temp.path().join("schema.json");
+    let schema_file = temp.path().join("schema.json");
     let input = temp.path().join("prompt");
     let output = temp.path().join("title.json");
     let listed = temp.path().join("mcp.json");
-    fs::write(&schema, SCHEMA)?;
+    fs::write(&schema_file, schema)?;
     if driver == "claudeAgent" && !images.is_empty() {
         fs::write(
             &input,
@@ -219,7 +288,7 @@ User request:
         exec.args([
             "--print",
             "--json-schema",
-            SCHEMA,
+            schema,
             "--tools",
             "",
             "--strict-mcp-config",
@@ -251,7 +320,7 @@ User request:
             exec.stdin(fs::File::open(input)?)
                 .stdout(fs::File::create(&output)?),
             stop,
-            Duration::from_secs(60),
+            limit,
         )?;
         let stdout = read(&output)?;
         let envelope: Value = serde_json::from_str(
@@ -259,12 +328,12 @@ User request:
                 .trim()
                 .lines()
                 .last()
-                .ok_or("Claude returned no title")?,
+                .ok_or("Claude returned no text")?,
         )?;
         if envelope["is_error"] == true {
-            return Err("Claude title generation failed".into());
+            return Err("Claude text generation failed".into());
         }
-        return parse_title(&envelope["structured_output"]);
+        return Ok(envelope["structured_output"].clone());
     }
     const DISABLE_EXTENSIONS: &[&str] = &[
         "-c",
@@ -319,7 +388,7 @@ User request:
             &format!(r#"model_reasoning_effort="{effort}""#),
         ])
         .arg("--output-schema")
-        .arg(schema)
+        .arg(schema_file)
         .arg("--output-last-message")
         .arg(&output);
     for image in images {
@@ -328,9 +397,9 @@ User request:
     wait(
         exec.arg("-").stdin(fs::File::open(input)?),
         stop,
-        Duration::from_secs(60),
+        limit,
     )?;
-    parse_title(&serde_json::from_str(&read(&output)?)?)
+    Ok(serde_json::from_str(&read(&output)?)?)
 }
 
 fn select_provider(
@@ -491,17 +560,47 @@ fn structured_prompt(prompt: &str) -> String {
     )
 }
 
+/// Node's `sanitizeThreadTitle`.
 fn parse_title(payload: &Value) -> Result<String> {
-    payload["title"]
+    let raw = payload["title"]
         .as_str()
-        .map(str::trim)
-        .filter(|title| {
-            !title.is_empty()
-                && title.chars().count() <= 120
-                && !title.chars().any(char::is_control)
+        .ok_or("The provider returned an invalid thread title")?;
+    // Unwrap a JSON-formatted title before truncation can cut off the closing brace.
+    let decoded: Option<Value> = serde_json::from_str(raw.trim()).ok();
+    let raw = decoded
+        .as_ref()
+        .and_then(|value| value["title"].as_str())
+        .unwrap_or(raw);
+    let mut line = raw.trim().split('\n').next().unwrap_or("").trim();
+    for quote in ['\'', '"', '`'] {
+        if let Some(inner) = line
+            .strip_prefix(quote)
+            .and_then(|rest| rest.strip_suffix(quote))
+            .filter(|inner| !inner.contains(quote))
+        {
+            line = inner;
+            break;
+        }
+    }
+    let title = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.is_empty() {
+        return Ok("New thread".into());
+    }
+    if title.to_lowercase() == "title" {
+        return Err("The model returned the placeholder title \"title\".".into());
+    }
+    if title.encode_utf16().count() <= 120 {
+        return Ok(title);
+    }
+    let mut used = 0;
+    let head: String = title
+        .chars()
+        .take_while(|character| {
+            used += character.len_utf16();
+            used <= 117
         })
-        .map(str::to_owned)
-        .ok_or_else(|| "The provider returned an invalid thread title".into())
+        .collect();
+    Ok(format!("{}...", head.trim_end()))
 }
 
 fn read(path: &Path) -> Result<String> {

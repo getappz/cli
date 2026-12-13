@@ -1,5 +1,5 @@
 //! `projects.ensureScratch`, `projects.createNew` and `projects.createFromThread`: projects
-//! in folders under the T3 home. A thread's own folder inside scratch is not made here.
+//! in folders under the T3 home, and the folder each new "No project" thread gets in scratch.
 
 use super::git_vcs::git_cmd;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -16,6 +16,7 @@ const ICON_BACKGROUNDS: [&str; 15] = [
 ];
 const NO_SCRATCH_PROJECT: &str = "Failed to create the project for threads without a project.";
 const NO_FOLDER: &str = "Failed to create the project folder.";
+const NO_THREAD_FOLDER: &str = "Failed to create the folder for threads without a project.";
 const NOT_OWN_FOLDER: &str = "Only a No project thread with its own folder can become a project.";
 
 /// The folder of the built-in "No project" project.
@@ -68,10 +69,9 @@ fn usable_scratch_root(dir: &Path) -> Result<PathBuf, String> {
     Ok(root)
 }
 
-fn ensure_scratch(dir: &Path) -> Result<Value, String> {
+pub(super) fn ensure_scratch(dir: &Path) -> Result<Value, String> {
     let root = usable_scratch_root(dir)?;
-    fs::create_dir_all(&root)
-        .map_err(|_| "Failed to create the folder for threads without a project.")?;
+    fs::create_dir_all(&root).map_err(|_| NO_THREAD_FOLDER)?;
     if let Some(id) = project_at(dir, &root)? {
         return Ok(json!({"projectId":id}));
     }
@@ -91,10 +91,60 @@ fn ensure_scratch(dir: &Path) -> Result<Value, String> {
     Ok(json!({"projectId":id}))
 }
 
-/// Node's `newProjectFolderName`.
-fn folder_name(name: &str) -> String {
-    let folded: String = name
-        .chars()
+/// Whether a project rooted at `root` is "No project", in a T3 home that allows its folders.
+pub(crate) fn is_scratch_project(dir: &Path, root: &Path) -> bool {
+    scratch_root(dir).is_some_and(|scratch| same_folder(root, &scratch))
+        && usable_scratch_root(dir).is_ok()
+}
+
+/// Node's `folderForThread`: claims a folder of its own for a new "No project" thread, named by
+/// the date, the first words of its opening text and the end of its id.
+pub(crate) fn claim_thread_folder(
+    root: &Path,
+    thread: &str,
+    text: &str,
+    date: &str,
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(root).map_err(|_| NO_THREAD_FOLDER)?;
+    let folded = fold_latin(text).to_lowercase();
+    let mut words = slug_words(&folded).take(5).collect::<Vec<_>>().join("-");
+    words.truncate(48);
+    let words = words.trim_end_matches('-');
+    let thread = thread.to_lowercase();
+    let id: String = slug_words(&thread).collect();
+    let name = |id: &str| {
+        let parts = [date, words, id];
+        parts
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("-")
+    };
+    let full = name(&id);
+    let short = name(&id[id.len().saturating_sub(8)..]);
+    let random =
+        std::iter::repeat_with(|| format!("{full}-{}", &uuid::Uuid::new_v4().to_string()[..8]));
+    for candidate in [short, full.clone()].into_iter().chain(random) {
+        let folder = root.join(candidate);
+        // Creating without parents claims the name; a taken one moves on.
+        match fs::create_dir(&folder) {
+            Ok(()) => return Ok(folder),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => break,
+        }
+    }
+    Err(NO_THREAD_FOLDER.into())
+}
+
+/// The runs of ASCII letters and digits in lowercased text.
+fn slug_words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_ascii_lowercase() && !c.is_ascii_digit())
+        .filter(|word| !word.is_empty())
+}
+
+/// Node's `foldLatinDiacritics`.
+fn fold_latin(text: &str) -> String {
+    text.chars()
         // Latin letters that decomposition leaves whole.
         .map(|letter| match letter {
             'Ŀ' => "L".into(),
@@ -127,13 +177,13 @@ fn folder_name(name: &str) -> String {
         .collect::<String>()
         .nfkd()
         .filter(|mark| !('\u{300}'..='\u{36f}').contains(mark))
-        .collect::<String>()
-        .to_lowercase();
-    let mut slug = folded
-        .split(|c: char| !c.is_ascii_lowercase() && !c.is_ascii_digit())
-        .filter(|word| !word.is_empty())
-        .collect::<Vec<_>>()
-        .join("-");
+        .collect()
+}
+
+/// Node's `newProjectFolderName`.
+fn folder_name(name: &str) -> String {
+    let folded = fold_latin(name).to_lowercase();
+    let mut slug = slug_words(&folded).collect::<Vec<_>>().join("-");
     slug.truncate(64);
     let slug = slug.trim_end_matches('-');
     let reserved = matches!(slug, "con" | "prn" | "aux" | "nul")
@@ -426,7 +476,7 @@ pub(crate) fn handle(dir: &Path, tag: &str, payload: &Value) -> Result<Value, St
 
 #[cfg(test)]
 mod tests {
-    use super::{folder_key, folder_name};
+    use super::{claim_thread_folder, folder_key, folder_name};
 
     #[test]
     fn folder_keys_match_node() {
@@ -434,6 +484,28 @@ mod tests {
         assert_eq!(folder_key("/work/app/"), "/work/app");
         assert_ne!(folder_key("/work/App"), folder_key("/work/app"));
         assert_eq!(folder_key("/"), "/");
+    }
+
+    #[test]
+    fn a_thread_folder_is_named_as_node_names_it() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("scratch");
+        let claim = |thread, text| {
+            let folder = claim_thread_folder(&root, thread, text, "2026-01-02").unwrap();
+            assert!(folder.is_dir());
+            folder.file_name().unwrap().to_string_lossy().into_owned()
+        };
+        let text = "Fix the \u{141}ogin page, please: and then";
+        assert_eq!(
+            claim("one-same-suffix", text),
+            "2026-01-02-fix-the-login-page-please-mesuffix"
+        );
+        // The short id is taken, so the whole one is used.
+        assert_eq!(
+            claim("two-same-suffix", text),
+            "2026-01-02-fix-the-login-page-please-twosamesuffix"
+        );
+        assert_eq!(claim("wordless-thread", "!!!"), "2026-01-02-ssthread");
     }
 
     #[test]

@@ -275,7 +275,22 @@ async fn exit_node_hint() -> Option<String> {
     ))
 }
 
+fn ingress_hostname(config: &Value) -> Option<String> {
+    config["config"]["ingress"].as_array()?.iter().find_map(|rule| {
+        rule["hostname"].as_str().filter(|name| !name.is_empty()).map(str::to_owned)
+    })
+}
+
 impl ConnectorState {
+    /// The public hostname the running connector serves, as Node's `inspectConnector` reads it.
+    pub(crate) async fn hostname(&self) -> Option<String> {
+        let address = self.facts.lock().unwrap().as_ref()?.metrics?;
+        let config = tokio::task::spawn_blocking(move || metrics(address, "config"))
+            .await
+            .ok()??;
+        ingress_hostname(&config)
+    }
+
     pub(super) fn started(&self, facts: ConnectorFacts) -> RunningConnector<'_> {
         *self.facts.lock().unwrap() = Some(facts);
         RunningConnector(self)
@@ -314,17 +329,7 @@ impl ConnectorState {
                 .ok()
                 .flatten()
                 .and_then(|value| value["readyConnections"].as_i64());
-            let hostname = config.ok().flatten().and_then(|value| {
-                value["config"]["ingress"]
-                    .as_array()?
-                    .iter()
-                    .find_map(|rule| {
-                        rule["hostname"]
-                            .as_str()
-                            .filter(|name| !name.is_empty())
-                            .map(str::to_owned)
-                    })
-            });
+            let hostname = config.ok().flatten().and_then(|value| ingress_hostname(&value));
             let endpoint = match hostname {
                 Some(hostname) if ready != Some(0) => {
                     tokio::task::spawn_blocking(move || probe(&hostname))

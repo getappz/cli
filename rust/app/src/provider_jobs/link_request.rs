@@ -304,7 +304,7 @@ fn record(tx: &Transaction, dir: &Path, ask: &Value, outcome: &Value, wake: bool
 
 /// Queues `text` behind the thread's active run as a server notification, as Node's
 /// `message.dispatch` with `queue_after_active` and a `notification` does.
-fn queue_wake(
+pub(super) fn queue_wake(
     tx: &Transaction, dir: &Path, thread: &str, command: &str, message: &str, text: &str, notification: &Value,
 ) -> Result<()> {
     let args = json!({"threadId":thread,"message":text,"mode":"queue"});
@@ -316,7 +316,7 @@ fn queue_wake(
     };
     let mut claimed = ClaimedAttachments::default();
     let scopes = ["orchestration:operate".to_owned()];
-    submit_tx(tx, dir, "t3_thread_send", &args, &scopes, "full-access", Some(&browser), &mut claimed, None, None, &|| true)?;
+    submit_tx(tx, dir, "t3_thread_send", &args, &scopes, "full-access", false, Some(&browser), &mut claimed, None, None, &|| true)?;
     let raw: String = tx.query_row(
         "SELECT payload_json FROM orchestration_v2_projection_messages WHERE message_id=?1",
         [message],

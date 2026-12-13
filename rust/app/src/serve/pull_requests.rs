@@ -8,6 +8,11 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod breakdown;
+pub(crate) mod create;
+pub(crate) mod snapshots;
+pub(crate) mod stack;
+
 const TOKEN_TTL: Duration = Duration::from_secs(300);
 const READ_CACHE_TTL: Duration = Duration::from_secs(15);
 
@@ -222,10 +227,13 @@ pub(super) fn github_token(dir: &Path, host: &str) -> Result<String, Value> {
             }
         }
     }
-    let env_keys: &[&str] = if host == "github.com" {
+    // As in Node, the enterprise token goes to GH_HOST only, so a remote URL cannot draw it out.
+    let env_keys: &[&str] = if host == "github.com" || host.ends_with(".ghe.com") {
         &["GH_TOKEN", "GITHUB_TOKEN"]
-    } else {
+    } else if std::env::var("GH_HOST").is_ok_and(|named| named.trim().eq_ignore_ascii_case(host)) {
         &["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]
+    } else {
+        &[]
     };
     for key in env_keys {
         if let Ok(val) = std::env::var(key) {
@@ -321,8 +329,19 @@ pub(super) fn github_token(dir: &Path, host: &str) -> Result<String, Value> {
     }
 }
 
+/// Tests stand in a local forge. Only a loopback address is honored, so a credential cannot be
+/// sent anywhere else.
+fn local_forge() -> Option<String> {
+    let base = std::env::var("T3CODE_GITHUB_API_BASE_URL").ok()?;
+    let url = url::Url::parse(&base).ok()?;
+    (url.host_str() == Some("127.0.0.1") && url.username().is_empty())
+        .then(|| base.trim_end_matches('/').to_owned())
+}
+
 fn graphql_endpoint(host: &str) -> String {
-    if host == "github.com" {
+    if let Some(base) = local_forge() {
+        format!("{base}/graphql")
+    } else if host == "github.com" {
         "https://api.github.com/graphql".to_owned()
     } else {
         format!("https://{host}/api/graphql")
@@ -330,7 +349,9 @@ fn graphql_endpoint(host: &str) -> String {
 }
 
 pub(super) fn rest_endpoint(host: &str, path: &str) -> String {
-    if host == "github.com" {
+    if let Some(base) = local_forge() {
+        format!("{base}{path}")
+    } else if host == "github.com" {
         format!("https://api.github.com{path}")
     } else {
         format!("https://{host}/api/v3{path}")
@@ -694,7 +715,7 @@ fn forget_reads(reference: Option<&Value>) {
             reference["number"].as_u64() != Some(*number) || !repository.eq_ignore_ascii_case(wanted)
         })
     };
-    for cache in [detail_cache(), activity_cache()] {
+    for cache in [detail_cache(), activity_cache(), breakdown::cache()] {
         if let Ok(mut held) = cache.lock() {
             held.retain(|key, _| kept(key));
         }
@@ -733,12 +754,15 @@ fn dispatch(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Value> {
             }
             Ok(Value::Null)
         }
-        "pullRequests.reportState" => Ok(Value::Null),
-        "pullRequests.changeBreakdown" => Ok(Value::Null),
-        "pullRequests.stack" => Ok(Value::Null),
+        "pullRequests.reportState" => report_state(dir, payload),
+        "pullRequests.changeBreakdown" => breakdown::change_breakdown(dir, payload),
+        "pullRequests.stack" => stack::stack(dir, payload),
         "pullRequests.filesViewed" => files_viewed(dir, payload),
         "pullRequests.setFilesViewed" => set_files_viewed(dir, payload),
-        "pullRequests.reviewGuide" => Ok(Value::Null),
+        "pullRequests.reviewGuide" => super::pull_request_review_guide::get(dir, payload),
+        "pullRequests.generateReviewGuide" => {
+            super::pull_request_review_guide::generate(dir, payload).map(|(result, _)| result)
+        }
         "pullRequests.detail" => detail(dir, payload),
         "pullRequests.diffFileContents" => diff_file_contents(dir, payload),
         "pullRequests.threadComments" => thread_comments(dir, payload),
@@ -749,7 +773,7 @@ fn dispatch(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Value> {
         "pullRequests.list" => pull_request_inbox::list(dir, payload),
         "pullRequests.listStats" => pull_request_inbox::stats(dir, payload),
         "pullRequests.filterOptions" => pull_request_options::filter_options(dir, payload),
-        "pullRequests.routing" => Ok(json!({ "routes": [] })),
+        "pullRequests.routing" => routing(dir, payload),
         "pullRequests.routingIdentity" => routing_identity(dir, payload),
         "pullRequests.comment" => comment(dir, payload),
         "pullRequests.updateComment" => update_comment(dir, payload),
@@ -765,6 +789,18 @@ fn dispatch(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Value> {
         "pullRequests.setLabels" => set_labels(dir, payload),
         _ => Err(operation_error(tag, "Pull request operation not supported")),
     }
+}
+
+fn report_state(dir: &Path, payload: &Value) -> Result<Value, Value> {
+    let reference = &payload["reference"];
+    let project = require_project(dir, reference)?;
+    let number = reference["number"].as_u64().unwrap_or(0);
+    crate::provider_jobs::pull_request_sync::report(
+        crate::forge_urls::normalize(&project.host, &project.repository, number, None),
+        &payload["state"],
+        &payload["isDraft"],
+    );
+    Ok(Value::Null)
 }
 
 fn detail(dir: &Path, payload: &Value) -> Result<Value, Value> {
@@ -892,6 +928,11 @@ fn detail(dir: &Path, payload: &Value) -> Result<Value, Value> {
     if !viewer.is_empty() {
         out["viewer"] = json!(viewer);
     }
+    crate::provider_jobs::pull_request_sync::observed(
+        crate::forge_urls::normalize(&project.host, &project.repository, number, None),
+        &out["state"],
+        &out["isDraft"],
+    );
     if let Ok(mut guard) = detail_cache().lock() {
         if guard.len() >= 128 {
             guard.clear();
@@ -1148,6 +1189,18 @@ fn routing_identity(dir: &Path, payload: &Value) -> Result<Value, Value> {
         "provider": "github",
         "viewer": viewer,
     }))
+}
+
+fn routing(dir: &Path, payload: &Value) -> Result<Value, Value> {
+    let project = require_project(dir, payload)?;
+    let mut route = routing_identity(dir, &json!({ "host": project.host }))?;
+    let blank = |key: &str| route[key].as_str().is_none_or(|value| value.trim().is_empty());
+    if blank("viewer") || blank("accountId") {
+        return Err(operation_error("routeIdentity", "The signed-in account could not be verified."));
+    }
+    route["projectTitle"] = json!(project.title);
+    route["workspaceRoot"] = json!(project.workspace_root);
+    Ok(route)
 }
 
 fn comment(dir: &Path, payload: &Value) -> Result<Value, Value> {
@@ -1679,5 +1732,14 @@ mod tests {
         assert!(!held(1) && held(2));
         handle(Path::new("."), "pullRequests.invalidate", &json!({"filesViewedOnly":true})).unwrap();
         assert!(held(2));
+    }
+
+    #[test]
+    fn routing_resolves_the_project_before_it_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let reference = json!({"projectId":"missing","repository":"o/r","number":1});
+        let error = handle(dir.path(), "pullRequests.routing", &reference).unwrap_err();
+        assert_eq!(error["_tag"], "PullRequestOperationError");
+        assert_eq!(error["operation"], "resolveRepository");
     }
 }

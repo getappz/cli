@@ -1,6 +1,8 @@
 //! MCP `t3_mcp_servers_read` and `t3_mcp_server_update`, as Node's
 //! `apps/server/src/mcp/toolkits/environment` serves them. Sensitive values live in the secret
 //! store under Node's `mcpServerSecretName`, never in settings.json.
+pub(crate) mod settings;
+
 use super::access::{Failure, unavailable};
 use crate::serve::rpc_config::{edit_settings_with_secrets, effective_saved_settings};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -16,7 +18,7 @@ fn invalid(message: &str) -> Failure {
 }
 
 /// Where a server lives: `None` for the environment, or one project's overrides.
-fn secret_name(project: Option<&str>, server: &str, kind: &str, variable: &str) -> String {
+pub(crate) fn secret_name(project: Option<&str>, server: &str, kind: &str, variable: &str) -> String {
     let encode = |value: &str| URL_SAFE_NO_PAD.encode(value);
     let owner = project.map_or("env".into(), |id| format!("project-{}", encode(id)));
     format!("mcp-{owner}-{}-{kind}-{}", encode(server), encode(variable))
@@ -132,6 +134,19 @@ fn require_project(dir: &Path, id: &str) -> Result<(), Failure> {
     .ok_or_else(|| invalid("The project was not found."))
 }
 
+fn thread_project(dir: &Path, thread: &str) -> Result<Option<String>, Failure> {
+    Connection::open_with_flags(dir.join("statev2.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .and_then(|db| {
+            db.query_row(
+                "SELECT project_id FROM orchestration_v2_projection_threads WHERE thread_id=?1",
+                [thread],
+                |row| row.get(0),
+            )
+            .optional()
+        })
+        .map_err(|_| unavailable())
+}
+
 fn project_arg(args: &Value) -> Result<Option<&str>, Failure> {
     match args.get("projectId") {
         None | Some(Value::Null) => Ok(None),
@@ -159,9 +174,13 @@ fn trimmed(value: &Value) -> Option<String> {
         .map(Into::into)
 }
 
-/// `name` as Node's `McpServerName` decodes it.
 fn server_name(args: &Value) -> Option<String> {
-    let name = trimmed(&args["name"])?;
+    valid_name(args["name"].as_str()?)
+}
+
+/// `name` as Node's `McpServerName` decodes it.
+fn valid_name(name: &str) -> Option<String> {
+    let name = name.trim().to_owned();
     let mut chars = name.chars();
     (name.len() <= 48
         && chars.next().is_some_and(|c| c.is_ascii_lowercase())
@@ -229,6 +248,8 @@ fn server_config(
     existing: Option<&Value>,
     project: Option<&str>,
     name: &str,
+    // The calling thread's project, whose saved secrets a `secretRef` may spend.
+    caller: Option<&str>,
 ) -> Result<Value, Failure> {
     let (command, url) = (server.get("command"), server.get("url"));
     if command.is_none() == url.is_none() {
@@ -266,8 +287,8 @@ fn server_config(
         if value.get("stored").is_some() && !previous_secret(kind, variable) {
             return Err(invalid(&format!("No secret is stored for {variable}.")));
         }
-        if value.get("secretRef").is_some() {
-            return Err(secret_ref());
+        if value.get("secretRef").is_some() && caller.is_none() {
+            return Err(no_thread());
         }
     }
     let oauth_secret = server
@@ -277,18 +298,26 @@ fn server_config(
         if secret.get("stored").is_some() && !previous_secret("oauth", "clientSecret") {
             return Err(invalid("No OAuth client secret is stored for this server."));
         }
-        if secret.get("secretRef").is_some() {
-            return Err(secret_ref());
+        if secret.get("secretRef").is_some() && caller.is_none() {
+            return Err(no_thread());
         }
     }
-    let variable = |name: &str, value: &Value| match value.as_str() {
-        Some(text) => json!({"name":name,"value":text,"sensitive":false}),
-        None => json!({"name":name,"value":"","sensitive":true,"valueRedacted":true}),
+    let variable = |name: &str, value: &Value| -> Result<Value, Failure> {
+        if let Some(text) = value.as_str() {
+            return Ok(json!({"name":name,"value":text,"sensitive":false}));
+        }
+        let Some(reference) = value["secretRef"].as_str() else {
+            return Ok(json!({"name":name,"value":"","sensitive":true,"valueRedacted":true}));
+        };
+        let secret = crate::provider_jobs::secret_request::consume(dir, reference, caller.unwrap_or_default())
+            .map_err(invalid)?;
+        let prefix = value["prefix"].as_str().unwrap_or_default();
+        Ok(json!({"name":name,"value":format!("{prefix}{secret}"),"sensitive":true}))
     };
     let list = entries
         .iter()
         .map(|(n, v)| variable(n, v))
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, _>>()?;
     let enabled = server.get("enabled").cloned().unwrap_or(json!(true));
     if let Some(command) = command {
         return Ok(
@@ -300,7 +329,7 @@ fn server_config(
     if let Some(oauth) = server.get("oauth") {
         transport["oauth"] = json!({"clientId": oauth["clientId"]});
         if let Some(secret) = oauth_secret {
-            let mut secret = variable("clientSecret", secret);
+            let mut secret = variable("clientSecret", secret)?;
             secret.as_object_mut().unwrap().remove("name");
             transport["oauth"]["clientSecret"] = secret;
         }
@@ -308,9 +337,37 @@ fn server_config(
     Ok(json!({"enabled":enabled,"transport":transport}))
 }
 
-/// Rust has no `request_secret` store to consume a reference from.
-fn secret_ref() -> Failure {
-    invalid("This server cannot use a `secretRef` yet. Give the value as `${ENV_VAR}`.")
+fn no_thread() -> Failure {
+    invalid("A `secretRef` can only be used from the thread that asked for it.")
+}
+
+/// Takes each value a `secretRef` supplied out of the entry, to be written to the secret store.
+fn take_secrets(entry: &mut Value, project: Option<&str>, server: &str) -> Vec<(String, Option<String>)> {
+    let transport = &mut entry["transport"];
+    let (key, kind) = match transport["type"].as_str() {
+        Some("stdio") => ("env", "env"),
+        Some("http") => ("headers", "header"),
+        _ => return Vec::new(),
+    };
+    let mut taken = Vec::new();
+    let mut take = |kind: &str, name: &str, variable: &mut Value| {
+        if variable["sensitive"] == true
+            && variable["valueRedacted"] != true
+            && let Some(value) = variable["value"].as_str().filter(|v| !v.is_empty()).map(str::to_owned)
+        {
+            taken.push((secret_name(project, server, kind, name), Some(value)));
+            variable["value"] = "".into();
+            variable["valueRedacted"] = true.into();
+        }
+    };
+    for variable in transport[key].as_array_mut().into_iter().flatten() {
+        let name = variable["name"].as_str().unwrap_or_default().to_owned();
+        take(kind, &name, variable);
+    }
+    if let Some(secret) = transport.pointer_mut("/oauth/clientSecret") {
+        take("oauth", "clientSecret", secret);
+    }
+    taken
 }
 
 /// Node's `projectServerEntry`: its own server, or with only `enabled`, a switch on the
@@ -322,9 +379,10 @@ fn project_entry(
     inherited: Option<&Value>,
     project: &str,
     name: &str,
+    caller: Option<&str>,
 ) -> Result<Value, Failure> {
     if server.contains_key("command") || server.contains_key("url") {
-        return server_config(dir, server, existing, Some(project), name);
+        return server_config(dir, server, existing, Some(project), name, caller);
     }
     if ["args", "env", "headers"]
         .iter()
@@ -378,6 +436,7 @@ fn secret_changes(
 pub(super) fn update(
     dir: &Path,
     args: &Value,
+    thread: Option<&str>,
     check: impl Fn() -> Result<(), Failure>,
 ) -> Result<Value, Failure> {
     let project = project_arg(args)?;
@@ -397,9 +456,11 @@ pub(super) fn update(
     }
     let current = effective_saved_settings(dir);
     let previous = servers(&current, project).get(&name);
-    let entry = match (&server, project) {
+    let caller = thread.map(|thread| thread_project(dir, thread)).transpose()?.flatten();
+    let caller = caller.as_deref();
+    let mut entry = match (&server, project) {
         (None, _) => None,
-        (Some(server), None) => Some(server_config(dir, server, previous, None, &name)?),
+        (Some(server), None) => Some(server_config(dir, server, previous, None, &name, caller)?),
         (Some(server), Some(id)) => Some(project_entry(
             dir,
             server,
@@ -407,8 +468,12 @@ pub(super) fn update(
             current["mcpServers"].get(&name),
             id,
             &name,
+            caller,
         )?),
     };
+    let taken = entry
+        .as_mut()
+        .map_or_else(Vec::new, |entry| take_secrets(entry, project, &name));
     let managed = if project.is_some() {
         "projectSettingsOverrides"
     } else {
@@ -436,12 +501,15 @@ pub(super) fn update(
             Some(entry) => map.insert(name.clone(), entry.clone()),
             None => map.shift_remove(&name),
         };
-        Ok(secret_changes(
+        let mut changes = secret_changes(
             project,
             &name,
             replaced.as_ref(),
             entry.as_ref(),
-        ))
+        );
+        // Last, so a new value wins over one kept from the replaced entry.
+        changes.extend(taken.iter().cloned());
+        Ok(changes)
     })
     .map_err(|_| unavailable())?;
     Ok(view(

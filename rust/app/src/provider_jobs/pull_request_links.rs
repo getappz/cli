@@ -10,17 +10,17 @@ pub(super) const COMMANDS: [&str; 2] = ["thread.pull-request.link", "thread.pull
 const SOURCES: [&str; 5] = ["manual", "created", "agent", "stack", "stack-dismissed"];
 const DISMISSED: &str = "stack-dismissed";
 const PAGE_SIZE: usize = 50;
-const CHILD_REPORT_NEXT: &str =
+pub(crate) const CHILD_REPORT_NEXT: &str =
     "End your reply with: PR <full URL>, head <SHA>, checks and reviews <state>.";
 
 /// A refusal with the code Node's tool reports.
 pub(crate) type Refusal = (&'static str, String);
 
-fn visible(link: &Value) -> bool {
+pub(super) fn visible(link: &Value) -> bool {
     link["source"] != DISMISSED
 }
 
-fn key_of(link: &Value) -> Key {
+pub(super) fn key_of(link: &Value) -> Key {
     forge_urls::normalize(
         link["host"].as_str().unwrap_or_default(),
         link["repository"].as_str().unwrap_or_default(),
@@ -76,7 +76,7 @@ fn links_of(thread: &Value) -> Vec<Value> {
 }
 
 struct Change<'a> {
-    key: Key,
+    pub(crate) key: Key,
     /// `None` unlinks.
     link: Option<(&'a str, &'a str, Option<&'a str>)>,
 }
@@ -238,13 +238,19 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
     organize::save_thread(&tx, thread_id, "thread.pull-request-synced", &thread, &at)?;
     let result = control::commit(tx, thread_id, &key, input)?;
     publish_projection(thread_id);
+    // A new link reads at once.
+    if thread["pullRequests"].as_array().is_some_and(|links| {
+        links.iter().any(|link| key_of(link) == change.key && link["snapshot"].is_null())
+    }) {
+        super::pull_request_sync::request(change.key.clone());
+    }
     Ok(result)
 }
 
 /// The pull request a tool call names, resolved against the thread's project.
-struct Target {
-    key: Key,
-    url: String,
+pub(crate) struct Target {
+    pub(crate) key: Key,
+    pub(crate) url: String,
 }
 
 impl Target {
@@ -254,7 +260,7 @@ impl Target {
 }
 
 /// `resolveTarget`: a URL, or a repository and number on the named or the project's host.
-fn resolve(
+pub(crate) fn resolve(
     args: &Value,
     remote: Option<&forge_urls::Remote>,
 ) -> std::result::Result<Target, Refusal> {
@@ -536,7 +542,7 @@ pub(crate) fn linked_threads(dir: &Path, input: &Value) -> Result<Value> {
 }
 
 /// The caller's thread, and its project's remote unless the project is gone.
-fn caller_thread(
+pub(crate) fn caller_thread(
     dir: &Path,
     principal: &McpPrincipal,
 ) -> std::result::Result<(Value, Option<Option<forge_urls::Remote>>), String> {
@@ -576,6 +582,42 @@ fn no_project(repository: &str) -> String {
     format!(
         "No project in this environment is a checkout of {repository}, so its pull requests cannot be read here. Add one with t3_project_create."
     )
+}
+
+/// The caller's thread and its project's workspace root.
+pub(crate) fn thread_and_root(
+    dir: &Path,
+    principal: &McpPrincipal,
+) -> std::result::Result<(Value, String), String> {
+    let (thread, _) = caller_thread(dir, principal)?;
+    let root = open(dir)
+        .and_then(|db| {
+            Ok(db.query_row(
+                "SELECT workspace_root FROM projection_projects WHERE project_id=?1 AND deleted_at IS NULL",
+                [thread["projectId"].as_str().unwrap_or_default()],
+                |row| row.get(0),
+            )?)
+        })
+        .map_err(|_| "Could not read this thread's project.")?;
+    Ok((thread, root))
+}
+
+/// Links the pull request the caller just opened or found to its thread.
+pub(crate) fn link_opened(
+    dir: &Path,
+    principal: &McpPrincipal,
+    url: &str,
+    source: &str,
+) -> std::result::Result<(), String> {
+    let (_, remote) = caller_thread(dir, principal)?;
+    let target = resolve(&json!({"url":url}), remote.flatten().as_ref()).map_err(|(_, why)| why)?;
+    let thread_id = principal.thread_id.as_deref().unwrap_or_default();
+    let input = json!({"type":COMMANDS[0],"commandId":format!("server:mcp-pr:{thread_id}:{}", id()),
+        "threadId":thread_id,"host":target.key.host,"repository":target.key.repository,
+        "number":target.key.number,"url":target.url,"source":source});
+    dispatch(dir, &input, || true)
+        .map(|_| ())
+        .map_err(|_| "Could not link the pull request.".to_owned())
 }
 
 /// The host and `owner/name` of the repository the caller's thread works in.
@@ -676,7 +718,10 @@ pub(crate) fn mcp_call(
         let message = message.to_owned();
         move |_: Box<dyn std::error::Error + Send + Sync>| ("invalid_request", message)
     };
-    let failure = if tool.starts_with("unlink") {
+    let watching = tool.ends_with("watch_pull_request");
+    let failure = if watching {
+        "Could not change whether the pull request is watched."
+    } else if tool.starts_with("unlink") {
         "Could not unlink the pull request."
     } else if tool.starts_with("list") {
         "Could not list the pull request."
@@ -746,6 +791,32 @@ pub(crate) fn mcp_call(
             .collect::<Vec<_>>()
     };
     match tool {
+        "watch_pull_request" | "unwatch_pull_request" => {
+            let target = resolve_own()?;
+            let watch = tool == "watch_pull_request";
+            let set = super::pull_request_watch_reactor::set_watching(
+                dir,
+                thread_id,
+                &target.key,
+                &target.url,
+                watch,
+                args["until"].as_str(),
+            )
+            .map_err(|error| ("invalid_request", error.to_string()))?;
+            let mut result = target.json();
+            result["watching"] = set.watching.into();
+            result["wasWatching"] = set.was_watching.into();
+            if let Some(checks) = set.checks_state {
+                result["checksState"] = checks.into();
+            }
+            if let Some(state) = set.state {
+                result["state"] = state.into();
+                result["next"] = format!("This PR is already {state}, so there is nothing to watch. Report that and end your turn.").into();
+            } else if set.checks_state == Some("passing") {
+                result["next"] = "Checks already pass on this head, so no wake will come for them. Act on that now; the watch still wakes you on later changes.".into();
+            }
+            Ok(result)
+        }
         "link_pull_request" => {
             let target = resolve_own()?;
             let already = linked(&target.key);

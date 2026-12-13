@@ -3,14 +3,46 @@ use crate::provider_run::Tree;
 use std::{
     env, io,
     process::{Command, ExitStatus, Stdio},
+    sync::{Mutex, MutexGuard, PoisonError},
 };
 use tokio::sync::Semaphore;
 
 static SLOT: Semaphore = Semaphore::const_new(1);
 const SLOT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
+// Node's PendingSettleScripts: settling closes terminals before the script gets its slot,
+// so storage cleanup keeps the worktree until the script ends.
+static PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn pending() -> MutexGuard<'static, Vec<String>> {
+    PENDING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A script counted as queued or running until this is dropped.
+pub(crate) struct Pending(String);
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        let mut threads = pending();
+        if let Some(at) = threads.iter().position(|id| *id == self.0) {
+            threads.swap_remove(at);
+        }
+    }
+}
+
+pub(crate) fn track(thread_id: &str) -> Pending {
+    pending().push(thread_id.to_owned());
+    Pending(thread_id.to_owned())
+}
+
+pub(crate) fn is_pending(thread_id: &str) -> bool {
+    pending().iter().any(|id| id == thread_id)
+}
+
 pub(super) fn enqueue(dir: PathBuf, thread_id: String, worktree: String, sequence: i64) {
+    let pending = track(&thread_id);
     tokio::spawn(async move {
+        let _pending = pending;
         if let Err(error) = run(dir, &thread_id, worktree, sequence).await {
             eprintln!("Settle script for thread {thread_id} failed: {error}");
         }
@@ -180,12 +212,7 @@ pub(crate) fn shells(script: &str) -> impl Iterator<Item = Command> {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x08000000);
         }
-        command.args([
-            "-NoLogo",
-            "-NonInteractive",
-            "-EncodedCommand",
-            &encoded,
-        ]);
+        command.args(["-NoLogo", "-NonInteractive", "-EncodedCommand", &encoded]);
         command
     })
 }
@@ -202,4 +229,16 @@ pub(crate) fn shells(script: &str) -> impl Iterator<Item = Command> {
             command.args(["-c", script]);
             command
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_queued_script_is_pending_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        enqueue(dir.path().into(), "queued-thread".into(), "tree".into(), 1);
+        assert!(is_pending("queued-thread"));
+    }
 }

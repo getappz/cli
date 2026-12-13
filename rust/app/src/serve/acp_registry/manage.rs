@@ -481,6 +481,21 @@ pub(in crate::serve) fn delete_session(dir: &Path, payload: &Value, active: &imp
 /// create a thread.
 static IMPORTS: Mutex<()> = Mutex::new(());
 
+/// The instance's default model, else its first, else `default`, as Node picks an import's model.
+fn default_model(dir: &Path, instance: &str) -> String {
+    let mut providers = crate::provider_jobs::catalog(dir, "");
+    crate::provider_status::overlay(dir, &mut providers);
+    let models = providers
+        .iter()
+        .find(|provider| provider["instanceId"] == instance)
+        .and_then(|provider| provider["models"].as_array());
+    models
+        .and_then(|models| models.iter().find(|model| model["isDefault"] == true).or(models.first()))
+        .and_then(|model| model["slug"].as_str())
+        .unwrap_or("default")
+        .to_owned()
+}
+
 /// `server.importAcpRegistrySession`, as Node's `AcpRegistrySessions.importSession`.
 pub(in crate::serve) fn import_session(dir: &Path, payload: &Value, active: &impl Fn() -> bool) -> Reply {
     let instance = instance_id(payload).ok_or(Value::Null)?;
@@ -495,8 +510,9 @@ pub(in crate::serve) fn import_session(dir: &Path, payload: &Value, active: &imp
     let cwd = project(dir, payload)?;
     let operation = Operation::Import;
     let mut agent = start(dir, instance, &cwd, operation, active)?;
-    // A Rust turn resumes an imported session only through `session/load`.
-    if agent.initialized["agentCapabilities"]["loadSession"] != true {
+    if agent.initialized["agentCapabilities"]["loadSession"] != true
+        && !agent.supports("/sessionCapabilities/resume")
+    {
         return Err(operation.unsupported());
     }
     let _serialized = IMPORTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -507,7 +523,7 @@ pub(in crate::serve) fn import_session(dir: &Path, payload: &Value, active: &imp
         }
         Some(found) => found.thread,
         None => crate::provider_jobs::create_imported_thread(
-            dir, project_id, instance, session, title, updated_at,
+            dir, project_id, instance, session, title, updated_at, &default_model(dir, instance),
         )
         .map_err(|_| {
             error(
@@ -743,10 +759,15 @@ mod tests {
     const FAKE_AGENT: &str = r#"
 const fs = require("fs");
 const log = process.argv[2];
+const resumeOnly = process.argv[3] === "resume-only";
 require("readline").createInterface({ input: process.stdin }).on("line", (line) => {
   const { id, method, params } = JSON.parse(line);
   if (id === undefined) return;
-  fs.appendFileSync(log, method + "\n");
+  const prompted = method === "session/resume" || method === "session/prompt";
+  fs.appendFileSync(log, method + (prompted ? " " + params.sessionId : "") + "\n");
+  if (method === "session/prompt") process.stdout.write(JSON.stringify({
+    jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId,
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Resumed" } } } }) + "\n");
   if (method === "session/load") {
     const update = (sessionId, sessionUpdate, text, messageId) => process.stdout.write(JSON.stringify({
       jsonrpc: "2.0", method: "session/update",
@@ -759,8 +780,9 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
     update("other", "agent_message_chunk", "Not this session");
   }
   const results = {
-    initialize: { protocolVersion: 1, agentCapabilities: {
-      loadSession: true, sessionCapabilities: { list: {}, delete: {} }, providers: {}, auth: { logout: {} } } },
+    initialize: { protocolVersion: 1, agentCapabilities: resumeOnly
+      ? { sessionCapabilities: { list: {}, resume: {} } }
+      : { loadSession: true, sessionCapabilities: { list: {}, delete: {} }, providers: {}, auth: { logout: {} } } },
     "session/list": { sessions: [
       { sessionId: "s1", cwd: params && params.cwd, title: " One ", updatedAt: "2026-01-01" },
       { sessionId: " untrimmed", cwd: "/x" } ], nextCursor: "next" },
@@ -769,7 +791,8 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
       { providerId: "main", supported: ["openai"], required: true,
         current: { apiType: "openai", baseUrl: "https://api.test" } },
       { providerId: "extra", supported: ["anthropic"] } ] },
-    "providers/set": {}, "providers/disable": {}, logout: {}, "session/load": {},
+    "providers/set": {}, "providers/disable": {}, logout: {}, "session/load": {}, "session/resume": {},
+    "session/prompt": { stopReason: "end_turn" },
   };
   const result = results[method];
   process.stdout.write(JSON.stringify(result === undefined
@@ -829,6 +852,10 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
 
     /// The fake agent as instance `fake` and project `p`: the state dir, workspace and call log.
     fn fixture(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        fixture_args(dir, &[])
+    }
+
+    fn fixture_args(dir: &Path, args: &[&str]) -> (PathBuf, PathBuf, PathBuf) {
         let state = dir.join("userdata");
         let workspace = dir.join("workspace");
         std::fs::create_dir_all(&state).unwrap();
@@ -836,11 +863,13 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
         let script = dir.join("agent.cjs");
         let log = dir.join("calls.log");
         std::fs::write(&script, FAKE_AGENT).unwrap();
+        let mut command_args = vec![script.to_str().unwrap(), log.to_str().unwrap()];
+        command_args.extend(args);
         std::fs::write(
             state.join("settings.json"),
             json!({"providerInstances":{"fake":{"driver":"acpRegistry","config":{
-                "source":"local","commandPath":"node",
-                "commandArgs":[script.to_str().unwrap(), log.to_str().unwrap()]}}}})
+                "source":"local","commandPath":"node","customModels":["fake-model"],
+                "commandArgs":command_args}}}})
             .to_string(),
         )
         .unwrap();
@@ -869,16 +898,20 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
         assert_eq!(first["imported"], true);
         let thread = first["threadId"].as_str().unwrap().to_owned();
         let db = rusqlite::Connection::open(state.join("statev2.sqlite")).unwrap();
-        let (title, origin, instance): (String, String, String) = db
+        let (title, origin, instance, model): (String, String, String, String) = db
             .query_row(
                 "SELECT title,json_extract(payload_json,'$.historyOrigin'),
-                    json_extract(payload_json,'$.modelSelection.instanceId')
+                    json_extract(payload_json,'$.modelSelection.instanceId'),
+                    json_extract(payload_json,'$.modelSelection.model')
                  FROM orchestration_v2_projection_threads WHERE thread_id=?1",
                 [&thread],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .unwrap();
-        assert_eq!((title.as_str(), origin.as_str(), instance.as_str()), ("One", "v1_import", "fake"));
+        assert_eq!(
+            (title.as_str(), origin.as_str(), instance.as_str(), model.as_str()),
+            ("One", "v1_import", "fake", "fake-model")
+        );
         let items: Vec<(String, String)> = db
             .prepare(
                 "SELECT type,json_extract(payload_json,'$.text') FROM orchestration_v2_projection_turn_items
@@ -920,6 +953,86 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
         let listed = list_sessions(&state, &json!({"instanceId":"fake","projectId":"p"}), &active).unwrap();
         assert_eq!(listed["sessions"][0]["importedThreadId"], thread);
         assert!(listed["sessions"][0].get("nativeHistoryPending").is_none());
+    }
+
+    #[test]
+    fn a_resume_only_agent_imports_its_session_through_session_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, log) = fixture_args(dir.path(), &["resume-only"]);
+        let _workers = crate::provider_jobs::prepare(&state, None).unwrap();
+        let active = || true;
+        let payload = json!({"instanceId":"fake","projectId":"p","sessionId":"s1"});
+
+        let imported = import_session(&state, &payload, &active).unwrap();
+        assert_eq!(imported["imported"], true);
+        let origin: String = rusqlite::Connection::open(state.join("statev2.sqlite"))
+            .unwrap()
+            .query_row(
+                "SELECT json_extract(payload_json,'$.historyOrigin') FROM orchestration_v2_projection_threads WHERE thread_id=?1",
+                [imported["threadId"].as_str().unwrap()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(origin, "v1_import");
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(calls.contains("session/resume") && !calls.contains("session/load"), "{calls}");
+    }
+
+    #[test]
+    fn a_turn_on_a_thread_imported_from_a_resume_only_agent_resumes_its_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, workspace, log) = fixture_args(dir.path(), &["resume-only"]);
+        let _workers = crate::provider_jobs::prepare(&state, None).unwrap();
+        let active = || true;
+        let payload = json!({"instanceId":"fake","projectId":"p","sessionId":"s1"});
+        let thread = import_session(&state, &payload, &active).unwrap()["threadId"].clone();
+        std::fs::remove_file(&log).unwrap();
+
+        // What the worker reads to start a turn on the thread.
+        let (resume, selection): (String, String) = rusqlite::Connection::open(state.join("statev2.sqlite"))
+            .unwrap()
+            .query_row(
+                "SELECT n.native_session,json_extract(t.payload_json,'$.modelSelection')
+                 FROM native_provider_threads n JOIN orchestration_v2_projection_threads t USING(thread_id)
+                 WHERE thread_id=?1",
+                [thread.as_str().unwrap()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let selection: Value = serde_json::from_str(&selection).unwrap();
+        let settings: Value =
+            serde_json::from_str(&std::fs::read_to_string(state.join("settings.json")).unwrap()).unwrap();
+        let config = &settings["providerInstances"]["fake"]["config"];
+        let turn = crate::provider_run::Turn {
+            provider: crate::provider_run::Provider::LocalAcp,
+            executable: "node".into(),
+            environment: Vec::new(),
+            launch_args: Vec::new(),
+            local_acp: Some(crate::provider_run::LocalAcpOptions::new(config, &selection).unwrap()),
+            cursor: None,
+            cwd: workspace,
+            model: selection["model"].as_str().map(str::to_owned),
+            effort: None,
+            service_tier: None,
+            runtime_mode: "approval-required".into(),
+            plan: false,
+            prompt: "Continue".into(),
+            resume: Some(resume),
+            fork_session: false,
+            resume_cursor: None,
+            images: Vec::new(),
+            preview_thread_id: None,
+            delivery_scope: None,
+            preview: None,
+            skill_state_dir: None, user_mcp_servers: Vec::new(),
+            antigravity: None,
+            instance: Some("fake".into()),
+        };
+        let completed = crate::provider_run::run_exec(&turn, || true, |_| Ok(())).unwrap();
+        assert_eq!((completed.session_id.as_str(), completed.text.as_str()), ("s1", "Resumed"));
+        let calls = std::fs::read_to_string(&log).unwrap();
+        let calls: Vec<&str> = calls.lines().collect();
+        assert_eq!(calls, ["initialize", "session/resume s1", "session/prompt s1"]);
     }
 
     #[test]

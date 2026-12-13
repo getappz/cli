@@ -649,6 +649,20 @@ mod tests {
         let replay =
             crate::provider_jobs::submit(dir.path(), "t3_thread_launch", &launch, &user).unwrap();
         assert_eq!(first, replay);
+        // A send puts back a worktree that cleanup removed.
+        let removed: String = db
+            .query_row(
+                "SELECT json_extract(payload_json,'$.worktreePath')
+                 FROM orchestration_v2_projection_threads WHERE thread_id=?1",
+                [first["threadId"].as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        git(&repo, &["worktree", "remove", "--force", &removed]);
+        let send = json!({"threadId":first["threadId"], "message":"Continue",
+            "clientRequestId":"after-cleanup"});
+        crate::provider_jobs::submit(dir.path(), "t3_thread_send", &send, &user).unwrap();
+        assert!(Path::new(&removed).join(".git").is_file());
         let existing = json!({
             "commandId":"existing-worktree", "projectId":"project", "title":"Reuse checkout",
             "modelSelection":{"instanceId":"codex","model":"gpt-6-luna"},

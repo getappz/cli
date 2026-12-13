@@ -1,6 +1,7 @@
 //! What the supported forges' URLs and remotes name, as the `packages/source-control-*`
 //! definitions read them. Thread links are keyed by these spellings, so they must match Node's.
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use serde_json::{Value, json};
 use url::Url;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +40,8 @@ pub(crate) struct Remote {
     pub url: String,
     pub host: String,
     pub forge: Option<Forge>,
+    /// The repository's canonical path below the host.
+    pub path: String,
 }
 
 /// A repository path in one lower-case spelling, escaped as `encodeURIComponent` does.
@@ -237,6 +240,11 @@ fn parse_as(forge: Forge, url: &Url) -> Option<Link> {
 }
 
 pub(crate) fn parse_change_request_url(value: &str) -> Option<Link> {
+    parse_change_request_url_with_forge(value).map(|(_, link)| link)
+}
+
+/// The forge whose route the URL has, with what it names.
+pub(crate) fn parse_change_request_url_with_forge(value: &str) -> Option<(Forge, Link)> {
     let url = http_url(value)?;
     // GitHub and Forgejo accept the same routes on any hostname, so narrower forges claim first.
     [
@@ -250,7 +258,7 @@ pub(crate) fn parse_change_request_url(value: &str) -> Option<Link> {
         Forge::Bitbucket,
     ]
     .into_iter()
-    .find_map(|forge| parse_as(forge, &url))
+    .find_map(|forge| parse_as(forge, &url).map(|link| (forge, link)))
 }
 
 /// `normalizeThreadPullRequestKey`: one spelling for links that name the same pull request.
@@ -345,15 +353,13 @@ pub(crate) fn parse_remote(remote: &str) -> Option<Remote> {
         .unwrap_or(path)
         .to_ascii_lowercase();
     let key = canonical_key(&format!("{hostname}/{path}"));
-    let host = key
-        .split_once('/')
-        .map_or(key.as_str(), |(host, _)| host)
-        .to_owned();
+    let (host, path) = key.split_once('/').unwrap_or((&key, ""));
     let forge = recognize(&hostname);
     Some(Remote {
         url: remote.to_owned(),
-        host,
+        host: host.to_owned(),
         forge,
+        path: path.to_owned(),
     })
 }
 
@@ -367,6 +373,71 @@ impl Remote {
         }
         self.host.clone()
     }
+}
+
+/// The `sourceControlProvider` a status reports for a remote, as each definition's
+/// `recognizeRemote` describes it. `None` when the remote names no host.
+pub(crate) fn provider_info(remote: &str) -> Option<Value> {
+    let remote = remote.trim();
+    let parsed = if remote.contains("://") {
+        Url::parse(remote).ok()?
+    } else {
+        // The scp form. A drive letter or a slash before the colon is a local remote.
+        let (authority, _) = remote.split_once(':')?;
+        if authority.len() < 2 || authority.contains(['/', '\\']) {
+            return None;
+        }
+        Url::parse(&format!("ssh://{authority}")).ok()?
+    };
+    let hostname = parsed.host_str()?.to_ascii_lowercase();
+    // An HTTP port is part of the web address; an SSH one is not.
+    let host = match parsed.port() {
+        Some(port) if parsed.scheme() != "ssh" => format!("{hostname}:{port}"),
+        _ => hostname.clone(),
+    };
+    let https = format!("https://{host}");
+    let public = |public: &str, name: &str| {
+        if hostname == public {
+            name.to_owned()
+        } else {
+            format!("{name} Self-Hosted")
+        }
+    };
+    let (kind, name, base_url) = match recognize(&hostname) {
+        Some(Forge::GitHub) => ("github", public("github.com", "GitHub"), https),
+        Some(Forge::GitLab) if hostname == "altssh.gitlab.com" => {
+            ("gitlab", "GitLab".into(), "https://gitlab.com".into())
+        }
+        Some(Forge::GitLab) => ("gitlab", public("gitlab.com", "GitLab"), https),
+        Some(Forge::Bitbucket)
+            if hostname == "bitbucket.org" || hostname.ends_with(".bitbucket.org") =>
+        {
+            (
+                "bitbucket",
+                "Bitbucket".into(),
+                "https://bitbucket.org".into(),
+            )
+        }
+        Some(Forge::Bitbucket) => ("bitbucket", "Bitbucket Self-Hosted".into(), https),
+        Some(Forge::Azure) => ("azure-devops", "Azure DevOps".into(), https),
+        Some(Forge::Forgejo) => {
+            let origin = http_url(remote).map(|url| url.origin().ascii_serialization());
+            ("forgejo", "Forgejo".into(), origin.unwrap_or(https))
+        }
+        Some(Forge::GitCafe) => ("gitcafe", "GitCafe".into(), format!("https://{hostname}")),
+        Some(Forge::TanStack) => (
+            "tanstack-source",
+            "TanStack Source".into(),
+            format!("https://{TANSTACK_HOST}"),
+        ),
+        Some(Forge::CursorOrigin) => (
+            "cursor-origin",
+            "Cursor Origin".into(),
+            "https://cursor.com/codebase".into(),
+        ),
+        None => ("unknown", host.clone(), https),
+    };
+    Some(json!({"kind":kind,"name":name,"baseUrl":base_url}))
 }
 
 /// The forge a host runs when a URL has to be built for it, given the project's own forge.
@@ -446,6 +517,56 @@ pub(crate) fn change_request_url(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn describes_the_provider_of_a_remote() {
+        for (remote, kind, name, base_url) in [
+            (
+                "git@github.com:a/b.git",
+                "github",
+                "GitHub",
+                "https://github.com",
+            ),
+            (
+                "ssh://git@altssh.gitlab.com:443/a/b",
+                "gitlab",
+                "GitLab",
+                "https://gitlab.com",
+            ),
+            (
+                "https://gitlab.acme.test:8443/a/b",
+                "gitlab",
+                "GitLab Self-Hosted",
+                "https://gitlab.acme.test:8443",
+            ),
+            (
+                "http://forgejo.test:3000/a/b",
+                "forgejo",
+                "Forgejo",
+                "http://forgejo.test:3000",
+            ),
+            (
+                "https://example.test/a/b",
+                "unknown",
+                "example.test",
+                "https://example.test",
+            ),
+        ] {
+            assert_eq!(
+                provider_info(remote),
+                Some(json!({"kind":kind,"name":name,"baseUrl":base_url})),
+                "{remote}"
+            );
+        }
+        for local in [
+            "C:/repos/app.git",
+            "../app.git",
+            "/srv/app.git",
+            "file:///srv/app.git",
+        ] {
+            assert_eq!(provider_info(local), None, "{local}");
+        }
+    }
 
     #[test]
     fn reads_each_forge_url() {

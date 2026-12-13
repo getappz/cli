@@ -197,6 +197,8 @@ const env = {
   NO_COLOR: "1",
   CI: "1",
   T3CODE_TELEMETRY_ENABLED: "false",
+  // These checks keep several turns open at once; host load must not hold a new one past waitFor.
+  T3CODE_IGNORE_HOST_LOAD: "1",
   ...(forceStop ? { T3_CODEX_FORCE_STOP: "1" } : {}),
   T3_CODEX_TURN_NODE: process.execPath,
   T3_CODEX_MANAGED_TITLE: managedTitle,

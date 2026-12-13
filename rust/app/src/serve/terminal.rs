@@ -2,6 +2,7 @@ mod history;
 mod provider_environment;
 
 use super::diagnostics::process::scan_process_tree;
+use crate::workspace_lease::Lease;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde_json::{Value, json};
 use std::{
@@ -90,6 +91,13 @@ fn env(value: &Value) -> Option<BTreeMap<String, String>> {
 
 fn invalid() -> Value {
     Value::Null
+}
+
+/// Node leases the worktree, or the folder without one, while a terminal starts. Taken before
+/// the session lock: cleanup lists terminals while it holds the lease.
+fn lease(input: &Value) -> Option<Lease> {
+    let folder = text(&input["worktreePath"]).or_else(|| text(&input["cwd"]))?;
+    Some(crate::workspace_lease::acquire(Path::new(folder)))
 }
 
 fn stamp() -> String {
@@ -437,6 +445,20 @@ impl Manager {
             .collect()
     }
 
+    /// Each running terminal's folder and worktree.
+    pub(super) fn running(&self) -> Vec<(String, Option<String>)> {
+        let mut state = self.state.lock().unwrap();
+        state
+            .sessions
+            .iter_mut()
+            .filter_map(|(key, session)| {
+                session.refresh(key);
+                session.process.as_ref()?;
+                Some((session.cwd.clone(), session.worktree.clone()))
+            })
+            .collect()
+    }
+
     pub(super) fn owners(&self) -> BTreeMap<u32, Key> {
         let mut state = self.state.lock().unwrap();
         Self::inspect(&mut state);
@@ -485,7 +507,35 @@ impl Manager {
         });
     }
 
+    /// A launch inside the thread's worktree carries it, and one whose folder is gone tries again
+    /// once the worktree is back.
+    fn recovering<T>(
+        &self,
+        input: &Value,
+        attempt: impl Fn(&Value) -> Result<T, Value>,
+    ) -> Result<T, Value> {
+        let Some(launch) = crate::provider_jobs::terminal_launch(&self.dir, input) else {
+            return attempt(input);
+        };
+        attempt(&launch).or_else(|error| {
+            if error["_tag"] == "TerminalCwdNotFoundError"
+                && crate::provider_jobs::recreate_for_terminal(&self.dir, &launch)
+            {
+                attempt(&launch)
+            } else {
+                Err(error)
+            }
+        })
+    }
+
     pub(super) fn rpc(&self, method: &str, input: &Value) -> Result<Value, Value> {
+        if method != "terminal.open" {
+            return self.apply(method, input);
+        }
+        self.recovering(input, |input| self.apply(method, input))
+    }
+
+    fn apply(&self, method: &str, input: &Value) -> Result<Value, Value> {
         if method == "terminal.close" {
             let thread = text(&input["threadId"]).ok_or_else(invalid)?;
             let terminal = optional(input, "terminalId", terminal_id).ok_or_else(invalid)?;
@@ -513,6 +563,7 @@ impl Manager {
             return Ok(Value::Null);
         }
         let key = Key::parse(input).ok_or_else(invalid)?;
+        let _lease = (method == "terminal.open").then(|| lease(input)).flatten();
         let mut state = self.state.lock().unwrap();
         if method == "terminal.open" {
             self.open(&mut state, &key, input)?;
@@ -713,12 +764,23 @@ impl Manager {
     }
 
     pub(super) fn subscribe(&self, method: &str, input: &Value) -> Result<Output, Value> {
+        if method != "terminal.attach" {
+            return self.watch(method, input);
+        }
+        self.recovering(input, |input| self.watch(method, input))
+    }
+
+    fn watch(&self, method: &str, input: &Value) -> Result<Output, Value> {
         let key = Key::parse(input).ok_or_else(invalid)?;
         optional(input, "supportsSnapshotSequenceState", Value::as_bool).ok_or_else(invalid)?;
         let max_history = optional(input, "maxHistoryBytes", Value::as_u64)
             .ok_or_else(invalid)?
             .unwrap_or(MAX_HISTORY as u64)
             .min(MAX_HISTORY as u64) as usize;
+        // An attach that names a folder may start a shell in it.
+        let _lease = (method == "terminal.attach" && !input["cwd"].is_null())
+            .then(|| lease(input))
+            .flatten();
         let mut state = self.state.lock().unwrap();
         if method == "terminal.attach" {
             let resume = optional(input, "resume", Value::as_bool)
@@ -1052,5 +1114,95 @@ fn read_output(
     }
     if !pending.is_empty() {
         buffer.lock().unwrap().output(&key, "\u{fffd}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_leased_folder_holds_off_a_new_terminal() {
+        let temp = tempfile::tempdir().unwrap();
+        let tree = temp.path().join("tree");
+        std::fs::create_dir_all(tree.join("nested")).unwrap();
+        let manager = Manager::new(temp.path());
+        // The worktree names the lease, wherever inside it the shell starts.
+        let input = json!({"threadId":"t", "terminalId":"term-1",
+            "cwd": tree.join("nested"), "worktreePath": tree});
+        for method in ["terminal.open", "terminal.attach"] {
+            let lease = crate::workspace_lease::acquire(&tree);
+            let (done, wait) = mpsc::channel();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let result = if method == "terminal.open" {
+                        manager.rpc(method, &input).map(|_| ())
+                    } else {
+                        manager.subscribe(method, &input).map(|_| ())
+                    };
+                    done.send(result).unwrap();
+                });
+                assert!(
+                    wait.recv_timeout(Duration::from_millis(300)).is_err(),
+                    "{method}"
+                );
+                // Cleanup lists terminals while it holds the lease.
+                assert!(manager.running().is_empty(), "{method}");
+                drop(lease);
+                wait.recv_timeout(Duration::from_secs(30)).unwrap().unwrap();
+            });
+            let folders = (
+                tree.join("nested").display().to_string(),
+                Some(tree.display().to_string()),
+            );
+            assert_eq!(manager.running(), [folders], "{method}");
+            manager
+                .rpc("terminal.close", &json!({"threadId":"t"}))
+                .unwrap();
+            assert!(manager.running().is_empty(), "{method}");
+        }
+        manager.shutdown();
+    }
+
+    #[test]
+    fn a_terminal_on_a_removed_worktree_brings_it_back() {
+        for method in ["terminal.open", "terminal.attach"] {
+            let f = crate::provider_jobs::removed_worktree(Some("echo ran > setup-ran"));
+            let manager = Manager::new(&f.dir);
+            let input = json!({"threadId":"t", "terminalId":"term-1", "cwd": f.tree});
+            let result = if method == "terminal.open" {
+                manager.rpc(method, &input).map(|_| ())
+            } else {
+                manager.subscribe(method, &input).map(|_| ())
+            };
+            result.unwrap();
+            assert!(f.tree.join(".git").is_file(), "{method}");
+            // Setup belongs to the next turn, which finds it still owed.
+            assert!(!f.tree.join("setup-ran").exists(), "{method}");
+            assert!(f.dir.join("pending-worktree-setup").exists(), "{method}");
+            // The thread's worktree names the lease and the session.
+            assert_eq!(manager.running()[0].1.as_deref(), f.tree.to_str(), "{method}");
+            manager.shutdown();
+        }
+    }
+
+    #[test]
+    fn a_folder_removed_under_the_lease_gets_no_terminal() {
+        let temp = tempfile::tempdir().unwrap();
+        let tree = temp.path().join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        let manager = Manager::new(temp.path());
+        let input = json!({"threadId":"t", "terminalId":"term-1", "cwd": tree});
+        let lease = crate::workspace_lease::acquire(&tree);
+        std::thread::scope(|scope| {
+            let opening = scope.spawn(|| manager.rpc("terminal.open", &input));
+            std::thread::sleep(Duration::from_millis(100));
+            std::fs::remove_dir(&tree).unwrap();
+            drop(lease);
+            assert_eq!(
+                opening.join().unwrap().unwrap_err()["_tag"],
+                "TerminalCwdNotFoundError"
+            );
+        });
     }
 }

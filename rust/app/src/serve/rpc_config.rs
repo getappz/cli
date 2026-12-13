@@ -1,4 +1,5 @@
 use super::{Path, SystemTime, Value, env, fs, json, limit_sources};
+use crate::mcp_server::mcp_servers::settings as mcp_settings;
 use crate::model_selection::{DEFAULT_MODEL_SELECTION, normalize_default};
 use crate::project_scripts::{
     LEGACY_OVERRIDES, ProjectDefaults, WORKTREE_SETTINGS, normalize_worktree_setting,
@@ -94,6 +95,8 @@ pub(super) fn base(
         "providers": [],
         "providersEnabled": providers_enabled,
         "availableEditors": [],
+        "shellThreadFamilies": true,
+        "shellOlderSettled": true,
         "threadLinkMetadata": true,
         "threadFind": true,
         "threadFindProgressive": true,
@@ -224,6 +227,7 @@ pub(super) fn client_settings(saved: &Value) -> Value {
         }
     }
     crate::project_scripts::expose(saved, &mut settings);
+    mcp_settings::expose(saved, &mut settings);
     for &key in ORDINARY_SETTINGS.iter().chain(MERGED_SETTINGS) {
         if let Some(value) = saved
             .get(key)
@@ -714,9 +718,11 @@ pub(crate) fn save_project_settings(
     let Some(defaults) = defaults else {
         return Ok(());
     };
-    let written = edit_settings(dir, "projectSettingsOverrides", || true, |settings| {
-        crate::project_scripts::save_project(settings, project, &defaults)
-            .ok_or_else(|| settings_error(dir, "normalize"))
+    // Forgetting a project removes its MCP servers' secrets with them.
+    let written = edit_settings_with_secrets(dir, "projectSettingsOverrides", |settings| {
+        let before = settings.clone();
+        crate::project_scripts::save_project(settings, project, &defaults).ok_or(())?;
+        mcp_settings::plan(dir, &before, settings).map_err(drop)
     });
     match defaults {
         // Cleanup after a deletion is best-effort, as in Node.
@@ -725,6 +731,60 @@ pub(crate) fn save_project_settings(
             .map(drop)
             .map_err(|_| "The project was saved, but its settings could not be written.".into()),
     }
+}
+
+/// As Node does when it starts: a deletion's best-effort cleanup can leave overrides behind.
+pub(super) fn sweep_project_settings(dir: &Path) -> Result<(), String> {
+    let Some(saved) = fs::read_to_string(dir.join("settings.json"))
+        .ok()
+        .and_then(|text| crate::theme_cli::parse_settings(&text))
+    else {
+        return Ok(());
+    };
+    let db = rusqlite::Connection::open_with_flags(
+        dir.join("statev2.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(|e| e.to_string())?;
+    let deleted: std::collections::HashMap<String, bool> = db
+        .prepare("SELECT project_id, deleted_at IS NOT NULL FROM projection_projects")
+        .and_then(|mut query| {
+            query
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect()
+        })
+        .map_err(|e| e.to_string())?;
+    let sweep = |settings: &mut Value| {
+        let ids: Vec<String> = settings["projectSettingsOverrides"]
+            .as_object()
+            .map(|overrides| overrides.keys().cloned().collect())
+            .unwrap_or_default();
+        for id in ids {
+            match deleted.get(&id) {
+                Some(false) => {}
+                Some(true) => {
+                    crate::project_scripts::save_project(settings, &id, &ProjectDefaults::Forget);
+                }
+                None => {
+                    if let Some(overrides) = settings["projectSettingsOverrides"].as_object_mut() {
+                        overrides.shift_remove(&id);
+                    }
+                }
+            }
+        }
+    };
+    let mut swept = saved.clone();
+    sweep(&mut swept);
+    if swept == saved {
+        return Ok(());
+    }
+    edit_settings_with_secrets(dir, "projectSettingsOverrides", |settings| {
+        let before = settings.clone();
+        sweep(settings);
+        mcp_settings::plan(dir, &before, settings).map_err(drop)
+    })
+    .map(drop)
+    .map_err(|error| error.to_string())
 }
 
 pub(crate) fn save_settings(
@@ -745,6 +805,7 @@ pub(crate) fn save_settings(
     .then(limit_sources::lock_settings);
     edit_settings_inner(dir, first_key, authorized, |settings| {
         let mut secrets = limit_sources::SecretChanges::default();
+        let before = settings.clone();
         // An older client may send both maps. Apply its canonical entry last.
         for (key, value) in patch.iter().filter(|(key, _)| {
             !matches!(key.as_str(), "projectSettingsOverrides" | "worktreeCleanup")
@@ -904,6 +965,9 @@ pub(crate) fn save_settings(
                     }
                     settings[key] = Value::Object(instances);
                 }
+                "mcpServers" => {
+                    mcp_settings::patch(settings, value).ok_or_else(error)?;
+                }
                 "textGenerators" => {
                     super::models::patch_generators(dir, settings, value, &mut secrets)
                         .ok_or_else(error)?;
@@ -947,6 +1011,11 @@ pub(crate) fn save_settings(
         }
         if let Some(providers) = patch.get("secretProviders") {
             super::provider_secret_reference::remove_provider_references(settings, providers);
+        }
+        for (name, value) in mcp_settings::plan(dir, &before, settings)
+            .map_err(|_| settings_error(dir, "write-file"))?
+        {
+            secrets.stage(dir.join("secrets").join(format!("{name}.bin")), value);
         }
         let idle_compaction = idle_compaction_mode(settings).to_owned();
         settings["idleCompaction"] = idle_compaction.into();
@@ -1204,6 +1273,33 @@ pub(super) fn snapshot(dir: &Path, base: &Value, mut state: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_keeps_only_what_live_and_deleted_projects_still_need() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = rusqlite::Connection::open(dir.path().join("statev2.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE projection_projects (project_id TEXT, deleted_at TEXT);
+             INSERT INTO projection_projects VALUES ('live', NULL), ('kept', 'x'), ('gone', 'x');",
+        )
+        .unwrap();
+        let path = dir.path().join("settings.json");
+        let entry = json!({"defaultAutoPull":true});
+        let cleanup = json!({"mode":"off"});
+        let saved = json!({"projectSettingsOverrides":{
+            "live": entry,
+            "kept": {"defaultAutoPull":true,"worktreeCleanup":cleanup},
+            "gone": entry,
+            "unknown": {"worktreeCleanup":cleanup},
+        }});
+        fs::write(&path, saved.to_string()).unwrap();
+        sweep_project_settings(dir.path()).unwrap();
+        let swept: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            swept["projectSettingsOverrides"],
+            json!({"live": entry, "kept": {"worktreeCleanup":cleanup}})
+        );
+    }
 
     #[test]
     fn lean_ctx_workspace_settings_round_trip() {

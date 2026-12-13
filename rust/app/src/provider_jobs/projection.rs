@@ -126,7 +126,7 @@ pub(super) fn select_model(tx: &Transaction, tid: &str, selection: &Value, provi
     event(tx, tid, None, if old == instance { "thread.model-selection-updated" } else { "thread.provider-switched" }, &payload, at)
 }
 
-pub(super) fn compacted(tx: &Transaction, tid: &str, rid: &str, driver: &str, at: &str) -> Result<()> {
+pub(super) fn compacted(tx: &Transaction, tid: &str, rid: &str, driver: &str, summary: &str, at: &str) -> Result<()> {
     let ordinal: i64 = tx.query_row(
         "SELECT coalesce(max(ordinal),0)+1 FROM orchestration_v2_projection_turn_items WHERE thread_id=?1",
         [tid],
@@ -139,7 +139,7 @@ pub(super) fn compacted(tx: &Transaction, tid: &str, rid: &str, driver: &str, at
         "providerThreadId":null,"providerTurnId":null,"nativeItemRef":null,"parentItemId":null,
         "ordinal":ordinal,"status":"completed","title":null,"startedAt":at,"completedAt":at,"updatedAt":at,
         "type":"compaction","driver":driver,
-        "summary":"Started a fresh session with retained conversation history."
+        "summary":summary
     });
     tx.execute(
         "INSERT INTO orchestration_v2_projection_turn_items
@@ -250,7 +250,17 @@ pub(super) fn rollback_run(tx: &Transaction, rid: &str, at: &str) -> Result<()> 
              payload_json=json_set(payload_json,'$.status','rolled_back')
          WHERE run_id=?1 RETURNING thread_id,payload_json",
         [rid], |row| Ok((row.get(0)?,row.get(1)?)))?;
-    event(tx,&thread,Some(rid),"run.updated",&serde_json::from_str(&raw)?,at)
+    event(tx,&thread,Some(rid),"run.updated",&serde_json::from_str(&raw)?,at)?;
+    let plans = tx.prepare(
+        "UPDATE orchestration_v2_projection_plans SET status='superseded',
+             payload_json=json_set(payload_json,'$.status','superseded')
+         WHERE run_id=?1 AND status<>'superseded' RETURNING payload_json",
+    )?.query_map([rid], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for plan in plans {
+        event(tx, &thread, Some(rid), "plan.updated", &serde_json::from_str(&plan)?, at)?;
+    }
+    Ok(())
 }
 /// Ends a run that a previous server left unfinished, as Node's provider runtime recovery does at
 /// startup: the run and its unfinished nodes and items are cancelled and a notice explains why.
@@ -277,7 +287,8 @@ pub(super) fn cancel_after_restart(tx: &Transaction, rid: &str, at: &str) -> Res
         WHERE run_id=?1 AND status IN ('pending','running','waiting')
           AND type NOT IN ('link_request','feedback_request','handoff_request')
           AND NOT (type='user_message' AND status='pending'
-            AND json_extract(payload_json,'$.inputIntent') IN ('steer','promoted_queued_to_steer'))")? {
+            AND json_extract(payload_json,'$.inputIntent') IN ('steer','promoted_queued_to_steer'))
+          AND NOT (type='notification' AND status='pending')")? {
         let mut payload: Value = serde_json::from_str(&raw)?;
         if payload["type"] == "secret_request" && payload["secretStatus"] == "pending" {
             payload["secretStatus"] = "cancelled".into();

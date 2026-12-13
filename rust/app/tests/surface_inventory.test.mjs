@@ -95,7 +95,7 @@ NodeTest.test("records reviewed gaps alongside declarations on this branch", () 
   NodeAssert.equal(reviewed("orchestration.forceStopThread").status, "implemented");
   NodeAssert.ok(!withoutRustRpcLiteral.includes("orchestration.forceStopThread"));
   NodeAssert.ok(!withoutMappedCases.rpc.includes("orchestration.forceStopThread"));
-  NodeAssert.equal(candidate("pullRequests.generateReviewGuide").status, "absent");
+  NodeAssert.equal(reviewed("pullRequests.generateReviewGuide").status, "partially-implemented");
   NodeAssert.equal(candidate("t3_feedback").status, "absent");
   NodeAssert.equal(reviewed("t3_attachment_prepare_upload").status, "implemented");
   NodeAssert.ok(!withoutRustMcpDeclaration.includes("t3_attachment_prepare_upload"));
@@ -103,12 +103,12 @@ NodeTest.test("records reviewed gaps alongside declarations on this branch", () 
   NodeAssert.equal(candidate("service update").status, "implemented");
   NodeAssert.equal(candidate("__ssh-helper wait-ready").review, "__ssh-helper");
   NodeAssert.equal(candidate("connect publish").status, "implemented");
-  NodeAssert.equal(candidate("tool_search").status, "absent");
+  NodeAssert.equal(candidate("tool_search").status, "partially-implemented");
   NodeAssert.equal(candidate("device.action").status, "absent");
   NodeAssert.equal(candidate("t3_background_wait").status, "absent");
   NodeAssert.equal(candidate("acp-mcp-call").status, "implemented");
   NodeAssert.ok(candidateTriage.every(({ status }) => status !== "unverified"));
-  NodeAssert.equal(reviewedGaps.find((entry) => entry.status === "stub").relatedNames.length, 14);
+  NodeAssert.equal(reviewedGaps.find((entry) => entry.status === "stub").relatedNames.length, 9);
   NodeAssert.ok(!withoutRustRpcLiteral.includes("terminal.open"));
   NodeAssert.ok(!withoutRustRpcLiteral.includes("orchestration.getThreadFamily"));
   NodeAssert.ok(!withoutRustMcpDeclaration.includes("t3_thread_search"));

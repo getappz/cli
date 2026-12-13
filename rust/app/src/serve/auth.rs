@@ -124,11 +124,22 @@ pub(super) fn pair(args: &[OsString]) -> Result<()> {
         scopes.extend(SCOPES.iter().map(|s| s.to_string()));
     }
     let (code, exp) = issue_code(&dir, &scopes, "one-time-token", Some(&label), ttl)?;
-    let pairing_url = format!("{origin}/pair#token={code}");
+    let pairing_url = match super::share::url(&dir) {
+        Some(tunnel) => super::share::hosted_link(&tunnel, &code)?,
+        None => format!("{origin}/pair#token={code}"),
+    };
     let app_link = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("pairingUrl", &pairing_url)
         .finish();
-    let qr = qrcodegen::QrCode::encode_text(&pairing_url, qrcodegen::QrCodeEcc::Medium)?;
+    print_qr(&pairing_url)?;
+    println!(
+        "\nPairing URL: {pairing_url}\nApp link: t3code://pair?{app_link}\nToken: {code}\nExpires: {exp}"
+    );
+    Ok(())
+}
+
+fn print_qr(text: &str) -> Result<()> {
+    let qr = qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium)?;
     for y in (-2..qr.size() + 2).step_by(2) {
         let row: String = (-2..qr.size() + 2)
             .map(|x| match (qr.get_module(x, y), qr.get_module(x, y + 1)) {
@@ -140,8 +151,16 @@ pub(super) fn pair(args: &[OsString]) -> Result<()> {
             .collect();
         println!("{row}");
     }
+    Ok(())
+}
+
+pub(super) fn print_share_link(dir: &Path, tunnel: &str) -> Result<()> {
+    let scopes: Vec<_> = SCOPES.iter().map(|scope| scope.to_string()).collect();
+    let (code, expires) = issue_code(dir, &scopes, "one-time-token", Some("serve --share"), 300_000)?;
+    let link = super::share::hosted_link(tunnel, &code)?;
+    print_qr(&link)?;
     println!(
-        "\nPairing URL: {pairing_url}\nApp link: t3code://pair?{app_link}\nToken: {code}\nExpires: {exp}"
+        "\nPairing link: {link}\nExpires: {expires}\nA new address can take a minute to start working.\nAnyone with this link can control this computer until it is used.\nFor another device, run `appz-code serve --share` again. Ctrl+C in the sharing window stops it."
     );
     Ok(())
 }
@@ -210,7 +229,7 @@ pub(super) fn startup_url(dir: &Path, origin: &str) -> Result<String> {
     let (code, _) = issue_code(dir, &scopes, "administrative-bootstrap", None, 300_000)?;
     Ok(format!("{origin}/pair#token={code}"))
 }
-fn local_origin(dir: &Path) -> Result<String> {
+pub(super) fn local_origin(dir: &Path) -> Result<String> {
     let owner = Connection::open_with_flags(
         dir.join("server-owner.sqlite"),
         OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -346,6 +365,7 @@ pub(crate) struct Authority {
     pub(super) terminals: super::terminal::Manager,
     pub(super) mcp_uploads: super::attachments::McpUploads,
     pub(crate) html_preview_themes: super::html_preview_theme::Viewers,
+    pub(crate) tool_exposure: crate::mcp_server::tool_search::Loaded,
     pub(super) previews: super::preview_sessions::Sessions,
     path: PathBuf,
     state_reads: Mutex<Option<Connection>>,
@@ -425,6 +445,7 @@ impl Authority {
             terminals: super::terminal::Manager::new(dir),
             mcp_uploads: Default::default(),
             html_preview_themes: Default::default(),
+            tool_exposure: Default::default(),
             previews: Default::default(),
         })
     }
@@ -672,6 +693,14 @@ impl Authority {
     pub fn dir(&self) -> &Path {
         self.path.parent().expect("database parent")
     }
+    /// A deleted thread keeps no terminals or preview tabs.
+    pub(crate) fn release_deleted_thread(&self, thread: &str) {
+        let _ = self.terminals.rpc(
+            "terminal.close",
+            &json!({"threadId":thread,"deleteHistory":true}),
+        );
+        self.previews.close(thread, None);
+    }
     pub(crate) fn close_idle_terminals(&self, thread: &str) {
         self.terminals.close_on_settle(thread);
     }
@@ -682,6 +711,39 @@ impl Authority {
     }
     pub(crate) fn close_preview_tab(&self, thread: &str, tab: &str) {
         self.previews.close(thread, Some(tab));
+    }
+    /// The project a request is about: its thread's, the one it names, or its directory's.
+    pub(super) fn project_of(&self, input: &Value) -> Option<String> {
+        let db = db(&self.path).ok()?;
+        let find = |sql: &str, key: &str| -> Option<String> {
+            db.query_row(sql, [input[key].as_str()?], |row| row.get(0))
+                .ok()
+        };
+        find(
+            "SELECT project_id FROM orchestration_v2_projection_threads WHERE thread_id=?1",
+            "threadId",
+        )
+        .or_else(|| input["projectId"].as_str().map(str::to_owned))
+        .or_else(|| {
+            find(
+                "SELECT project_id FROM projection_projects WHERE workspace_root=?1 AND deleted_at IS NULL",
+                "cwd",
+            )
+        })
+    }
+    /// Whether `cwd` is a project's folder that pulls its default branch by itself.
+    pub(super) fn auto_pull(&self, cwd: &str, settings: &serde_json::Value) -> bool {
+        let Ok(db) = db(&self.path) else {
+            return false;
+        };
+        db.query_row(
+            "SELECT project_id, auto_pull FROM projection_projects WHERE workspace_root=?1 AND deleted_at IS NULL",
+            [cwd],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)),
+        )
+        .is_ok_and(|(project, stored)| {
+            crate::project_scripts::auto_pull(settings, &project, stored == Some(1))
+        })
     }
     /// The thread's `enableAgentBrowserAccess`; its project's override wins.
     pub(crate) fn agent_browser_access(&self, thread: &str) -> std::result::Result<bool, String> {
@@ -913,9 +975,10 @@ impl Authority {
         if !grants.iter().any(|s| s == "orchestration:operate") {
             return Err(StatusCode::FORBIDDEN);
         }
-        let (project, settings) =
+        let (project, settings, deleted) =
             crate::project_cli::apply(&tx, payload).map_err(|_| StatusCode::BAD_REQUEST)?;
         tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        deleted.clear(self.dir(), |thread| self.release_deleted_thread(thread));
         let id = payload["projectId"].as_str().unwrap_or_default();
         super::save_project_settings(self.dir(), id, settings)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -1068,10 +1131,12 @@ impl Authority {
             self.active_dpop(id, Some(thumbprint)).map_err(|_| "invalid_credential")?;
             connect_exchange::consume_proof(self, proof, &Method::GET, url, thumbprint, token)?;
         } else {
-            if !local || proof.is_some() {
+            if proof.is_some() {
                 return Err("invalid_credential");
             }
-            self.active(id, None).or_else(|_| self.active_bearer(id, None))
+            // A bearer session's ticket works from any origin, a cookie session's only from this one.
+            self.active_bearer(id, None)
+                .or_else(|error| if local { self.active(id, None) } else { Err(error) })
                 .map_err(|_| "invalid_credential")?;
         }
         Ok(id.into())
@@ -1087,6 +1152,15 @@ impl Authority {
                     .as_array()
                     .is_some_and(|grants| grants.iter().any(|g| g == scope))
             })
+    }
+    /// The scopes the session holds, as a pairing it asks for may carry no more.
+    pub(crate) fn scopes(&self, id: &str) -> Vec<String> {
+        self.active_client(id)
+            .ok()
+            .and_then(|v| v["permissions"].as_array().map(|grants| {
+                grants.iter().filter_map(|g| g.as_str().map(str::to_owned)).collect()
+            }))
+            .unwrap_or_default()
     }
     /// Node's `clientSessionLabel`: the session's label, or its browser and system.
     pub(crate) fn client_session_label(&self, id: &str) -> String {

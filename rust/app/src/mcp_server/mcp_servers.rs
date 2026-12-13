@@ -1,6 +1,8 @@
 //! MCP `t3_mcp_servers_read` and `t3_mcp_server_update`, as Node's
 //! `apps/server/src/mcp/toolkits/environment` serves them. Sensitive values live in the secret
 //! store under Node's `mcpServerSecretName`, never in settings.json.
+pub(crate) mod settings;
+
 use super::access::{Failure, unavailable};
 use crate::serve::rpc_config::{edit_settings_with_secrets, effective_saved_settings};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -172,9 +174,13 @@ fn trimmed(value: &Value) -> Option<String> {
         .map(Into::into)
 }
 
-/// `name` as Node's `McpServerName` decodes it.
 fn server_name(args: &Value) -> Option<String> {
-    let name = trimmed(&args["name"])?;
+    valid_name(args["name"].as_str()?)
+}
+
+/// `name` as Node's `McpServerName` decodes it.
+fn valid_name(name: &str) -> Option<String> {
+    let name = name.trim().to_owned();
     let mut chars = name.chars();
     (name.len() <= 48
         && chars.next().is_some_and(|c| c.is_ascii_lowercase())

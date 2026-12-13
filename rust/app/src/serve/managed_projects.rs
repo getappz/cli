@@ -68,7 +68,7 @@ fn usable_scratch_root(dir: &Path) -> Result<PathBuf, String> {
     Ok(root)
 }
 
-fn ensure_scratch(dir: &Path) -> Result<Value, String> {
+pub(super) fn ensure_scratch(dir: &Path) -> Result<Value, String> {
     let root = usable_scratch_root(dir)?;
     fs::create_dir_all(&root)
         .map_err(|_| "Failed to create the folder for threads without a project.")?;
@@ -91,10 +91,9 @@ fn ensure_scratch(dir: &Path) -> Result<Value, String> {
     Ok(json!({"projectId":id}))
 }
 
-/// Node's `newProjectFolderName`.
-fn folder_name(name: &str) -> String {
-    let folded: String = name
-        .chars()
+/// Node's `foldLatinDiacritics`.
+pub(super) fn fold_latin(text: &str) -> String {
+    text.chars()
         // Latin letters that decomposition leaves whole.
         .map(|letter| match letter {
             'Ŀ' => "L".into(),
@@ -127,7 +126,12 @@ fn folder_name(name: &str) -> String {
         .collect::<String>()
         .nfkd()
         .filter(|mark| !('\u{300}'..='\u{36f}').contains(mark))
-        .collect::<String>()
+        .collect()
+}
+
+/// Node's `newProjectFolderName`.
+fn folder_name(name: &str) -> String {
+    let folded: String = fold_latin(name)
         .to_lowercase();
     let mut slug = folded
         .split(|c: char| !c.is_ascii_lowercase() && !c.is_ascii_digit())

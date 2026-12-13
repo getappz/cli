@@ -1433,7 +1433,7 @@ fn stop_child(
         }
     }
     touched.push(child.to_owned());
-    remote::stop_all(tx, child, at)?;
+    remote::stop_all(tx, child, Some(reason), at)?;
     for mut task in rows(tx, "SELECT payload_json FROM orchestration_v2_projection_subagents WHERE thread_id=?1
         AND origin='app_owned' AND child_thread_id IS NOT NULL AND status IN ('idle','pending','running','waiting')", [child])?
     {

@@ -77,6 +77,8 @@ export async function signIn({ origin, cli }, scopes = []) {
     "orchestration:read",
     "--scope",
     "orchestration:operate",
+    "--scope",
+    "terminal:operate",
     ...scopes.flatMap((scope) => ["--scope", scope]),
   )
     .match(/^Token: (.+)$/m)[1]
@@ -89,7 +91,9 @@ export async function signIn({ origin, cli }, scopes = []) {
   NodeAssert.equal(browser.status, 200);
   await browser.body.cancel();
   const session = { origin, cookie: browser.headers.getSetCookie()[0].split(";", 1)[0] };
-  return (tag, payload) => dispatch(session, tag, payload);
+  return Object.assign((tag, payload) => dispatch(session, tag, payload), {
+    cookie: session.cookie,
+  });
 }
 
 /** Starts one server with one running parent thread and runs `run` as that thread. */
@@ -124,7 +128,8 @@ export async function withParent(native, { scratch, settings, runtimeMode, scope
       );
       const post = mcp.url ? overHttp(mcp) : overStdio(mcp, env, children);
       const endTurn = () => NodeFSP.writeFile(mcpFile + ".end", "end");
-      await run({ agent: await mcpClient(post), db, state, ui, endTurn, restart });
+      const agent = await mcpClient(post);
+      await run({ agent, db, state, ui, endTurn, restart, server, cookie: ui.cookie });
     } finally {
       for (const bridge of children) bridge.kill();
     }

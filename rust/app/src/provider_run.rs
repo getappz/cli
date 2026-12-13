@@ -627,6 +627,14 @@ impl Tree {
         &mut self.child
     }
 
+    /// Kills the tree and, on Windows, returns once none of it runs, so its folder can go.
+    pub(crate) fn stop(self) {
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            windows::end(job);
+        }
+    }
+
     #[cfg(unix)]
     pub(crate) fn terminate(&self) {
         // The unreaped child keeps this PID reserved until try_wait returns its exit status.

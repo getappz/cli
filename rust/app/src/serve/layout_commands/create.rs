@@ -125,6 +125,11 @@ pub(crate) fn create(
         }),
         Err(error) => {
             if started {
+                // Node tells the teardown about the tracked checkouts only, not the project's own.
+                let told: Vec<_> = adopted
+                    .iter()
+                    .map(|(repository, _)| repository.clone())
+                    .collect();
                 let mut checkouts = adopted;
                 if project_is_worktree
                     && unadoptable(layout.project_root, layout.project_path, layout.branch)
@@ -132,7 +137,7 @@ pub(crate) fn create(
                 {
                     checkouts.push((layout.project_root.into(), layout.project_path.into()));
                 }
-                roll_back(db, layout, &checkouts, &checked_out_from, &made_in, &asked);
+                roll_back(db, layout, &checkouts, &told, &checked_out_from, &made_in, &asked);
             }
             Err(error)
         }
@@ -143,21 +148,18 @@ fn roll_back(
     db: &Connection,
     layout: &Layout,
     checkouts: &[(PathBuf, PathBuf)],
+    told: &[PathBuf],
     checked_out_from: &[&Path],
     made_in: &[PathBuf],
     asked: &impl Fn() -> Asked,
 ) {
     if let Some(Ok(remove)) = clear(db, layout.project, layout.project_root, "remove", asked()) {
-        let repositories: Vec<_> = checkouts
-            .iter()
-            .map(|(repository, _)| repository.clone())
-            .collect();
         let folder = Folder {
             root: layout.root,
             project_path: layout.project_path,
-            branch: "",
+            branch: layout.branch,
             base_branch: "",
-            repositories: &repositories,
+            repositories: told,
         };
         if let Err(error) = run(db, remove, &folder, asked, || true) {
             eprintln!("{error}");
@@ -398,6 +400,32 @@ mod tests {
         assert!(created.unwrap_err().contains("exit code 4"));
         assert!(!root.exists());
         assert!(!has_branch(fixture.repo.path(), "feature"));
+    }
+
+    #[test]
+    fn a_rollback_teardown_gets_the_branch_and_no_project_repository() {
+        let (create, remove) = if cfg!(windows) {
+            (
+                "git worktree add -q -b %T3_WORKTREE_BRANCH% %T3_WORKTREE_PROJECT_PATH% && exit 4",
+                "set T3_WORKTREE_ > %T3_PROJECT_ROOT%\\removed.txt",
+            )
+        } else {
+            (
+                "git worktree add -q -b \"$T3_WORKTREE_BRANCH\" \"$T3_WORKTREE_PROJECT_PATH\" && exit 4",
+                "env | grep ^T3_WORKTREE_ > \"$T3_PROJECT_ROOT/removed.txt\"",
+            )
+        };
+        let fixture = fixture(create, remove);
+        let (_, created) = attempt(&fixture);
+        assert!(created.is_err());
+        let told = fs::read_to_string(fixture.repo.path().join("removed.txt")).unwrap();
+        assert!(told.contains("T3_WORKTREE_BRANCH=feature"), "{told}");
+        assert!(
+            told.lines()
+                .filter(|line| line.starts_with("T3_WORKTREE_REPOSITORIES="))
+                .all(|line| line.trim() == "T3_WORKTREE_REPOSITORIES="),
+            "{told}"
+        );
     }
 
     #[test]

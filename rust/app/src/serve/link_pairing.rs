@@ -132,8 +132,21 @@ pub(super) async fn handle(authority: Arc<Authority>, request: Request) -> Respo
         let unauthorized = || {
             answer(StatusCode::UNAUTHORIZED, "EnvironmentHttpUnauthorizedError", "Only a linked environment's session is accepted here.")
         };
-        let Some(caller) = token.and_then(|token| authority.link_principal(&token).ok()) else {
-            return unauthorized();
+        let caller = match token.map(|token| authority.link_principal(&token)) {
+            Some(Ok(caller)) => caller,
+            // As Node: a store that could not be read is this server's failure, not the caller's.
+            Some(Err(cause))
+                if cause
+                    .downcast_ref::<rusqlite::Error>()
+                    .is_some_and(|e| !matches!(e, rusqlite::Error::QueryReturnedNoRows)) =>
+            {
+                return answer(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "EnvironmentHttpInternalServerError",
+                    "The session could not be checked.",
+                );
+            }
+            _ => return unauthorized(),
         };
         let Some((scopes, client_label, link)) = decode(&body) else {
             return answer(StatusCode::BAD_REQUEST, "HttpApiDecodeError", "The request is not a client pairing request.");

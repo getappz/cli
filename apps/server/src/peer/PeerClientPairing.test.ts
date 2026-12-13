@@ -230,6 +230,19 @@ it.effect("only a full-access link's own session reaches the box's pairing route
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+it.effect("a session store that cannot be read is a server error, not a refusal", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveBox();
+      const a = yield* makeLaptop;
+      yield* linkTo(a.links, b, "full-access");
+      const linkToken = yield* linkTokenOf(a);
+      yield* b.sql`DROP TABLE auth_sessions`;
+      expect(yield* askBox(b, linkToken)).toBe(500);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
 it.effect("pairs no client while Linked environments is off on either side", () =>
   Effect.scoped(
     Effect.gen(function* () {

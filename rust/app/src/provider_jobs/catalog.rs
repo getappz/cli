@@ -517,20 +517,21 @@ fn entries(dir: &Path, settings: &Value, claude: &[Value], checked_at: &str) -> 
             }
         };
         if matches!(provider, Provider::Kiro | Provider::Fx | Provider::Antigravity | Provider::LocalAcp | Provider::Cursor | Provider::OpenCode | Provider::Pi | Provider::Muse) {
-            // Neither has a plan mode or reports a context window; fx's status brings its runtime
-            // modes (`FX_SUPPORTED_RUNTIME_MODES`) and has no slash commands.
-            entry["showInteractionModeToggle"] = false.into();
+            // None reports a context window, and only Grok Build has a plan mode; fx's status brings
+            // its runtime modes (`FX_SUPPORTED_RUNTIME_MODES`) and has no slash commands.
+            entry["showInteractionModeToggle"] = (provider == Provider::Cursor).into();
             if matches!(provider, Provider::LocalAcp | Provider::Cursor | Provider::OpenCode | Provider::Pi | Provider::Muse) {
-                entry["supportedRuntimeModes"] = match provider {
-                    Provider::Pi => json!(["approval-required", "auto-accept-edits", "full-access"]),
-                    Provider::Muse => json!(["approval-required", "full-access"]),
-                    Provider::Cursor if cfg!(windows) => json!(["approval-required", "auto", "full-access"]),
-                    Provider::Cursor => json!(["approval-required", "auto", "auto-accept-edits", "full-access"]),
-                    // External and T3-started OpenCode servers share the server API.
-                    Provider::OpenCode => json!(["approval-required", "auto-accept-edits", "full-access"]),
-                    _ => json!(["approval-required"]),
-                };
-                entry["supportsConversationRollback"] = false.into();
+                // Grok Build lists no modes, as Node's `CURSOR_PRESENTATION`, so clients offer every one.
+                if provider != Provider::Cursor {
+                    entry["supportedRuntimeModes"] = match provider {
+                        Provider::Pi => json!(["approval-required", "auto-accept-edits", "full-access"]),
+                        Provider::Muse => json!(["approval-required", "full-access"]),
+                        // External and T3-started OpenCode servers share the server API.
+                        Provider::OpenCode => json!(["approval-required", "auto-accept-edits", "full-access"]),
+                        _ => json!(["approval-required"]),
+                    };
+                }
+                entry["supportsConversationRollback"] = (provider == Provider::Cursor).into();
                 entry["supportsTextGeneration"] = false.into();
             }
             if provider == Provider::Kiro {
@@ -702,6 +703,25 @@ mod tests {
         // fx is off unless enabled.
         assert_eq!(providers[6]["status"], "disabled");
         assert_eq!(providers[6]["message"], "fx is disabled in Appz Studio settings.");
+    }
+
+    #[test]
+    fn grok_build_offers_plan_mode_and_rollback() {
+        let settings = json!({"providerInstances":{"grok":{"driver":"cursor","enabled":true}}});
+        let providers = from_settings(Path::new("catalog-test"), &settings, &[], "2026-12-08T00:00:00.000Z");
+        let grok = providers.iter().find(|p| p["instanceId"] == "grok").unwrap();
+        // Node's `CURSOR_PRESENTATION`.
+        assert_eq!(grok["showInteractionModeToggle"], true);
+        assert_eq!(grok["supportsConversationRollback"], true);
+    }
+
+    #[test]
+    fn an_enabled_grok_build_lists_no_runtime_modes() {
+        let settings = json!({"providerInstances":{"grok":{"driver":"cursor","enabled":true}}});
+        let providers = from_settings(Path::new("catalog-test"), &settings, &[], "2026-12-08T00:00:00.000Z");
+        let grok = providers.iter().find(|p| p["instanceId"] == "grok").unwrap();
+        assert_eq!(grok["enabled"], true);
+        assert!(grok.get("supportedRuntimeModes").is_none(), "{grok}");
     }
 
     #[test]

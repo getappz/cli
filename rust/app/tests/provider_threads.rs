@@ -1797,8 +1797,16 @@ fn codex_subagents_get_a_task_a_child_thread_and_their_model() {
         .query_map([rid], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).unwrap()
         .collect::<Result<_, _>>().unwrap();
     let task = |child: &str, model: &str, result: &str|
-        (format!("thread:subagent:{child}"), "completed".to_owned(), model.to_owned(), result.to_owned());
+        (format!("thread:subagent:{}:{child}", start["threadId"].as_str().unwrap()), "completed".to_owned(), model.to_owned(), result.to_owned());
     assert_eq!(tasks, [task("child-one", "gpt-5.4-mini", "It is private."), task("child-two", "gpt-6", "Hello.")]);
+    let child: String = db.query_row(
+        "SELECT json_extract(payload_json,'$.lineage.parentThreadId') FROM orchestration_v2_projection_threads WHERE thread_id=?1",
+        [&tasks[0].0], |row| row.get(0)).unwrap();
+    assert_eq!(child, start["threadId"].as_str().unwrap());
+    let commentary: String = db.query_row(
+        "SELECT json_extract(payload_json,'$.text') FROM orchestration_v2_projection_messages WHERE thread_id=?1 AND json_extract(payload_json,'$.text')='Finishing up.'",
+        [&tasks[0].0], |row| row.get(0)).unwrap();
+    assert_eq!(commentary, "Finishing up.");
 }
 
 /// The Node server projects each Codex item as it arrives, on a provider turn of the run's active

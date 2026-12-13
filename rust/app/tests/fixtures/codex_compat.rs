@@ -29,7 +29,9 @@ pub fn run(args: &[String]) {
                 println!("{}", json!({"id":id,"result":{"thread":{"id":"child-two"},"model":"gpt-6","reasoningEffort":"low"}}));
                 notification("item/completed", "child-two",
                     json!({"turnId":"two","item":{"id":"reply","type":"agentMessage","text":"Hello."}}));
-                notification("turn/completed", "child-two", json!({"turn":{"id":"two","status":"completed"}}));
+                notification("item/completed", &session, json!({"turnId":TURN,"item":{
+                    "id":"wait","type":"collabAgentToolCall","tool":"wait",
+                    "agentsStates":{"child-two":{"status":"completed","message":"Hello."}}}}));
             }
             Some("thread/start" | "thread/resume") => {
                 resumed = request["method"] == "thread/resume";
@@ -68,7 +70,6 @@ pub fn run(args: &[String]) {
                         "id":"spawn","type":"collabAgentToolCall","tool":"spawnAgent","status":"completed",
                         "receiverThreadIds":["child-one"],"prompt":"Read package.json","model":"gpt-5.4-mini",
                         "reasoningEffort":"medium","agentsStates":{"child-one":{"status":"running","message":null}}}}));
-                    notification("turn/started", "child-one", json!({"turn":{"id":"one"}}));
                     notification("item/started", &session, json!({"turnId":TURN,"item":{
                         "id":"activity","type":"subAgentActivity","kind":"started",
                         "agentThreadId":"child-two","agentPath":"/root/say_hello"}}));
@@ -77,8 +78,11 @@ pub fn run(args: &[String]) {
                     notification("item/completed", &session,
                         json!({"turnId":TURN,"item":{"id":"answer","type":"agentMessage","text":"Delegated"}}));
                     notification("turn/completed", &session, json!({"turn":{"id":TURN,"status":"completed"}}));
+                    notification("turn/started", "child-one", json!({"turn":{"id":"one"}}));
                     notification("item/completed", "child-one",
-                        json!({"turnId":"one","item":{"id":"reply","type":"agentMessage","text":"It is private."}}));
+                        json!({"turnId":"one","item":{"id":"reply","type":"agentMessage","text":"It is private.","phase":"final_answer"}}));
+                    notification("item/completed", "child-one",
+                        json!({"turnId":"one","item":{"id":"comment","type":"agentMessage","text":"Finishing up.","phase":"commentary"}}));
                     notification("turn/completed", "child-one", json!({"turn":{"id":"one","status":"completed"}}));
                     continue;
                 }

@@ -33,6 +33,7 @@ impl Subagents {
         if !self.children.insert(child.to_owned()) {
             return Ok(());
         }
+        self.working.insert(child.to_owned());
         let known = spawn["model"].is_string();
         event(spawn, emit)?;
         // Multi-agent v2 does not say which model the child runs.
@@ -157,6 +158,32 @@ impl Subagents {
         };
         let known = self.children.contains(thread);
         match method {
+            "thread/settings/updated" if known => {
+                let settings = &params["threadSettings"];
+                if let Some(model) = settings["model"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|model| !model.is_empty())
+                {
+                    event(
+                        json!({"type":"model","thread":thread,"model":model,
+                        "effort":settings["effort"],"tier":settings["serviceTier"]}),
+                        emit,
+                    )?;
+                }
+            }
+            "model/rerouted" if known => {
+                if let Some(model) = params["toModel"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|model| !model.is_empty())
+                {
+                    event(
+                        json!({"type":"model","thread":thread,"model":model,"preserveOptions":true}),
+                        emit,
+                    )?;
+                }
+            }
             "turn/started" => {
                 self.working.insert(thread.to_owned());
                 if known {

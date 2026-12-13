@@ -624,6 +624,9 @@ fn run_on(
                 if matches!(item["type"].as_str(), Some("subAgentActivity" | "collabAgentToolCall")) =>
             {
                 subagents.item(server, method == "item/completed", item, &mut emit)?;
+                if subagents.idle() && let Some(completed) = finished.take() {
+                    return Ok(completed);
+                }
             }
             "item/started" | "item/completed" => {
                 if let Some(mut item) = work_item(item, method == "item/completed") {

@@ -90,8 +90,9 @@ fn message(
     at: &str,
 ) -> Result<()> {
     let child = task["childThreadId"].as_str().unwrap_or_default();
-    let mid = format!("message:provider:codex:native-item:{native_item}");
-    let item_id = format!("turn-item:provider:codex:native-item:{native_item}");
+    let task_id = task["id"].as_str().unwrap_or_default();
+    let mid = format!("message:{task_id}:native-item:{native_item}");
+    let item_id = format!("turn-item:{task_id}:native-item:{native_item}");
     let user = role == "user";
     let node = format!("{}:thread-root", task["id"].as_str().unwrap_or_default());
     let mut message = json!({"id":mid,"threadId":child,"runId":null,"nodeId":node,"role":role,"text":text,
@@ -233,9 +234,9 @@ fn spawn(
     let ordinal: i64 = tx.query_row(
         "SELECT count(*)+1 FROM orchestration_v2_projection_subagents WHERE thread_id=?1 AND run_id=?2",
         params![tid, rid], |row| row.get(0))?;
-    let child_thread = format!("thread:subagent:{child}");
-    let task_id = format!("node:provider:codex:native-item:{item}");
-    let provider_thread = format!("provider-thread:provider:codex:native-thread:{child}");
+    let child_thread = format!("thread:subagent:{tid}:{child}");
+    let task_id = format!("node:provider:codex:{tid}:native-item:{item}");
+    let provider_thread = format!("provider-thread:provider:codex:{tid}:native-thread:{child}");
     let prompt = change["prompt"].as_str().unwrap_or("");
     let title = change["title"].as_str();
     let thread_title = delegation::child_title(
@@ -387,7 +388,7 @@ pub(super) fn apply(
         .query_row(
             "SELECT payload_json FROM orchestration_v2_projection_subagents
          WHERE thread_id=?1 AND child_thread_id=?2 AND origin='provider_native'",
-            params![tid, format!("thread:subagent:{child}")],
+            params![tid, format!("thread:subagent:{tid}:{child}")],
             |row| row.get(0),
         )
         .optional()?;
@@ -404,12 +405,15 @@ pub(super) fn apply(
             let Some(model) = change["model"].as_str() else {
                 return Ok(());
             };
-            let next = selection(
+            let mut next = selection(
                 &task["providerInstanceId"],
                 model,
                 &change["effort"],
                 &change["tier"],
             );
+            if change["preserveOptions"] == true && task["modelSelection"]["options"].is_array() {
+                next["options"] = task["modelSelection"]["options"].clone();
+            }
             if task["modelSelection"] == next {
                 return Ok(());
             }
@@ -530,7 +534,7 @@ mod tests {
         let task = |child: &str| -> Value {
             let raw: String = tx.query_row(
                 "SELECT payload_json FROM orchestration_v2_projection_subagents WHERE child_thread_id=?1",
-                [format!("thread:subagent:{child}")], |row| row.get(0)).unwrap();
+                [format!("thread:subagent:thread:{child}")], |row| row.get(0)).unwrap();
             serde_json::from_str(&raw).unwrap()
         };
 
@@ -544,6 +548,10 @@ mod tests {
             json!({"instanceId":"codex","model":"gpt-5-mini","options":[{"id":"reasoningEffort","value":"medium"}]})
         );
         apply(json!({"type":"message","thread":"one","item":"reply","text":"It is private."}));
+        apply(
+            json!({"type":"message","thread":"one","item":"comment","text":"Finishing up.","final":false}),
+        );
+        assert_eq!(task("one")["result"], "It is private.");
         apply(json!({"type":"status","thread":"one","status":"completed"}));
         assert_eq!(
             (&task("one")["status"], &task("one")["result"]),
@@ -562,7 +570,7 @@ mod tests {
         // Its thread inherits the parent's model but not its effort.
         let inherited: String = tx.query_row(
             "SELECT json_extract(payload_json,'$.modelSelection') FROM orchestration_v2_projection_threads
-             WHERE thread_id='thread:subagent:two'", [], |row| row.get(0)).unwrap();
+             WHERE thread_id='thread:subagent:thread:two'", [], |row| row.get(0)).unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&inherited).unwrap(),
             json!({"instanceId":"codex","model":"gpt-5","options":[]})
@@ -570,13 +578,20 @@ mod tests {
         apply(json!({"type":"model","thread":"two","model":"gpt-6","effort":"low","tier":null}));
         assert_eq!(task("two")["model"], "gpt-6");
 
+        apply(json!({"type":"model","thread":"two","model":"gpt-6-fast","preserveOptions":true}));
+        assert_eq!(task("two")["modelSelection"]["options"][0]["value"], "low");
+        assert_eq!(task("two")["model"], "gpt-6-fast");
+
         provider_turn::end(&tx, "run", "completed", &at, None).unwrap();
         assert_eq!(task("two")["status"], "interrupted");
         let messages: Vec<String> = tx.prepare(
             "SELECT json_extract(payload_json,'$.text') FROM orchestration_v2_projection_messages
-             WHERE thread_id='thread:subagent:one' ORDER BY rowid").unwrap()
+             WHERE thread_id='thread:subagent:thread:one' ORDER BY rowid").unwrap()
             .query_map([], |row| row.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
-        assert_eq!(messages, ["Read package.json", "It is private."]);
+        assert_eq!(
+            messages,
+            ["Read package.json", "It is private.", "Finishing up."]
+        );
         let items: Vec<(String, String)> = tx.prepare(
             "SELECT status,json_extract(payload_json,'$.childThreadId') FROM orchestration_v2_projection_turn_items
              WHERE thread_id='thread' AND type='subagent' ORDER BY ordinal").unwrap()
@@ -584,14 +599,20 @@ mod tests {
         assert_eq!(
             items,
             [
-                ("completed".to_owned(), "thread:subagent:one".to_owned()),
-                ("interrupted".to_owned(), "thread:subagent:two".to_owned()),
+                (
+                    "completed".to_owned(),
+                    "thread:subagent:thread:one".to_owned()
+                ),
+                (
+                    "interrupted".to_owned(),
+                    "thread:subagent:thread:two".to_owned()
+                ),
             ]
         );
         let lineage: String = tx
             .query_row(
                 "SELECT json_extract(payload_json,'$.lineage.relationshipToParent')
-             FROM orchestration_v2_projection_threads WHERE thread_id='thread:subagent:one'",
+             FROM orchestration_v2_projection_threads WHERE thread_id='thread:subagent:thread:one'",
                 [],
                 |row| row.get(0),
             )

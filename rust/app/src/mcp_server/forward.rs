@@ -232,7 +232,7 @@ fn refuses_before_position((code, message): &PeerRefusal) -> bool {
 }
 
 /// The tool's answer there: its value, or its refusal with the peer's own code.
-fn decode(result: Value) -> Result<Value, PeerRefusal> {
+pub(crate) fn decode(result: Value) -> Result<Value, PeerRefusal> {
     let text: String = result["content"]
         .as_array()
         .into_iter()
@@ -265,7 +265,7 @@ fn decode(result: Value) -> Result<Value, PeerRefusal> {
 }
 
 /// A peer's failure code, kept when it is one this version knows.
-fn code(code: &str) -> &'static str {
+pub(crate) fn code(code: &str) -> &'static str {
     const CODES: &[&str] = &[
         "invalid_request",
         "capability_denied",

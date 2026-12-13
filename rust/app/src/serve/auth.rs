@@ -395,6 +395,7 @@ pub(crate) struct Authority {
     pub(super) terminals: super::terminal::Manager,
     pub(super) mcp_uploads: super::attachments::McpUploads,
     pub(crate) html_preview_themes: super::html_preview_theme::Viewers,
+    pub(crate) tool_exposure: crate::mcp_server::tool_search::Loaded,
     pub(super) previews: super::preview_sessions::Sessions,
     path: PathBuf,
     state_reads: Mutex<Option<Connection>>,
@@ -474,6 +475,7 @@ impl Authority {
             terminals: super::terminal::Manager::new(dir),
             mcp_uploads: Default::default(),
             html_preview_themes: Default::default(),
+            tool_exposure: Default::default(),
             previews: Default::default(),
         })
     }

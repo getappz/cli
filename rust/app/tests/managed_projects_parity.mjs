@@ -95,7 +95,17 @@ async function withServer(native, run) {
         credential: native
           ? NodeChildProcess.execFileSync(
               native,
-              ["pair", "--base-dir", home, "--scope", read, "--scope", operate],
+              [
+                "pair",
+                "--base-dir",
+                home,
+                "--scope",
+                read,
+                "--scope",
+                operate,
+                "--scope",
+                "source-control:write",
+              ],
               { cwd: root, env, encoding: "utf8", timeout: 30_000, windowsHide: true },
             )
               .match(/^Token: (.+)$/m)[1]
@@ -140,14 +150,38 @@ async function session({ origin, request, cookie }) {
   );
   await NodeEvents.once(socket, "open", { signal: AbortSignal.timeout(10_000) });
   const waiting = new Map();
+  const streams = new Map();
   socket.addEventListener("message", (event) => {
     const frame = JSON.parse(event.data);
     if (frame._tag === "Ping") socket.send(JSON.stringify({ _tag: "Pong" }));
     if (frame._tag === "Exit") waiting.get(frame.requestId)?.(frame.exit);
+    if (frame._tag === "Chunk") {
+      socket.send(JSON.stringify({ _tag: "Ack", requestId: frame.requestId }));
+      streams.get(frame.requestId)?.(frame.values);
+    }
   });
   let next = 0;
   return {
     close: () => socket.close(),
+    /** The first value of a subscription that `done` accepts. */
+    until: (tag, payload, done) => {
+      const id = String(++next);
+      return new Promise((resolve, reject) => {
+        void NodeTimersPromises.setTimeout(60_000, undefined, { ref: false }).then(() =>
+          reject(new Error(tag + " never showed what was expected")),
+        );
+        waiting.set(id, (exit) => reject(new Error(tag + " ended: " + JSON.stringify(exit))));
+        streams.set(id, (values) => {
+          const found = values.find(done);
+          if (found === undefined) return;
+          streams.delete(id);
+          waiting.delete(id);
+          socket.send(JSON.stringify({ _tag: "Interrupt", requestId: id }));
+          resolve(found);
+        });
+        socket.send(JSON.stringify({ _tag: "Request", id, tag, headers: [], payload }));
+      });
+    },
     call: (tag, payload) => {
       const id = String(++next);
       const exit = new Promise((resolve, reject) => {
@@ -313,6 +347,227 @@ async function promotion({ home, state, client, number, folder, call, answers })
   });
 }
 
+/** `threads.moveWorkspace`, and what the other workspace RPCs refuse. */
+async function moves({ home, state, client, number, folder, answers }) {
+  const answer = async (label, tag, payload) => {
+    const exit = await client.call(tag, payload);
+    if (exit._tag !== "Success") {
+      const error = exit.cause?.[0]?.error ?? {};
+      const said = error.message ?? error.detail ?? error.target;
+      answers.push({ label, tag: error._tag, error: said && folder(said) });
+      return;
+    }
+    const value = { ...exit.value };
+    if (value.projectId) value.projectId = number(value.projectId);
+    // A taken folder name gets a random suffix.
+    if (value.cwd) {
+      value.cwd = folder(value.cwd)
+        .replace(/\d{4}-\d\d-\d\d/, "<date>")
+        .replace(/-[0-9a-f]{8}$/, "-<random>");
+    }
+    if (value.repositories) {
+      value.projectId = number(value.projectId);
+      for (const key of ["root", "anchor", "projectRoot", "projectPath"]) {
+        value[key] = folder(value[key]);
+      }
+      value.repositories = value.repositories.map((entry) => ({
+        name: entry.name,
+        repository: folder(entry.repositoryPath),
+        worktree: folder(entry.worktreePath),
+      }));
+    }
+    answers.push({ label, value });
+  };
+  const move = (label, threadId, target) =>
+    answer(label, "threads.moveWorkspace", { threadId, target });
+
+  const scratch = (await client.call("projects.ensureScratch", {})).value.projectId;
+  const plain = NodePath.join(home, "plain");
+  await NodeFSP.mkdir(plain);
+  seedThread(state, scratch, "moving", null);
+  seedThread(state, scratch, "working", null);
+  seedRun(state, "working", "running");
+  await move("unknown thread", "nobody", { type: "scratch" });
+  await move("busy thread", "working", { type: "scratch" });
+  await move("own folder", "moving", { type: "scratch" });
+  await move("relative", "moving", { type: "directory", path: "some/where" });
+  await move("gone", "moving", { type: "directory", path: NodePath.join(home, "gone") });
+  await move("directory", "moving", { type: "directory", path: plain });
+  const app = projects(state).find(
+    (row) => folder(row.workspace_root) === "<home>/projects/my-app",
+  );
+  await move("not a project", "moving", { type: "project", projectId: "nothing" });
+  await move("to a project", "moving", { type: "project", projectId: app.project_id });
+  await move("project directory present", "moving", {
+    type: "project-directory",
+    path: plain,
+  });
+  await move("back to no project", "moving", { type: "scratch" });
+
+  await answer("cancel nothing", "worktreeSetup.cancel", { threadId: "moving" });
+  await answer("reveal nothing", "shell.openInEditor", {
+    editor: "file-manager",
+    cwd: NodePath.join(home, "gone"),
+    reveal: true,
+  });
+
+  // A worktree thread of `my-app`, which tracks its sibling `my-app-2`.
+  const root = NodePath.join(home, "wt", "one");
+  const checkout = NodePath.join(root, "my-app");
+  const tracked = NodePath.join(home, "projects", "my-app-2");
+  NodeChildProcess.execFileSync("git", ["worktree", "add", "-b", "t3-add", checkout], {
+    cwd: app.workspace_root,
+    windowsHide: true,
+    stdio: "pipe",
+  });
+  seedThread(state, app.project_id, "adding", checkout);
+  {
+    using db = open(state);
+    db.prepare(
+      `UPDATE orchestration_v2_projection_threads
+        SET payload_json=json_set(payload_json,'$.branch','t3-add') WHERE thread_id='adding'`,
+    ).run();
+    db.prepare("UPDATE projection_projects SET tracked_folders_json=? WHERE project_id=?").run(
+      JSON.stringify([{ name: "Second", path: tracked }]),
+      app.project_id,
+    );
+    db.prepare(
+      `INSERT INTO task_folders(root,real_root,project_id,project_root,anchor,project_path,
+        project_is_worktree,repositories_json,created_at) VALUES (?,?,?,?,?,?,1,'[]',?)`,
+    ).run(
+      root,
+      root,
+      app.project_id,
+      app.workspace_root,
+      NodePath.dirname(app.workspace_root),
+      checkout,
+      seededAt,
+    );
+  }
+  const add = (label, threadId, repositoryPath) =>
+    answer(label, "workspace.addTaskFolderRepository", { threadId, repositoryPath });
+  await add("no worktree", "moving", tracked);
+  await add("untracked", "adding", plain);
+  await add("added", "adding", tracked);
+  await add("added twice", "adding", tracked);
+  const head = NodeChildProcess.execFileSync("git", ["symbolic-ref", "--short", "HEAD"], {
+    cwd: NodePath.join(root, "my-app-2"),
+    encoding: "utf8",
+    windowsHide: true,
+  });
+  answers.push({ label: "added branch", value: head.trim() });
+}
+
+/** `worktreeSetup.cancel` while the setup script of a launch into a worktree runs. */
+async function cancellation({ home, state, client, folder, answers }) {
+  // The script connects and stays connected: the connection closing is the process ending.
+  const server = NodeNet.createServer().listen(0, "127.0.0.1");
+  await NodeEvents.once(server, "listening");
+  const connected = NodeEvents.once(server, "connection", { signal: AbortSignal.timeout(60_000) });
+  const script = NodePath.join(home, "hold.mjs");
+  await NodeFSP.writeFile(
+    script,
+    'import * as fs from "node:fs";\nimport * as net from "node:net";\n' +
+      'fs.writeFileSync("left-by-setup.txt", "");\n' +
+      'net.connect(Number(process.argv[2]), "127.0.0.1");\n',
+  );
+  const app = projects(state).find(
+    (row) => folder(row.workspace_root) === "<home>/projects/my-app",
+  );
+  const git = (...args) =>
+    NodeChildProcess.execFileSync("git", args, {
+      cwd: app.workspace_root,
+      encoding: "utf8",
+      windowsHide: true,
+    }).trim();
+  const succeed = async (tag, payload) => {
+    const exit = await client.call(tag, payload);
+    NodeAssert.equal(exit._tag, "Success", JSON.stringify(exit));
+    return exit.value;
+  };
+  try {
+    await succeed("projects.mutate", {
+      type: "project.update",
+      commandId: "cancel-setup-script",
+      projectId: app.project_id,
+      scripts: [
+        {
+          id: "hold",
+          name: "Hold",
+          command: `node "${script.replaceAll("\\", "/")}" ${server.address().port}`,
+          icon: "configure",
+          runOnWorktreeCreate: true,
+          async: false,
+        },
+      ],
+    });
+    const threadId = "cancelled-setup";
+    await succeed("orchestration.launchThread", {
+      commandId: "cancel-setup-launch",
+      projectId: app.project_id,
+      threadId,
+      title: "Cancelled setup",
+      modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      workspaceStrategy: {
+        type: "worktree",
+        baseRef: git("symbolic-ref", "--short", "HEAD"),
+        branch: "cancel-me",
+      },
+      initialMessage: { text: "Never sent", attachments: [] },
+    });
+    const [socket] = await connected;
+    const ended = new Promise((done) => socket.on("error", () => {}).once("close", done));
+    socket.resume();
+    const setup = (done) => client.until("subscribeWorktreeSetup", { threadId }, done);
+    const running = await setup((snapshot) => snapshot?.worktreePath);
+    answers.push({
+      label: "cancel setup",
+      value: await succeed("worktreeSetup.cancel", { threadId }),
+    });
+    await ended;
+    // The run fails last, after the worktree and the thread's record of it are gone.
+    await client.until("orchestration.subscribeThread", { threadId }, (value) =>
+      JSON.stringify(value).includes("Workspace preparation failed: Worktree setup cancelled."),
+    );
+    const snapshot = await setup((value) => value?.phase !== "running");
+    using db = open(state);
+    answers.push({
+      label: "after cancel",
+      value: {
+        phase: snapshot.phase,
+        error: snapshot.error,
+        stages: snapshot.stages.map((stage) => [stage.id, stage.status]),
+        thread: db
+          .prepare(
+            `SELECT json_extract(payload_json,'$.branch') AS branch,
+              json_extract(payload_json,'$.worktreePath') AS worktree
+              FROM orchestration_v2_projection_threads WHERE thread_id=?`,
+          )
+          .all(threadId)
+          .map((row) => ({ branch: row.branch, worktree: row.worktree })),
+        runs: db
+          .prepare("SELECT status FROM orchestration_v2_projection_runs WHERE thread_id=?")
+          .all(threadId)
+          .map((row) => row.status),
+        folderLeft: await NodeFSP.access(running.worktreePath).then(
+          () => true,
+          () => false,
+        ),
+        branchLeft: git("branch", "--list", "cancel-me"),
+        worktreeListed: git("worktree", "list", "--porcelain").includes("cancel-me"),
+      },
+    });
+    answers.push({
+      label: "cancel again",
+      value: await succeed("worktreeSetup.cancel", { threadId }),
+    });
+  } finally {
+    server.close();
+  }
+}
+
 async function scenario(context) {
   const { state } = context;
   const home = await NodeFSP.realpath(NodePath.join(state, ".."));
@@ -376,6 +631,8 @@ async function scenario(context) {
       });
     }
     await promotion({ home, state, client, number, folder, call, answers });
+    await moves({ home, state, client, number, folder, answers });
+    await cancellation({ home, state, client, folder, answers });
   } finally {
     client.close();
   }

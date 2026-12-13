@@ -85,7 +85,7 @@
     "status": "partially-implemented",
     "nodeSource": "apps/server/src/mcp/OrchestratorMcpService.ts",
     "rustSource": "rust/app/src/provider_jobs/delegation.rs",
-    "evidence": "delegation_parity.mjs pairs async and wait delegation, the parent wake, the settled task, node, timeline item and result transfer against Node through a fixture Codex (Windows run). Rust refuses isolation \"worktree\" and linked-environment targets, ignores `role`, does not wait for a child's provider background work, restart continuations or follow-up runs as Node does, queues a wake on a running parent rather than steering it, and Stop on the parent drops later wakes but leaves running delegates working.",
+    "evidence": "delegation_parity.mjs pairs async and wait delegation, the parent wake, the settled task, node, timeline item and result transfer against Node through a fixture Codex (Windows run). delegation_parity.mjs also pairs isolation \"worktree\", and linked_delegation_parity.mjs pairs a task run in a linked environment: its result, a later send, cancel and Stop. Rust ignores `role`, does not wait for a child's provider background work, restart continuations or follow-up runs as Node does, queues a wake on a running parent rather than steering it, and Stop on the parent drops later wakes but leaves running delegates working. While the linked machine is down, a cancelled or stopped linked task still shows running; Node marks it cancelled at once.",
     "nodeDispatch": "Orchestrator toolkit delegate_task -> OrchestratorMcpService",
     "rustDispatch": "mcp_server::handle -> provider_jobs::delegate_task"
   },
@@ -203,12 +203,23 @@
   {
     "surface": "mcp",
     "name": "tool_search",
-    "status": "absent",
+    "relatedNames": ["tool_call"],
+    "status": "partially-implemented",
     "nodeSource": "apps/server/src/mcp/McpToolExposure.ts",
     "nodeDispatch": "tool_search and tool_call for clients that defer or proxy MCP tools",
-    "rustSource": "rust/app/src/mcp_server.rs",
-    "rustDispatch": "Static tool lists only",
-    "evidence": "Source reading: Rust has no tool_search or tool_call and lists every tool to every client, so tools stay reachable but deferring clients cannot trim them."
+    "rustSource": "rust/app/src/mcp_server/tool_search.rs",
+    "rustDispatch": "mcp_server::handle -> tool_search::unwrap/search",
+    "evidence": "tool_search_parity.mjs pairs a caller outside a thread; thread cases run on Rust only because Node keeps thread credentials in memory. Only a local Antigravity CLI ACP agent is launched with t3-tool-exposure (deferred-proxy). Node also sends it for Copilot (deferred, over HTTP MCP, which Rust sessions do not use) and the built-in Antigravity provider (whose Rust sessions get no T3 tools)."
+  },
+  {
+    "surface": "rpc",
+    "name": "orchestration.subscribeCommandOutput",
+    "status": "partially-implemented",
+    "nodeSource": "apps/server/src/orchestration-v2/CommandOutputHub.ts",
+    "nodeDispatch": "CommandOutputHub.subscribe",
+    "rustSource": "rust/app/src/serve/socket/subscriptions/command_output.rs",
+    "rustDispatch": "socket subscriptions -> command_output::update",
+    "evidence": "tool_search_parity.mjs pairs plain settled output, a long tail and a missing item. Rust appends what each stored snapshot adds while a command runs (unit tested, not paired). Output reaches a viewer only as often as the provider run stores it, and terminal control sequences are left for the client to apply."
   },
   {
     "surface": "rpc",
@@ -295,7 +306,6 @@
     "rustDispatch": "No declaration for any of these names",
     "evidence": "Runtime presence probe at 453ae7c3df: Node answered each name and Rust replied as it does to a made-up method. Current Rust source still has no literal for them. Presence only, with no behaviour or schema comparison.",
     "relatedNames": [
-      "cloud.getRelayClientStatus",
       "device.action",
       "device.close",
       "device.configure",
@@ -334,19 +344,13 @@
       "server.setAcpRegistryProvider",
       "server.uninstallAcpRegistryManagedBinary",
       "server.updateProvider",
-      "shell.openInEditor",
       "subscribeHtmlPreviewTheme",
-      "threadHandoff.options",
-      "threadHandoff.start",
-      "threads.moveWorkspace",
       "tools.list",
       "workflows.answer",
       "workflows.deleteDefinition",
       "workflows.getDefinition",
       "workflows.resume",
-      "workflows.saveDefinition",
-      "workspace.addTaskFolderRepository",
-      "worktreeSetup.cancel"
+      "workflows.saveDefinition"
     ]
   },
   {
@@ -380,7 +384,6 @@
       "pull_request_update",
       "read_pull_request_guide",
       "t3_pending_request",
-      "t3_thread_handoff",
       "t3_worktree_handoff",
       "unlink_pull_request",
       "unlink_pull_requests",

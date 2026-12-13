@@ -1,4 +1,5 @@
 use super::{Path, SystemTime, Value, env, fs, json, limit_sources};
+use crate::mcp_server::mcp_servers::settings as mcp_settings;
 use crate::model_selection::{DEFAULT_MODEL_SELECTION, normalize_default};
 use crate::project_scripts::{
     LEGACY_OVERRIDES, ProjectDefaults, WORKTREE_SETTINGS, normalize_worktree_setting,
@@ -228,6 +229,7 @@ pub(super) fn client_settings(saved: &Value) -> Value {
         }
     }
     crate::project_scripts::expose(saved, &mut settings);
+    mcp_settings::expose(saved, &mut settings);
     for &key in ORDINARY_SETTINGS.iter().chain(MERGED_SETTINGS) {
         if let Some(value) = saved
             .get(key)
@@ -718,9 +720,11 @@ pub(crate) fn save_project_settings(
     let Some(defaults) = defaults else {
         return Ok(());
     };
-    let written = edit_settings(dir, "projectSettingsOverrides", || true, |settings| {
-        crate::project_scripts::save_project(settings, project, &defaults)
-            .ok_or_else(|| settings_error(dir, "normalize"))
+    // Forgetting a project removes its MCP servers' secrets with them.
+    let written = edit_settings_with_secrets(dir, "projectSettingsOverrides", |settings| {
+        let before = settings.clone();
+        crate::project_scripts::save_project(settings, project, &defaults).ok_or(())?;
+        mcp_settings::plan(dir, &before, settings).map_err(drop)
     });
     match defaults {
         // Cleanup after a deletion is best-effort, as in Node.
@@ -749,6 +753,7 @@ pub(crate) fn save_settings(
     .then(limit_sources::lock_settings);
     edit_settings_inner(dir, first_key, authorized, |settings| {
         let mut secrets = limit_sources::SecretChanges::default();
+        let before = settings.clone();
         // An older client may send both maps. Apply its canonical entry last.
         for (key, value) in patch.iter().filter(|(key, _)| {
             !matches!(key.as_str(), "projectSettingsOverrides" | "worktreeCleanup")
@@ -908,6 +913,9 @@ pub(crate) fn save_settings(
                     }
                     settings[key] = Value::Object(instances);
                 }
+                "mcpServers" => {
+                    mcp_settings::patch(settings, value).ok_or_else(error)?;
+                }
                 "textGenerators" => {
                     super::models::patch_generators(dir, settings, value, &mut secrets)
                         .ok_or_else(error)?;
@@ -951,6 +959,11 @@ pub(crate) fn save_settings(
         }
         if let Some(providers) = patch.get("secretProviders") {
             super::provider_secret_reference::remove_provider_references(settings, providers);
+        }
+        for (name, value) in mcp_settings::plan(dir, &before, settings)
+            .map_err(|_| settings_error(dir, "write-file"))?
+        {
+            secrets.stage(dir.join("secrets").join(format!("{name}.bin")), value);
         }
         let idle_compaction = idle_compaction_mode(settings).to_owned();
         settings["idleCompaction"] = idle_compaction.into();

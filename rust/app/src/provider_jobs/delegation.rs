@@ -4,6 +4,8 @@
 use super::create_threads::{Caller, Failure, Outcome, broken, caller, invalid, only, text};
 use super::*;
 
+pub(super) mod remote;
+
 const NEXT: &str = "Completion wakes this thread. Do not wait on it or poll it. Continue other work, and end your turn when none is left.";
 const LIVE: &str = "('queued','preparing','starting','running','waiting')";
 const INLINE_BYTES: usize = 16_000;
@@ -385,9 +387,18 @@ fn wake_notification(db: &Connection, parent: &str, completion: &Value) -> Resul
             Some("completed") => "completed",
             _ => "unknown",
         };
-        let title = task["title"].as_str().map(str::trim).filter(|t| !t.is_empty());
-        let label = title.or_else(|| task["prompt"].as_str()).and_then(report_label);
-        reports.push((label, outcome, task["childThreadId"].as_str().map(str::to_owned)));
+        let title = task["title"]
+            .as_str()
+            .map(str::trim)
+            .filter(|t| !t.is_empty());
+        let label = title
+            .or_else(|| task["prompt"].as_str())
+            .and_then(report_label);
+        reports.push((
+            label,
+            outcome,
+            task["childThreadId"].as_str().map(str::to_owned),
+        ));
     }
     let outcome = if reports.iter().any(|r| r.1 == "failed") {
         "failed"
@@ -408,7 +419,10 @@ fn wake_notification(db: &Connection, parent: &str, completion: &Value) -> Resul
         if let Some(child) = child {
             source["childThreadId"] = child.as_str().into();
         }
-        let named = label.as_ref().map(|l| format!(" \"{l}\"")).unwrap_or_default();
+        let named = label
+            .as_ref()
+            .map(|l| format!(" \"{l}\""))
+            .unwrap_or_default();
         format!("Delegated task{named} {verb}")
     } else {
         let delegated: i64 = db.query_row(
@@ -454,7 +468,16 @@ pub(super) fn show_wake(tx: &Transaction, parent: &str, message: &str, at: &str)
     )?;
     let mut item: Value = serde_json::from_str(&raw)?;
     if let Some(fields) = item.as_object_mut() {
-        for key in ["messageId", "inputIntent", "text", "attachments", "createdBy", "creationSource", "scheduledTaskId", "modelSwitch"] {
+        for key in [
+            "messageId",
+            "inputIntent",
+            "text",
+            "attachments",
+            "createdBy",
+            "creationSource",
+            "scheduledTaskId",
+            "modelSwitch",
+        ] {
             fields.remove(key);
         }
         fields.insert("type".into(), "notification".into());
@@ -504,6 +527,10 @@ fn wake(tx: &Transaction, dir: &Path, parent: &str, run_id: &str, at: &str) -> R
             delivery_state(tx, task, "disposed", at)?;
         }
         return Ok(true);
+    }
+    // A thread waiting to move, moving or moved starts nothing more here; the results wait.
+    if !matches!(record["handoff"]["state"].as_str(), None | Some("failed")) {
+        return Ok(false);
     }
     let ids: Vec<String> = tasks
         .iter()
@@ -602,7 +629,7 @@ fn wake(tx: &Transaction, dir: &Path, parent: &str, run_id: &str, at: &str) -> R
 const OPEN: &str = "SELECT payload_json FROM orchestration_v2_projection_subagents WHERE rowid IN (
     SELECT rowid FROM orchestration_v2_projection_subagents
     WHERE status IN ('idle','pending','running','waiting') OR completion_delivery_state IN ('pending','claimed'))
-  AND origin='app_owned' AND child_thread_id IS NOT NULL";
+  AND origin='app_owned' AND (child_thread_id IS NOT NULL OR json_type(payload_json,'$.remoteChild')='object')";
 
 fn transact<T>(db: &mut Connection, work: impl FnOnce(&Transaction) -> Result<T>) -> Result<T> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -631,7 +658,7 @@ fn sweep(dir: &Path) -> Result<()> {
     let mut db = open(dir)?;
     let mut touched = Vec::new();
     for task in rows(&db, OPEN, [])? {
-        if terminal(text_of(&task, "status")) {
+        if terminal(text_of(&task, "status")) || task["childThreadId"].is_null() {
             continue;
         }
         let (parent, child) = (
@@ -658,6 +685,7 @@ fn sweep(dir: &Path) -> Result<()> {
         .collect();
     parents.sort();
     parents.dedup();
+    remote::follow_open(dir)?;
     let mut woke = false;
     for (parent, run_id) in parents {
         let accepted = transact(&mut db, |tx| match run_record(tx, &run_id)? {
@@ -733,6 +761,19 @@ fn read_task(
     let mut task = task_record(&tx, parent, task_id)
         .map_err(broken)?
         .ok_or_else(|| not_found(task_id))?;
+    if task["childThreadId"].is_null() && task["remoteChild"].is_object() {
+        let result = remote::read(&task, timed_out);
+        let delivery = task["completionDelivery"]["state"].as_str();
+        if acknowledge
+            && terminal(text_of(&task, "status"))
+            && !matches!(delivery, Some("acknowledged" | "disposed"))
+        {
+            withdraw(&tx, &mut task, "acknowledged", &at).map_err(broken)?;
+            tx.commit().map_err(broken)?;
+            publish_projection(parent);
+        }
+        return Ok(result);
+    }
     let child = task["childThreadId"]
         .as_str()
         .ok_or_else(|| not_found(task_id))?
@@ -947,14 +988,11 @@ pub(crate) fn delegate_task(dir: &Path, principal: &McpPrincipal, args: &Value) 
         Some("wait") => true,
         Some(_) => return Err(invalid("Invalid mode")),
     };
-    match args["isolation"].as_str() {
-        None | Some("shared") => {}
-        _ => {
-            return Err(invalid(
-                "Isolation \"worktree\" is unavailable in the native server. Use isolation \"shared\".",
-            ));
-        }
-    }
+    let isolated = match args["isolation"].as_str() {
+        None | Some("shared") => false,
+        Some("worktree") => true,
+        Some(_) => return Err(invalid("Invalid isolation")),
+    };
     let mode_arg = |key: &str| -> Outcome<Option<&str>> {
         Ok(text(&args[key], key, 64)?.filter(|mode| *mode != "inherit"))
     };
@@ -973,10 +1011,30 @@ pub(crate) fn delegate_task(dir: &Path, principal: &McpPrincipal, args: &Value) 
     );
     let task_id = format!("node:delegated-task:{suffix}");
     let mut db = open(dir).map_err(broken)?;
-    if task_record(&db, thread, &task_id)
+    let new = task_record(&db, thread, &task_id)
         .map_err(broken)?
-        .is_none()
-    {
+        .is_none();
+    let environment = crate::mcp_server::forward::target(dir, &target).map_err(invalid)?;
+    if new && let Some(environment) = &environment {
+        // A worktree there would branch from a commit the other side may not have.
+        if isolated {
+            return Err(invalid(
+                "A task in a linked environment runs in that project's checkout; isolation \"worktree\" is not supported there. Omit isolation, or use t3_thread_launch with environmentId and a worktree workspaceStrategy.",
+            ));
+        }
+        let request = remote::Request {
+            target: &target,
+            task_id: &task_id,
+            suffix: &suffix,
+            key: &key,
+            task: task_text,
+            title,
+            waiting,
+            runtime: mode_arg("runtimeMode")?,
+            interaction: mode_arg("interactionMode")?,
+        };
+        remote::delegate(dir, principal, thread, environment, request)?;
+    } else if new {
         let Caller {
             record,
             run,
@@ -1022,6 +1080,10 @@ pub(crate) fn delegate_task(dir: &Path, principal: &McpPrincipal, args: &Value) 
         } else {
             principal.runtime_mode_ceiling.as_str()
         };
+        let strategy = isolated.then(|| child_strategy(&db, &record)).transpose()?;
+        let plain = strategy
+            .as_ref()
+            .is_some_and(|strategy| strategy.get("startFromOrigin").is_none());
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(broken)?;
@@ -1037,9 +1099,19 @@ pub(crate) fn delegate_task(dir: &Path, principal: &McpPrincipal, args: &Value) 
             runtime: &runtime,
             interaction,
             waiting,
+            strategy,
         };
-        spawn_task(&tx, dir, principal, ceiling, spawn).map_err(broken)?;
+        let launch = spawn_task(&tx, dir, principal, ceiling, spawn).map_err(|error| {
+            if plain {
+                invalid(format!(
+                    "{error} Use isolation \"shared\" to work in the parent's folder."
+                ))
+            } else {
+                broken(error)
+            }
+        })?;
         tx.commit().map_err(broken)?;
+        launch.keep(dir);
         worker::notify();
         publish_projection(&format!("thread:delegated-task:{suffix}"));
         publish_projection(thread);
@@ -1081,6 +1153,62 @@ pub(crate) fn delegate_task(dir: &Path, principal: &McpPrincipal, args: &Value) 
     read_task(dir, thread, &task_id, true, timed_out)
 }
 
+/// Node's workspace strategy for an isolated child: a new checkout from the parent's commit, or
+/// in a plain folder, from the repositories the parent works in.
+fn child_strategy(db: &Connection, record: &Value) -> Outcome<Value> {
+    let (title, root): (String, String) = db
+        .query_row(
+            "SELECT title,workspace_root FROM projection_projects WHERE project_id=?1",
+            [text_of(record, "projectId")],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(broken)?;
+    let parent = record["worktreePath"].as_str();
+    let branch = record["branch"].as_str();
+    if resolve_workspace_strategy(&json!({"type":"worktree"}), &root)["type"] == "root" {
+        // A plain folder has no commit of its own: each repository starts from the parent's
+        // branch where it has it, and `HEAD` leaves it on its default branch.
+        let mut strategy = json!({"type":"worktree","baseRef":branch.unwrap_or("HEAD")});
+        let task_folder: Option<String> = match parent {
+            Some(path) => db
+                .query_row(
+                    "SELECT repositories_json FROM task_folders WHERE root=?1",
+                    [path],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(broken)?,
+            None => None,
+        };
+        if let Some(stored) = task_folder {
+            let stored: Vec<Value> = serde_json::from_str(&stored).map_err(broken)?;
+            strategy["repositories"] = stored
+                .iter()
+                .map(|repository| json!({"path":repository["repositoryPath"]}))
+                .collect();
+        }
+        return Ok(strategy);
+    }
+    let root = Path::new(&root);
+    let commit = launch_worktree::revision(parent.map_or(root, Path::new), "HEAD")
+        .map_err(|_| invalid("Unable to resolve the parent checkout commit."))?;
+    // The child checkout is created from the project root, so a parent checkout in another
+    // repository would hand it a commit it cannot find.
+    if parent.is_some() && launch_worktree::revision(root, &commit).is_err() {
+        return Err(invalid(format!(
+            "Isolation \"worktree\" creates the child checkout in project \"{title}\" ({}), which does not contain the parent checkout's commit. Use isolation \"shared\" to work in the parent's checkout.",
+            root.display()
+        )));
+    }
+    // Other repositories can only match a branch name, so name the parent's branch when it
+    // still points at the parent's commit.
+    let named = branch.filter(|branch| {
+        launch_worktree::revision(root, &format!("refs/heads/{branch}"))
+            .is_ok_and(|tip| tip == commit)
+    });
+    Ok(json!({"type":"worktree","baseRef":named.unwrap_or(&commit),"startFromOrigin":false}))
+}
+
 struct Spawn<'a> {
     thread: &'a str,
     record: &'a Value,
@@ -1093,6 +1221,8 @@ struct Spawn<'a> {
     runtime: &'a str,
     interaction: &'a str,
     waiting: bool,
+    /// Set for a child in its own checkout.
+    strategy: Option<Value>,
 }
 
 /// Node's `delegated_task.request`: the task's rows on the parent, and a child thread running it.
@@ -1102,7 +1232,7 @@ fn spawn_task(
     principal: &McpPrincipal,
     ceiling: &str,
     spawn: Spawn,
-) -> Result<()> {
+) -> Result<setup_script::Launch> {
     let at = now();
     let task_id = format!("node:delegated-task:{}", spawn.suffix);
     let child_id = format!("thread:delegated-task:{}", spawn.suffix);
@@ -1132,10 +1262,51 @@ fn spawn_task(
         return Err("Unexpected replay".into());
     };
     let selection = plan.selection;
+    let mut launch = setup_script::Launch::default();
+    let mut setup = None;
+    let (mut branch, mut worktree) = (
+        spawn.record["branch"].clone(),
+        spawn.record["worktreePath"].clone(),
+    );
+    if let Some(strategy) = &spawn.strategy {
+        let root: String = tx.query_row(
+            "SELECT workspace_root FROM projection_projects WHERE project_id=?1",
+            [project],
+            |row| row.get(0),
+        )?;
+        let asked = launch_worktree::asked(
+            tx,
+            dir,
+            Some(principal),
+            None,
+            &plan.mode,
+            spawn.interaction,
+        )?;
+        launch.tracked = Some(child_id.clone());
+        let checkout = launch_worktree::Checkout::create(
+            tx,
+            dir,
+            &child_id,
+            project,
+            Path::new(&root),
+            strategy,
+            false,
+            asked,
+            &|| true,
+        )?;
+        let (path, made) = checkout.location();
+        // An agent below full access doesn't run the project's own commands, as in Node.
+        if ceiling == "full-access" {
+            setup = setup_script::plan(tx, dir, project, &child_id, path, true)?;
+        }
+        branch = made.into();
+        worktree = path.to_string_lossy().into();
+        launch.checkout = Some(checkout);
+    }
     let mut child = json!({"id":child_id,"projectId":project,"title":title,
         "providerInstanceId":selection["instanceId"],"modelSelection":selection,
         "runtimeMode":plan.mode,"interactionMode":spawn.interaction,"createdBy":"agent","creationSource":"mcp",
-        "branch":spawn.record["branch"],"worktreePath":spawn.record["worktreePath"],"activeProviderThreadId":null,
+        "branch":branch,"worktreePath":worktree,"activeProviderThreadId":null,
         "lineage":{"parentThreadId":spawn.thread,"relationshipToParent":"subagent",
             "rootThreadId":spawn.record["lineage"]["rootThreadId"].as_str().unwrap_or(spawn.thread)},
         "forkedFrom":{"type":"node","nodeId":task_id},"createdAt":at,"updatedAt":at,"archivedAt":null,
@@ -1219,7 +1390,11 @@ fn spawn_task(
         "targetRunId":rid,"status":"consumed","resolution":null,"createdBy":"agent","error":null,
         "createdAt":at,"updatedAt":at,"consumedAt":at});
     merge_back::save(tx, &mut transfer, &at, "context-transfer.created")?;
-    Ok(())
+    if let Some(setup) = setup.as_mut() {
+        setup.hold(tx, &rid)?;
+    }
+    launch.ready(setup)?;
+    Ok(launch)
 }
 
 pub(crate) fn task_status(dir: &Path, principal: &McpPrincipal, args: &Value) -> Outcome<Value> {
@@ -1256,6 +1431,7 @@ fn stop_child(
         }
     }
     touched.push(child.to_owned());
+    remote::stop_all(tx, child, at)?;
     for mut task in rows(tx, "SELECT payload_json FROM orchestration_v2_projection_subagents WHERE thread_id=?1
         AND origin='app_owned' AND child_thread_id IS NOT NULL AND status IN ('idle','pending','running','waiting')", [child])?
     {
@@ -1287,20 +1463,38 @@ pub(crate) fn task_cancel(dir: &Path, principal: &McpPrincipal, args: &Value) ->
     let mut task = task_record(&tx, thread, task_id)
         .map_err(broken)?
         .ok_or_else(|| not_found(task_id))?;
+    let status = text_of(&task, "status").to_owned();
+    if task["childThreadId"].is_null() && task["remoteChild"].is_object() {
+        let done = terminal(&status);
+        let reason = args["reason"].as_str();
+        if !done {
+            let result = match reason {
+                Some(reason) => format!("Cancelled: {reason}"),
+                None => "Cancelled.".to_owned(),
+            };
+            remote::end_here(&tx, &mut task, "cancelled", &result, &at).map_err(broken)?;
+        }
+        // Unlike a task here, Node still wakes the parent with how a linked task was cancelled.
+        tx.commit().map_err(broken)?;
+        publish_projection(thread);
+        // One try now; a machine that is down is retried by the task's stopper.
+        if let Err(error) = remote::cancel(dir, thread, task_id, reason) {
+            eprintln!("stopping delegated task {task_id}: {error}");
+        }
+        sweep(dir).map_err(broken)?;
+        return Ok(
+            json!({"taskId":task_id,"status":if done { status.as_str() } else { "cancel_requested" }}),
+        );
+    }
     let child = task["childThreadId"]
         .as_str()
         .ok_or_else(|| not_found(task_id))?
         .to_owned();
-    let status = text_of(&task, "status").to_owned();
     let done = terminal(&status);
     let mut touched = vec![thread.to_owned()];
     if !done {
         task["cancelledRunId"] = latest_run(&tx, &child).map_err(broken)?.into();
-        task["cancelReason"] = match args["reason"].as_str() {
-            Some(reason) => format!("Stopped by an agent: {reason}"),
-            None => "Stopped by an agent".into(),
-        }
-        .into();
+        task["cancelReason"] = control::agent_stop_reason(args["reason"].as_str()).into();
         stop_child(&tx, &child, 0, &at, &mut touched).map_err(broken)?;
     }
     if task["completionDelivery"]["state"] != "disposed" {

@@ -16,6 +16,7 @@ use std::{
 use uuid::Uuid;
 
 mod deletion;
+pub(crate) use deletion::thread as delete_thread;
 mod fields;
 mod folders;
 mod migration_log;

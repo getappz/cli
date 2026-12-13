@@ -69,28 +69,39 @@ async function mcpClient(post) {
   };
 }
 
+/** Signs a browser in to `server` and returns its RPC caller. */
+export async function signIn({ origin, cli }, scopes = []) {
+  const credential = cli(
+    "pair",
+    "--scope",
+    "orchestration:read",
+    "--scope",
+    "orchestration:operate",
+    "--scope",
+    "terminal:operate",
+    ...scopes.flatMap((scope) => ["--scope", scope]),
+  )
+    .match(/^Token: (.+)$/m)[1]
+    .trim();
+  const browser = await fetch(origin + "/api/auth/browser-session", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ credential }),
+  });
+  NodeAssert.equal(browser.status, 200);
+  await browser.body.cancel();
+  const session = { origin, cookie: browser.headers.getSetCookie()[0].split(";", 1)[0] };
+  return Object.assign((tag, payload) => dispatch(session, tag, payload), {
+    cookie: session.cookie,
+  });
+}
+
 /** Starts one server with one running parent thread and runs `run` as that thread. */
-export async function withParent(native, { scratch, settings, runtimeMode }, run) {
+export async function withParent(native, { scratch, settings, runtimeMode, scopes = [] }, run) {
   await withServer(native, { scratch, settings }, async (server) => {
-    const { origin, state, env, mcpFile, cli, logs } = server;
+    const { state, env, mcpFile, restart, logs } = server;
     const children = [];
     try {
-      const credential = cli(
-        "pair",
-        "--scope",
-        "orchestration:read",
-        "--scope",
-        "orchestration:operate",
-      )
-        .match(/^Token: (.+)$/m)[1]
-        .trim();
-      const browser = await fetch(origin + "/api/auth/browser-session", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ credential }),
-      });
-      NodeAssert.equal(browser.status, 200);
-      await browser.body.cancel();
       using db = new NodeSqlite.DatabaseSync(NodePath.join(state, "statev2.sqlite"), {
         readOnly: true,
       });
@@ -98,8 +109,7 @@ export async function withParent(native, { scratch, settings, runtimeMode }, run
       const { project_id: projectId } = db
         .prepare("SELECT project_id FROM projection_projects")
         .get();
-      const session = { origin, cookie: browser.headers.getSetCookie()[0].split(";", 1)[0] };
-      const ui = (tag, payload) => dispatch(session, tag, payload);
+      const ui = await signIn(server, scopes);
       const launched = await ui("orchestration.launchThread", {
         commandId: "parent",
         threadId: "parent",
@@ -118,7 +128,8 @@ export async function withParent(native, { scratch, settings, runtimeMode }, run
       );
       const post = mcp.url ? overHttp(mcp) : overStdio(mcp, env, children);
       const endTurn = () => NodeFSP.writeFile(mcpFile + ".end", "end");
-      await run({ agent: await mcpClient(post), db, state, ui, endTurn });
+      const agent = await mcpClient(post);
+      await run({ agent, db, state, ui, endTurn, restart, server, cookie: ui.cookie });
     } finally {
       for (const bridge of children) bridge.kill();
     }

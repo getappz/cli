@@ -27,6 +27,8 @@ pub(crate) mod attachments;
 pub(crate) mod auth;
 pub(crate) mod acp_registry;
 mod agent_sessions;
+mod agent_tools;
+pub(crate) use agent_sessions::repository_identity;
 mod activity;
 pub(crate) mod html_preview_theme;
 mod connect_activity;
@@ -78,6 +80,7 @@ pub(crate) use pull_requests::handle as pull_request_handle;
 pub(crate) use pull_requests::create as pull_request_create;
 pub(crate) use pull_requests::{snapshots as pull_request_snapshots, stack::stack as pull_request_stack};
 pub(crate) mod managed_projects;
+mod thread_workspace;
 mod mcp_apps;
 pub(crate) mod project_clones;
 mod source_control;
@@ -698,7 +701,11 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
                     principal.runtime_mode_ceiling = mode.into();
                 }
                 if interaction == "plan" || mode != "full-access" {
+                    let writes = principal.scopes.iter().any(|s| s == "orchestration:operate");
                     principal.scopes.retain(|s| s == "orchestration:read");
+                    if writes && principal.peer_link {
+                        principal.scopes.push(crate::mcp_server::RECEIVES_MOVES.into());
+                    }
                 }
             }
             let expires = principal.link_expires_at.take();
@@ -1604,6 +1611,7 @@ async fn run(config: Config, served: &mut Option<tailscale::server::Served>) -> 
         () = connect_activity::run(&dir, &id) => Ok(()),
         () = storage_cleanup::run(dir.clone(), authority.clone()), if local_pairing => Ok(()),
         () = crate::provider_jobs::pull_request_sync::run(dir.clone()), if local_execution => Ok(()),
+        () = crate::provider_jobs::thread_handoff::departure::run(dir.clone()), if local_execution => Ok(()),
         () = async {
             match crate::legacy_history::import_pending_transcripts(&dir).await {
                 Ok(0) => {}

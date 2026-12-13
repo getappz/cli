@@ -4,6 +4,7 @@
 //
 //   node rust/app/tests/delegation_parity.mjs <Rust binary> [node|rust]
 import * as NodeAssert from "node:assert/strict";
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -22,11 +23,22 @@ NodeTest.after(() =>
   NodeFSP.rm(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }),
 );
 
-const settings = () => ({
-  providerInstances: {
-    codex: { driver: "codex", enabled: true, config: { binaryPath: codex } },
-  },
-});
+/** The workspace is a checkout, so a child can get one of its own. */
+const settings = (home) => {
+  const workspace = NodePath.join(home, "workspace");
+  const git = (...args) =>
+    NodeChildProcess.execFileSync("git", args, { cwd: workspace, stdio: "ignore" });
+  git("init", "--quiet", "--initial-branch=main");
+  git("config", "user.email", "test@example.invalid");
+  git("config", "user.name", "Test");
+  git("config", "commit.gpgsign", "false");
+  git("commit", "--quiet", "--allow-empty", "-m", "initial");
+  return {
+    providerInstances: {
+      codex: { driver: "codex", enabled: true, config: { binaryPath: codex } },
+    },
+  };
+};
 
 /** A result or refusal, without generated ids and timing-dependent fields. */
 function outcome(result) {
@@ -52,7 +64,7 @@ function outcome(result) {
   };
 }
 
-async function cases({ agent, db }) {
+async function cases({ agent, db, state }) {
   const seen = {};
   const tools = await agent.tools();
   seen.listed = ["delegate_task", "task_status", "task_cancel"].map((wanted) =>
@@ -198,6 +210,31 @@ async function cases({ agent, db }) {
   seen.broader = outcome(
     await agent.call("delegate_task", { task: "x", runtimeMode: "full-access" }),
   );
+  // A child in its own checkout starts from the parent's commit.
+  const isolated = await agent.call("delegate_task", {
+    task: "Report back [answer]",
+    isolation: "worktree",
+    clientRequestId: "isolated",
+  });
+  NodeAssert.ok(taskId(isolated), JSON.stringify(isolated));
+  await waitFor(
+    () => row(taskId(isolated)).status === "completed",
+    () => "The isolated task did not finish: " + JSON.stringify(row(taskId(isolated))),
+  );
+  const thread = (id) =>
+    JSON.parse(
+      db
+        .prepare("SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id=?")
+        .get(id).payload_json,
+    );
+  const own = thread(row(taskId(isolated)).childThreadId);
+  const head = (cwd) =>
+    NodeChildProcess.execFileSync("git", ["-C", cwd, "rev-parse", "HEAD"]).toString().trim();
+  seen.isolated = {
+    ownCheckout: own.worktreePath !== null && own.worktreePath !== thread("parent").worktreePath,
+    atParentCommit: head(own.worktreePath) === head(NodePath.join(state, "..", "workspace")),
+    branched: own.branch !== null && own.branch !== "main",
+  };
   return seen;
 }
 

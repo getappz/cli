@@ -119,3 +119,19 @@ async fn the_route_refuses_browsers_and_other_sessions_and_answers_a_link() {
     assert!(issued["credential"].as_str().is_some_and(|c| !c.is_empty()));
     assert!(issued["expiresAt"].as_str().is_some());
 }
+
+#[tokio::test]
+async fn a_session_store_that_cannot_be_read_is_a_server_error_not_a_refusal() {
+    let (dir, a, token) = full_access_link();
+    rusqlite::Connection::open(dir.path().join("statev2.sqlite"))
+        .unwrap()
+        .execute_batch("DROP TABLE auth_sessions")
+        .unwrap();
+    assert_eq!(
+        post(a, Some(&token), false, r#"{"scopes":["orchestration:read"],"clientLabel":"Laptop"}"#).await,
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"_tag":"EnvironmentHttpInternalServerError","message":"The session could not be checked."})
+        )
+    );
+}

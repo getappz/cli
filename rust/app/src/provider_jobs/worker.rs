@@ -597,6 +597,9 @@ fn take(dir: &Path) -> Result<Option<(String, String, bool)>> {
                        WHERE waiting.thread_id=j.thread_id AND waiting.state='queued')
         AND NOT EXISTS(SELECT 1 FROM native_provider_setup_waits s WHERE s.thread_id=j.thread_id)
         AND NOT EXISTS(SELECT 1 FROM native_provider_jobs k WHERE k.thread_id=j.thread_id AND k.state='running')
+        AND NOT (r.status='queued' AND EXISTS(SELECT 1 FROM orchestration_v2_projection_threads t
+             WHERE t.thread_id=j.thread_id
+               AND json_extract(t.payload_json,'$.handoff.state') IN ('pending','departing','departed')))
         ORDER BY j.rowid LIMIT 1";
     if db.query_row(NEXT_THREAD, [], |_| Ok(())).optional()?.is_none() {
         return Ok(None);
@@ -1473,4 +1476,45 @@ pub(super) fn notice(tx: &Transaction, rid: &str, error: &str, at: &str) -> Resu
             "nativeItemRef":null,"parentItemId":null,"ordinal":ordinal,"status":"completed","title":null,"startedAt":at,"completedAt":at,"updatedAt":at,"type":"system_notice","message":error});
     tx.execute("INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json) VALUES (?1,?2,?3,?4,?5,'system_notice','completed',?6,?7)",params![item,tid,rid,format!("node:{rid}"),ordinal,at,payload.to_string()])?;
     projection::event(tx, &tid, Some(rid), "turn-item.updated", &payload, at)
+}
+
+#[cfg(test)]
+mod moving_tests {
+    use super::*;
+
+    #[test]
+    fn a_thread_waiting_to_move_starts_no_queued_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        crate::migrations::startup::standalone(&dir.join("statev2.sqlite"), |_| Ok(())).unwrap();
+        let _workers = prepare(dir, None).unwrap();
+        let mut db = open(dir).unwrap();
+        let tx = db.transaction().unwrap();
+        let selection = json!({"instanceId":"codex","model":"gpt-5"});
+        let at = now();
+        projection::create_thread(
+            &tx, "thread", "project", "Thread", &selection, "codex", "approval-required",
+            "default", "web", None, None, None, None, &at,
+        )
+        .unwrap();
+        projection::create_run(
+            &tx, "thread", "run", "message", &selection, "codex", "queued", false, None, &at,
+        )
+        .unwrap();
+        tx.execute_batch(
+            "INSERT INTO native_provider_jobs(run_id,thread_id,project_id,selection,mode,prompt,state)
+               VALUES('run','thread','project','{\"instanceId\":\"codex\",\"model\":\"gpt-5\"}','approval-required','p','queued');
+             UPDATE orchestration_v2_projection_threads
+               SET payload_json=json_set(payload_json,'$.handoff',json('{\"state\":\"pending\"}'));",
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        assert!(take(dir).unwrap().is_none());
+        db.execute(
+            "UPDATE orchestration_v2_projection_threads SET payload_json=json_remove(payload_json,'$.handoff')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(take(dir).unwrap().unwrap().0, "run");
+    }
 }

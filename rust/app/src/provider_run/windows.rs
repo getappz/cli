@@ -42,6 +42,27 @@ fn job(memory_limit: Option<usize>) -> io::Result<OwnedHandle> {
     }
 }
 
+/// Terminates the job and waits, briefly, for its processes to be gone.
+pub(super) fn end(job: &OwnedHandle) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    unsafe {
+        TerminateJobObject(job.as_raw_handle(), 1);
+        let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = zeroed();
+        while QueryInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectBasicAccountingInformation,
+            (&raw mut info).cast(),
+            size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+            std::ptr::null_mut(),
+        ) != 0
+            && info.ActiveProcesses > 0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+
 /// Killing a process while it creates a child can strand that child suspended, holding every
 /// inheritable handle. Keeping our own pipes out lets whoever launched us still see them close.
 pub(crate) fn keep_std_handles_private() {

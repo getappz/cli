@@ -6,6 +6,7 @@ use axum::extract::{
 mod guest_share;
 mod provider_auth;
 mod provider_install;
+mod provider_session;
 mod subscriptions;
 pub(super) use subscriptions::repository_changed;
 mod update;
@@ -1449,6 +1450,35 @@ async fn process(
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))
+                } else if let Some(method @ ("provider.mcpSignIn.start" | "provider.mcpSignIn.complete" | "provider.uploadFeedback")) = input["tag"].as_str() {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let payload = input["payload"].clone();
+                    let method = method.to_owned();
+                    tokio::task::spawn_blocking(move || {
+                        let method = method.as_str();
+                        let scope = if method == "provider.uploadFeedback" { "orchestration:operate" } else { "providers:manage" };
+                        if !a.has_scope(&session, scope) {
+                            return scope_denied(&request_id, scope);
+                        }
+                        let Ok(db) = shell::open(a.dir()) else { return exit(&request_id, None) };
+                        failure(&request_id, match method {
+                            "provider.uploadFeedback" => provider_session::upload_feedback(&db, &payload),
+                            _ => provider_session::mcp_sign_in(&db, &payload, method == "provider.mcpSignIn.complete"),
+                        })
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "orchestration.subscribePromptSuggestion" {
+                    // Rust produces no prompt suggestions, so the stream holds Node's `null` and stays open.
+                    if authority.has_scope(&sid, READ_SCOPE) && thread_id(&input).is_some() {
+                        json!({"_tag":"Chunk","requestId":id,"values":[null]})
+                    } else if thread_id(&input).is_some() {
+                        read_denied(id)
+                    } else {
+                        exit(id, None)
+                    }
                 } else if input["tag"] == "provider.consumeResetCredit"
                     && input["payload"].get("sourceId").is_some()
                 {

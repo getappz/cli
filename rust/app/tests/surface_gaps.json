@@ -132,7 +132,10 @@
   {
     "surface": "mcp",
     "name": "t3_attachment_prepare_upload",
-    "relatedNames": ["t3_attachment_discard", "t3_thread_send_attachments"],
+    "relatedNames": [
+      "t3_attachment_discard",
+      "t3_thread_send_attachments"
+    ],
     "status": "implemented",
     "nodeSource": "apps/server/src/mcp/toolkits/attachment/handlers.ts",
     "nodeDispatch": "Attachment toolkit -> writable attachment service and thread intake",
@@ -313,13 +316,9 @@
       "orchestration.getWorktreeThreadIds",
       "orchestration.searchThreads",
       "orchestration.subscribeCommandOutput",
-      "orchestration.subscribePromptSuggestion",
       "preview.clearProfile",
       "preview.reportProfiles",
       "preview.stopLocalServer",
-      "provider.mcpSignIn.complete",
-      "provider.mcpSignIn.start",
-      "provider.uploadFeedback",
       "server.acceptAcpRegistryUrlAuth",
       "server.checkSecretSource",
       "server.deleteAcpRegistrySession",
@@ -410,7 +409,9 @@
   {
     "surface": "mcp",
     "name": "t3_worktree_status",
-    "relatedNames": ["t3_worktree_list"],
+    "relatedNames": [
+      "t3_worktree_list"
+    ],
     "status": "implemented",
     "nodeSource": "apps/server/src/mcp/toolkits/worktree/handlers.ts",
     "nodeDispatch": "WorktreeMcpService.status and listRefs",
@@ -464,7 +465,10 @@
   {
     "surface": "rpc",
     "name": "projects.ensureScratch",
-    "relatedNames": ["projects.createNew", "projects.createFromThread"],
+    "relatedNames": [
+      "projects.createNew",
+      "projects.createFromThread"
+    ],
     "status": "partially-implemented",
     "nodeSource": "apps/server/src/project/ManagedProjectFolders.ts",
     "nodeDispatch": "ensureScratchProject and createNamedProject",
@@ -475,7 +479,10 @@
   {
     "surface": "rpc",
     "name": "subscribeVcsStatus",
-    "relatedNames": ["subscribeVcsBranch", "vcs.refreshBranch"],
+    "relatedNames": [
+      "subscribeVcsBranch",
+      "vcs.refreshBranch"
+    ],
     "status": "partially-implemented",
     "nodeSource": "apps/server/src/vcs/VcsStatusBroadcaster.ts",
     "nodeDispatch": "streamStatus, streamBranchStatus and refreshBranchStatus",
@@ -486,7 +493,9 @@
   {
     "surface": "rpc",
     "name": "workspace.scanFolders",
-    "relatedNames": ["workspace.taskFolder"],
+    "relatedNames": [
+      "workspace.taskFolder"
+    ],
     "status": "implemented",
     "nodeSource": "apps/server/src/workspace/WorkspaceFolders.ts",
     "nodeDispatch": "WorkspaceFolders.scan and TaskFolders.find",
@@ -497,7 +506,11 @@
   {
     "surface": "rpc",
     "name": "projectClone.start",
-    "relatedNames": ["projectClone.cancel", "projectClone.retry", "subscribeProjectClones"],
+    "relatedNames": [
+      "projectClone.cancel",
+      "projectClone.retry",
+      "subscribeProjectClones"
+    ],
     "status": "partially-implemented",
     "nodeSource": "apps/server/src/project/ProjectCloneTracker.ts",
     "nodeDispatch": "ProjectCloneTracker and SourceControlRepositoryService.cloneRepository",
@@ -519,5 +532,20 @@
     "rustSource": "rust/app/src/serve/source_control.rs",
     "rustDispatch": "socket.rs -> source_control::handle",
     "evidence": "source_control_sign_in_parity.mjs pairs these calls with Node on a server with no GitHub app client ID, which is Node's default. The enabled device flow (start, wait, cancel against a live app) is not implemented and was not run."
+  },
+  {
+    "surface": "rpc",
+    "name": "provider.uploadFeedback",
+    "status": "partially-implemented",
+    "nodeSource": "apps/server/src/ws.ts",
+    "rustSource": "rust/app/src/serve/socket/provider_session.rs",
+    "evidence": "Rust keeps no provider session open between turns, so it answers each with Node's ended-session reply: uploadFeedback and mcpSignIn fail with Node's typed errors and messages, and subscribePromptSuggestion holds null. Unit tests cover the replies; there is no paired run against Node yet.",
+    "nodeDispatch": "WS_METHODS.providerUploadFeedback / providerMcpSignIn* -> runtime of the live provider session; ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion -> providerSessionManager.subscribePromptSuggestion",
+    "rustDispatch": "serve/socket.rs -> provider_session::{upload_feedback, mcp_sign_in}; subscribePromptSuggestion answers one null chunk",
+    "relatedNames": [
+      "provider.mcpSignIn.start",
+      "provider.mcpSignIn.complete",
+      "orchestration.subscribePromptSuggestion"
+    ]
   }
 ]

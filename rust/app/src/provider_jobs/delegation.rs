@@ -328,6 +328,11 @@ fn accept(tx: &Transaction, parent: &str, mut run: Value, at: &str) -> Result<bo
     {
         return Ok(false);
     }
+    // A wake with a run of its own stays claimed until that turn ends, as Node settles it. One
+    // that joined a running turn has landed once the provider takes it.
+    if sent["userMessageId"] == delivery["messageId"] && !terminal(text_of(&sent, "status")) {
+        return Ok(false);
+    }
     for id in delivery["taskIds"]
         .as_array()
         .into_iter()
@@ -1511,4 +1516,45 @@ pub(crate) fn task_cancel(dir: &Path, principal: &McpPrincipal, args: &Value) ->
     worker::notify();
     sweep(dir).map_err(broken)?;
     Ok(json!({"taskId":task_id,"status":if done { status.as_str() } else { "cancel_requested" }}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wake_with_its_own_turn_is_delivered_when_that_turn_ends() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        crate::migrations::startup::standalone(&dir.join("statev2.sqlite"), |_| Ok(())).unwrap();
+        let _workers = worker::prepare(dir, None).unwrap();
+        let mut db = open(dir).unwrap();
+        let at = now();
+        let tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at,tracked_folders_json)
+            VALUES('project','Project',?1,'[]',?2,?2,'[]')", params![dir.to_str(), at]).unwrap();
+        let selection = json!({"instanceId":"codex","model":"gpt-5","options":[]});
+        projection::create_thread(
+            &tx, "parent", "project", "Thread", &selection, "codex", "approval-required",
+            "default", "web", None, None, None, None, &at,
+        )
+        .unwrap();
+        for (run, message, status) in [("spawning", "ask", "completed"), ("woken", "wake", "queued")] {
+            projection::create_run(&tx, "parent", run, message, &selection, "codex", status, false, None, &at)
+                .unwrap();
+        }
+        projection::message(&tx, "parent", "woken", "wake", "user", "server", "done", &[], None, None, None, &at)
+            .unwrap();
+        let claimed = || {
+            let mut run = run_record(&tx, "spawning").unwrap().unwrap();
+            run["delegatedCompletion"] = json!({"disposition":"open","nextGeneration":2,
+                "delivery":{"generation":1,"messageId":"wake","taskIds":[]}});
+            run
+        };
+
+        projection::status(&tx, "woken", "running", &at).unwrap();
+        assert!(!accept(&tx, "parent", claimed(), &at).unwrap());
+        projection::status(&tx, "woken", "completed", &at).unwrap();
+        assert!(accept(&tx, "parent", claimed(), &at).unwrap());
+    }
 }

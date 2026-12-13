@@ -354,8 +354,8 @@ async function restartCases(parent, peer) {
   const ending = (id) => ({
     status: row(id).status,
     result: row(id).result?.split(" It could not")[0],
-    // Both wake the parent. While that turn runs Node still reads `claimed` and Rust already
-    // `delivered`, as for a task run here.
+    // Both wake the parent. Rust steers the wake into the turn this fixture has running, so it has
+    // landed there, where Node queues a turn for it and still reads `claimed`.
     delivery: row(id).completionDelivery?.state.replace(/^(claimed|delivered)$/, "woken"),
     stoppedThere: row(id).remoteChild.stoppedThere,
     there: runsThere(id),

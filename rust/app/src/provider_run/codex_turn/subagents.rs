@@ -20,6 +20,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn duplicate_spawn_supplies_a_missing_model_without_another_child() {
+        let mut children = Subagents::default();
+        let mut events = Vec::new();
+        let mut emit = |event: &Event| {
+            if let Event::Subagent(value) = event {
+                events.push(value.clone());
+            }
+            Ok(())
+        };
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.arg("--help");
+        let mut server = AppServer::spawn(command).unwrap();
+        children
+            .spawn(
+                &mut server,
+                "child",
+                json!({"type":"spawn","thread":"child","model":null}),
+                &mut emit,
+            )
+            .unwrap();
+        children
+            .spawn(
+                &mut server,
+                "child",
+                json!({"type":"spawn","thread":"child","model":"reported","effort":"high"}),
+                &mut emit,
+            )
+            .unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[1],
+            json!({"type":"model","thread":"child","model":"reported","effort":"high","tier":null})
+        );
+        assert_eq!(children.children.len(), 1);
+        children.lookups.insert(42, ("child".into(), false));
+        children
+            .response(
+                &mut server,
+                &json!({"id":42,"result":{"thread":{"id":"child","model":"stale"}}}),
+                &mut |event| {
+                    if let Event::Subagent(value) = event {
+                        events.push(value.clone());
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(events.len(), 2);
+    }
+
+    #[test]
     fn child_selection_before_registration_survives_a_late_lookup() {
         let mut children = Subagents::default();
         let mut events = Vec::new();
@@ -92,6 +143,16 @@ impl Subagents {
         mut spawn: Value,
         emit: &mut impl FnMut(&Event) -> Result<(), String>,
     ) -> Result<(), String> {
+        if !self.selections.contains_key(child)
+            && let Some(model) = spawn["model"].as_str().filter(|model| !model.is_empty())
+        {
+            let selection = json!({"type":"model","thread":child,"model":model,
+                "effort":spawn["effort"],"tier":spawn["tier"]});
+            self.selections.insert(child.to_owned(), selection.clone());
+            if self.children.contains(child) {
+                event(selection, emit)?;
+            }
+        }
         if !self.children.insert(child.to_owned()) {
             return Ok(());
         }

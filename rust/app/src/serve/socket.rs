@@ -1584,10 +1584,12 @@ async fn process(
                     .unwrap_or_else(|_| exit(id, None))
                 } else if input["tag"] == "orchestration.subscribePromptSuggestion" {
                     // Rust produces no prompt suggestions, so the stream holds Node's `null` and stays open.
-                    if authority.has_scope(&sid, READ_SCOPE) && thread_id(&input).is_some() {
-                        json!({"_tag":"Chunk","requestId":id,"values":[null]})
-                    } else if thread_id(&input).is_some() {
+                    if thread_id(&input).is_none() {
+                        exit(id, None)
+                    } else if !authority.has_scope(&sid, READ_SCOPE) {
                         read_denied(id)
+                    } else if streams.start(id, &input) {
+                        json!({"_tag":"Chunk","requestId":id,"values":[null]})
                     } else {
                         exit(id, None)
                     }

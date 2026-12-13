@@ -50,8 +50,11 @@ const settings = (home) => ({
   providerModelPreferences: { "codex-work": { hiddenModels: ["gpt-5.4"], modelOrder: [] } },
 });
 
-/** The first value a stream sends, its exit, or "open" when it stays quiet. */
-async function firstValue({ origin, cookie }, tag, payload) {
+/**
+ * The first value a stream sends, its exit, or "open" when it stays quiet. With `interrupt`, the
+ * stream is interrupted after its first value and the causes of its closing exit are added.
+ */
+async function firstValue({ origin, cookie }, tag, payload, { interrupt = false } = {}) {
   const ticket = await fetch(origin + "/api/auth/websocket-ticket/rpc", {
     method: "POST",
     headers: { cookie },
@@ -62,6 +65,7 @@ async function firstValue({ origin, cookie }, tag, payload) {
       encodeURIComponent(ticket.ticket),
   );
   const signal = AbortSignal.timeout(3_000);
+  let first;
   try {
     await NodeEvents.once(socket, "open");
     const messages = NodeEvents.on(socket, "message", { signal });
@@ -69,11 +73,18 @@ async function firstValue({ origin, cookie }, tag, payload) {
     for await (const [event] of messages) {
       const frame = JSON.parse(event.data);
       if (frame._tag === "Ping") socket.send(JSON.stringify({ _tag: "Pong" }));
-      if (frame._tag === "Chunk" && frame.requestId === "1") return { chunk: frame.values };
-      if (frame._tag === "Exit" && frame.requestId === "1") return exitOutcome(frame.exit);
+      if (frame._tag === "Chunk" && frame.requestId === "1") {
+        first = { chunk: frame.values };
+        if (!interrupt) return first;
+        socket.send(JSON.stringify({ _tag: "Interrupt", requestId: "1" }));
+      }
+      if (frame._tag === "Exit" && frame.requestId === "1") {
+        if (!first) return exitOutcome(frame.exit);
+        return { ...first, closed: frame.exit.cause?.map((cause) => cause._tag) };
+      }
     }
   } catch (error) {
-    if (error.name === "AbortError") return "open";
+    if (error.name === "AbortError") return first ? { ...first, closed: "never" } : "open";
     throw error;
   } finally {
     socket.close();
@@ -216,7 +227,7 @@ async function cases({ agent, db, state, ui, endTurn }, server) {
 
   const created = await agent.call("create_threads", { threads: [{ title: "Idle" }] });
   const idle = created.structuredContent.threads[0].threadId;
-  const rpc = (tag, payload) => firstValue(server, tag, payload);
+  const rpc = (tag, payload, options) => firstValue(server, tag, payload, options);
   for (const [label, thread] of [
     ["missing", "missing-thread"],
     ["idle", idle],
@@ -233,9 +244,11 @@ async function cases({ agent, db, state, ui, endTurn }, server) {
         "<idle>",
       ),
     );
-    seen[label + " prompt suggestion"] = await rpc("orchestration.subscribePromptSuggestion", {
-      threadId: thread,
-    });
+    seen[label + " prompt suggestion"] = await rpc(
+      "orchestration.subscribePromptSuggestion",
+      { threadId: thread },
+      { interrupt: true },
+    );
   }
   await endTurn();
   return seen;

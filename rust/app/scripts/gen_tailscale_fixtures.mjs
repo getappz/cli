@@ -468,7 +468,8 @@ const fixtures = {
 const file = NodePath.join(root, "rust/app/tests/fixtures/tailscale_parity.json");
 const text = `${JSON.stringify(fixtures, null, 1)}\n`;
 if (process.argv.includes("--check")) {
-  if (NodeFS.readFileSync(file, "utf8").replaceAll("\r\n", "\n") !== text) {
+  // By content: the commit hook reformats the file.
+  if (JSON.stringify(JSON.parse(NodeFS.readFileSync(file, "utf8"))) !== JSON.stringify(fixtures)) {
     console.error(`${file} is stale`);
     process.exit(1);
   }

@@ -210,6 +210,10 @@ pub(super) fn agent_mode_pick(provider: &Value, options: &Value, runtime: &str) 
     target::agent_mode_pick(provider, options, runtime)
 }
 
+pub(super) fn without_agent_mode_picks(provider: &Value, options: &Value) -> Value {
+    target::without_agent_mode_picks(provider, options)
+}
+
 /// The child's runtime mode: never broader than its parent's.
 pub(super) fn runtime_mode(
     parent: &str,

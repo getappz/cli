@@ -34,7 +34,7 @@ pub(crate) fn adopt(dir: &Path, payload: &Value) -> Option<std::result::Result<V
                 "Failed to dispatch orchestration command thread.link-origin.adopt (command:handoff:{id}:adopt)."
             ))
         };
-        let mut db = open(dir).map_err(|e| failed(e.into()))?;
+        let mut db = open(dir).map_err(failed)?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| failed(e.into()))?;
@@ -93,7 +93,7 @@ pub(crate) fn cancel_move(dir: &Path, payload: &Value) -> Option<std::result::Re
             eprintln!("Cancelling a thread move failed: {e}");
             error("refused", "The move could not be cancelled.")
         };
-        let mut db = open(dir).map_err(|e| failed(e.into()))?;
+        let mut db = open(dir).map_err(failed)?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| failed(e.into()))?;
@@ -158,45 +158,6 @@ pub(crate) fn cancel_move(dir: &Path, payload: &Value) -> Option<std::result::Re
         Ok(Value::Null)
     };
     Some(run())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn adopting_unfences_only_a_thread_that_was_moved_here() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path();
-        crate::migrations::startup::standalone(&dir.join("statev2.sqlite"), |_| Ok(())).unwrap();
-        let mut db = open(dir).unwrap();
-        let at = now();
-        let selection = json!({"instanceId":"codex","model":"gpt-5"});
-        let tx = db.transaction().unwrap();
-        for id in ["thread:import:a", "local"] {
-            projection::create_thread(&tx, id, "project", "Thread", &selection, "codex",
-                "approval-required", "default", "web", None, None, None, None, &at).unwrap();
-            tx.execute("UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.linkOrigin',
-                json('{\"sessionId\":\"s\",\"label\":\"Laptop\",\"access\":\"approval-required\"}')) WHERE thread_id=?1", [id]).unwrap();
-        }
-        tx.commit().unwrap();
-        let ask = |id: &str| adopt(dir, &json!({"threadId":id})).unwrap();
-        assert_eq!(ask("missing").unwrap_err()["reason"], "not_found");
-        assert_eq!(
-            ask("local").unwrap_err()["message"],
-            "This thread was not moved here from a linked environment."
-        );
-        assert_eq!(ask("thread:import:a").unwrap(), json!({}));
-        // A second answer changes nothing.
-        assert_eq!(ask("thread:import:a").unwrap(), json!({}));
-        let (adopted, events): (bool, i64) = db.query_row(
-            "SELECT json_extract(payload_json,'$.linkOrigin.adopted'),
-                (SELECT count(*) FROM orchestration_events WHERE event_type='thread.metadata-updated')
-             FROM orchestration_v2_projection_threads WHERE thread_id='thread:import:a'",
-            [], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
-        assert_eq!((adopted, events), (true, 1));
-        assert!(adopt(dir, &json!({})).is_none());
-    }
 }
 
 struct Message<'a> {
@@ -738,4 +699,43 @@ pub(crate) fn thread_import(dir: &Path, principal: &McpPrincipal, args: &Value) 
         .flatten()
     });
     Ok(json!({"threadId":tid,"projectId":import.project,"created":created,"runId":run}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adopting_unfences_only_a_thread_that_was_moved_here() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        crate::migrations::startup::standalone(&dir.join("statev2.sqlite"), |_| Ok(())).unwrap();
+        let mut db = open(dir).unwrap();
+        let at = now();
+        let selection = json!({"instanceId":"codex","model":"gpt-5"});
+        let tx = db.transaction().unwrap();
+        for id in ["thread:import:a", "local"] {
+            projection::create_thread(&tx, id, "project", "Thread", &selection, "codex",
+                "approval-required", "default", "web", None, None, None, None, &at).unwrap();
+            tx.execute("UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.linkOrigin',
+                json('{\"sessionId\":\"s\",\"label\":\"Laptop\",\"access\":\"approval-required\"}')) WHERE thread_id=?1", [id]).unwrap();
+        }
+        tx.commit().unwrap();
+        let ask = |id: &str| adopt(dir, &json!({"threadId":id})).unwrap();
+        assert_eq!(ask("missing").unwrap_err()["reason"], "not_found");
+        assert_eq!(
+            ask("local").unwrap_err()["message"],
+            "This thread was not moved here from a linked environment."
+        );
+        assert_eq!(ask("thread:import:a").unwrap(), json!({}));
+        // A second answer changes nothing.
+        assert_eq!(ask("thread:import:a").unwrap(), json!({}));
+        let (adopted, events): (bool, i64) = db.query_row(
+            "SELECT json_extract(payload_json,'$.linkOrigin.adopted'),
+                (SELECT count(*) FROM orchestration_events WHERE event_type='thread.metadata-updated')
+             FROM orchestration_v2_projection_threads WHERE thread_id='thread:import:a'",
+            [], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        assert_eq!((adopted, events), (true, 1));
+        assert!(adopt(dir, &json!({})).is_none());
+    }
 }

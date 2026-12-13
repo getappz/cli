@@ -1,14 +1,11 @@
 //! `threads.moveWorkspace`: a port of `moveWorkspace` in
 //! apps/server/src/project/ThreadWorkspaceService.ts. The command it dispatches is
 //! `provider_jobs::workspace_move`, which rechecks everything under its transaction.
-use super::managed_projects::{ensure_scratch, fold_latin, scratch_root};
+use super::managed_projects::{claim_thread_folder, ensure_scratch, scratch_root};
 use crate::provider_jobs::{WorkspaceMove, checkpoint_pending, move_workspace, unfinished_work};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{fs, path::Path};
 
 const UNREAD: &str = "Could not read the thread.";
 const NO_SCRATCH_FOLDER: &str = "Could not create a No project folder.";
@@ -43,57 +40,6 @@ fn project(db: &Connection, id: &str) -> Result<Option<Value>, String> {
         .find(|project| project["id"] == id))
 }
 
-/// The first five words of a title, as Node's `folderWords`.
-fn folder_words(text: &str) -> String {
-    let words = fold_latin(text)
-        .to_lowercase()
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .take(5)
-        .collect::<Vec<_>>()
-        .join("-");
-    words
-        .chars()
-        .take(48)
-        .collect::<String>()
-        .trim_end_matches('-')
-        .to_owned()
-}
-
-/// A new folder under the scratch root, as Node's `folderForThread`.
-fn scratch_folder(dir: &Path, thread_id: &str, title: &str) -> Result<PathBuf, String> {
-    let root = scratch_root(dir).ok_or(NO_SCRATCH_FOLDER)?;
-    fs::create_dir_all(&root).map_err(|_| NO_SCRATCH_FOLDER)?;
-    let date = chrono::Utc::now().format("%Y-%m-%d").to_string();
-    let words = folder_words(title);
-    let id: String = thread_id
-        .to_lowercase()
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .collect();
-    let named = |id: &str| {
-        let parts = [date.as_str(), words.as_str(), id];
-        parts
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join("-")
-    };
-    let full = named(&id);
-    let tail = &id[id.len().saturating_sub(8)..];
-    let random = || format!("{full}-{}", &uuid::Uuid::new_v4().to_string()[..8]);
-    for name in [named(tail), full.clone(), random(), random()] {
-        let folder = root.join(name);
-        // Making the folder claims its name against a racing request.
-        match fs::create_dir(&folder) {
-            Ok(()) => return Ok(folder),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(_) => break,
-        }
-    }
-    Err(NO_SCRATCH_FOLDER.into())
-}
-
 pub(crate) fn move_thread(dir: &Path, thread_id: &str, target: &Value) -> Result<Value, String> {
     let kind = target["type"].as_str().unwrap_or_default();
     let db = open(dir)?;
@@ -122,8 +68,7 @@ pub(crate) fn move_thread(dir: &Path, thread_id: &str, target: &Value) -> Result
     let current_project = thread["projectId"].as_str().ok_or(UNREAD)?.to_owned();
     let current_worktree = thread["worktreePath"].as_str();
     let project_id = match kind {
-        "scratch" => ensure_scratch(dir)
-            .map_err(|_| "Could not open No project.")?["projectId"]
+        "scratch" => ensure_scratch(dir).map_err(|_| "Could not open No project.")?["projectId"]
             .as_str()
             .ok_or("Could not open No project.")?
             .to_owned(),
@@ -137,9 +82,8 @@ pub(crate) fn move_thread(dir: &Path, thread_id: &str, target: &Value) -> Result
         .filter(|project| project["archivedAt"].is_null())
         .ok_or("The destination project is unavailable.")?;
     let root = found["workspaceRoot"].as_str().unwrap_or_default();
-    let is_scratch = scratch_root(dir).is_some_and(|scratch| {
-        super::managed_projects::same_folder(Path::new(root), &scratch)
-    });
+    let is_scratch = scratch_root(dir)
+        .is_some_and(|scratch| super::managed_projects::same_folder(Path::new(root), &scratch));
     let directory = if matches!(kind, "directory" | "project-directory") {
         let path = target["path"].as_str().map(str::trim).unwrap_or_default();
         let path = super::provider_configuration::expand_home_path(path);
@@ -178,7 +122,10 @@ pub(crate) fn move_thread(dir: &Path, thread_id: &str, target: &Value) -> Result
             Some(path) => Some(path),
             None => {
                 let title = thread["title"].as_str().unwrap_or_default();
-                let folder = scratch_folder(dir, thread_id, title)?;
+                let root = scratch_root(dir).ok_or(NO_SCRATCH_FOLDER)?;
+                let date = chrono::Utc::now().format("%Y-%m-%d").to_string();
+                let folder = claim_thread_folder(&root, thread_id, title, &date)
+                    .map_err(|_| NO_SCRATCH_FOLDER)?;
                 Some(folder.to_string_lossy().into_owned())
             }
         }
@@ -270,26 +217,4 @@ fn repair(
         }
     }
     Ok(json!({"projectId":project_id,"cwd":repaired}))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_scratch_folder_is_named_as_node_names_it() {
-        assert_eq!(folder_words("Fix the Łódź crash, now please!"), "fix-the-lodz-crash-now");
-        assert_eq!(folder_words("…"), "");
-        let home = tempfile::tempdir().unwrap();
-        let dir = home.path().join("userdata");
-        let first = scratch_folder(&dir, "Thread:ABC-123456789", "My idea").unwrap();
-        let name = first.file_name().unwrap().to_str().unwrap();
-        assert!(name.ends_with("-my-idea-23456789"), "{name}");
-        // A taken name falls back to the whole id.
-        let second = scratch_folder(&dir, "Thread:ABC-123456789", "My idea").unwrap();
-        assert!(
-            second.to_str().unwrap().ends_with("-threadabc123456789"),
-            "{second:?}"
-        );
-    }
 }

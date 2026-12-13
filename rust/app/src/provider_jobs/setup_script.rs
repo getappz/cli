@@ -138,25 +138,32 @@ impl Setup {
 }
 
 /// Runs the script again in a restored worktree. As at launch, one that is not `async` keeps the
-/// turn back, and its failure fails the turn.
+/// turn back, its failure fails the turn, and stopping the run stops it.
 pub(super) fn rerun(
     db: &Connection,
     dir: &Path,
     project: &str,
     thread: &str,
     worktree: &Path,
+    run: &str,
 ) -> Result<()> {
     let tx = db.unchecked_transaction()?;
     let setup = plan(&tx, dir, project, thread, worktree, true)?;
     drop(tx);
-    let Some(setup) = setup else {
+    let Some(mut setup) = setup else {
         return Ok(());
     };
     if !setup.holds {
         start(dir, setup);
         return Ok(());
     }
-    match execute(dir, &setup)? {
+    setup.run = Some(run.to_owned());
+    let outcome = execute(dir, &setup)?;
+    // An error keeps the pending marker, so a stopped script runs again next turn.
+    if setup.run_stopped(db) {
+        return Err("Setup script was stopped.".into());
+    }
+    match outcome {
         None | Some(Some(0)) => Ok(()),
         Some(Some(code)) => Err(format!("Setup script exited with {code}.").into()),
         Some(None) => Err("Setup script exited with no exit code.".into()),
@@ -322,22 +329,26 @@ fn finish(dir: &Path, run: &str, failure: Option<&str>) {
     worker::notify();
 }
 
-/// Runs the script to its end, for its exit code. A thread a link below full access started runs
-/// none, as Node's runner skips it (`skipped-for-link`); that is `None` and counts as a success.
-fn execute(dir: &Path, setup: &Setup) -> Result<Option<Option<i32>>> {
-    let db = open(dir)?;
-    let fenced: bool = db
+/// Whether a link below full access started the thread and nobody has adopted it since.
+pub(super) fn link_fenced(db: &Connection, thread: &str) -> Result<bool> {
+    let fenced = db
         .query_row(
             "SELECT json_extract(payload_json,'$.linkOrigin') IS NOT NULL
                 AND json_extract(payload_json,'$.linkOrigin.access') IS NOT 'full-access'
                 AND json_type(payload_json,'$.linkOrigin.adopted') IS NOT 'true'
              FROM orchestration_v2_projection_threads WHERE thread_id=?1",
-            [&setup.thread],
+            [thread],
             |row| row.get(0),
         )
-        .optional()?
-        .unwrap_or(true);
-    if fenced {
+        .optional()?;
+    Ok(fenced.unwrap_or(true))
+}
+
+/// Runs the script to its end, for its exit code. A thread a link below full access started runs
+/// none, as Node's runner skips it (`skipped-for-link`); that is `None` and counts as a success.
+fn execute(dir: &Path, setup: &Setup) -> Result<Option<Option<i32>>> {
+    let db = open(dir)?;
+    if link_fenced(&db, &setup.thread)? {
         return Ok(None);
     }
     if worktree_setup::cancelled(&setup.thread) || setup.run_stopped(&db) {

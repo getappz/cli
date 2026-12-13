@@ -755,8 +755,12 @@ fn execute(
     let cfg = &policy.settings;
     // Waits out a removal of the folder; the turn then counts as live there until it ends.
     let _live = crate::workspace_lease::start(Path::new(&workspace));
-    super::worktree_restore::restore(&db, dir, tid, &|| !stop.load(Ordering::Acquire))?;
-    if check_worktree {
+    super::worktree_restore::restore(&db, dir, tid, rid, &|| !stop.load(Ordering::Acquire))?;
+    // Node runs a No project folder as it is: there is no checkout there to bring up to date.
+    let scratch = Path::new(&workspace)
+        .parent()
+        .is_some_and(|parent| crate::serve::managed_projects::is_scratch_project(dir, parent));
+    if check_worktree && !scratch {
         worktree_freshness::ensure_fresh(Path::new(&workspace), branch.as_deref(), attached, stop)?;
     }
     let owner: String = db.query_row(

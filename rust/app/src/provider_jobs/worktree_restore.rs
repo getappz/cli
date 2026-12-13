@@ -2,6 +2,7 @@
 //! send, terminal or turn puts them back. Only a turn runs the worktree's setup.
 use super::launch_worktree::{Worktree, primary_remote, relink_project, revision, submodules};
 use super::*;
+use crate::serve::layout_commands::{Asked, run};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -23,7 +24,8 @@ struct Restore<'a> {
     project: String,
     branch: String,
     authorized: &'a dyn Fn() -> bool,
-    setup: bool,
+    /// The run whose turn start this is, which runs any setup still owed.
+    setup: Option<&'a str>,
 }
 
 /// Turn start: the folder comes back and runs any setup it is still owed.
@@ -31,9 +33,10 @@ pub(super) fn restore(
     db: &Connection,
     dir: &Path,
     thread: &str,
+    run: &str,
     authorized: &dyn Fn() -> bool,
 ) -> Result<()> {
-    recreate(db, dir, thread, authorized, true)
+    recreate(db, dir, thread, authorized, Some(run))
 }
 
 /// Whether the thread's worktree, or possibly a piece of its task folder, needs putting back.
@@ -58,7 +61,7 @@ pub(super) fn checkout(
     if !missing(db, thread)? {
         return Ok(());
     }
-    recreate(db, dir, thread, authorized, false)
+    recreate(db, dir, thread, authorized, None)
 }
 
 /// The workspace lease of the thread's worktree, which cleanup removes it under. Not reentrant.
@@ -124,7 +127,7 @@ fn recreate(
     dir: &Path,
     thread: &str,
     authorized: &dyn Fn() -> bool,
-    setup: bool,
+    setup: Option<&str>,
 ) -> Result<()> {
     let Some(path) = worktree_of(db, thread)? else {
         return Ok(());
@@ -280,8 +283,10 @@ impl Restore<'_> {
         } else {
             self.finish_submodules(path)?;
         }
-        if self.setup && marker.exists() {
-            super::setup_script::rerun(self.db, self.dir, &self.project, self.thread, path)?;
+        if let Some(run) = self.setup
+            && marker.exists()
+        {
+            super::setup_script::rerun(self.db, self.dir, &self.project, self.thread, path, run)?;
             fs::remove_file(marker)?;
         }
         Ok(())
@@ -391,7 +396,7 @@ impl Restore<'_> {
         Ok(())
     }
 
-    /// Node's `TaskFolders.restore`, without the project's own layout command.
+    /// Node's `TaskFolders.restore`.
     fn task_folder(&self, record: &Value) -> Result<()> {
         let path = |value: &Value| {
             value
@@ -401,7 +406,7 @@ impl Restore<'_> {
         };
         let project_root = path(&record["projectRoot"])?;
         let project_path = path(&record["projectPath"])?;
-        let mut repositories = record["repositories"]
+        let repositories = record["repositories"]
             .as_array()
             .ok_or("Invalid task folder")?
             .iter()
@@ -412,22 +417,12 @@ impl Restore<'_> {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
-        repositories.sort_by_key(|(_, worktree)| worktree.components().count());
-        if record["projectIsWorktree"] == true {
-            self.task_checkout(&project_root, &project_path)?;
-        } else if !project_path.exists() {
-            let recorded: Vec<PathBuf> =
-                repositories.iter().map(|(root, _)| root.clone()).collect();
-            let tx = self.db.unchecked_transaction()?;
-            let project = record["projectId"].as_str().ok_or("Invalid task folder")?;
-            relink_project(&tx, project, &project_root, &project_path, &recorded)?;
-        }
         // A package manager may replace an excluded dependency's worktree with its own clone. The
         // thread resumes without it instead of refusing the clone, unless the project tracks it
         // by hand.
         let ignored = ignored_repositories(&project_root);
         let by_hand = self.tracked_by_hand(record)?;
-        let (stale, repositories): (Vec<_>, Vec<_>) =
+        let (stale, mut repositories): (Vec<_>, Vec<_>) =
             repositories.into_iter().partition(|(repository, worktree)| {
                 fs::symlink_metadata(worktree.join(".git")).is_ok_and(|git| git.is_dir())
                     && ignored.iter().any(|root| repository.starts_with(root))
@@ -438,8 +433,66 @@ impl Restore<'_> {
         if !stale.is_empty() {
             self.forget(record, &stale)?;
         }
+        if !project_path.exists() || repositories.iter().any(|(_, worktree)| !worktree.exists()) {
+            self.lay_out(
+                &path(&record["root"])?,
+                &project_root,
+                &project_path,
+                &repositories,
+            )?;
+        }
+        repositories.sort_by_key(|(_, worktree)| worktree.components().count());
+        if record["projectIsWorktree"] == true {
+            self.task_checkout(&project_root, &project_path)?;
+        } else if !project_path.exists() {
+            let recorded: Vec<PathBuf> =
+                repositories.iter().map(|(root, _)| root.clone()).collect();
+            let tx = self.db.unchecked_transaction()?;
+            let project = record["projectId"].as_str().ok_or("Invalid task folder")?;
+            relink_project(&tx, project, &project_root, &project_path, &recorded)?;
+        }
         for (repository, worktree) in &repositories {
             self.task_checkout(repository, worktree)?;
+        }
+        Ok(())
+    }
+
+    /// A project that lays its own folder out rebuilds it; whatever is still missing after that
+    /// comes back as a plain checkout, so neither a refusal nor a failure stops the restore.
+    fn lay_out(
+        &self,
+        root: &Path,
+        project_root: &Path,
+        project_path: &Path,
+        repositories: &[(PathBuf, PathBuf)],
+    ) -> Result<()> {
+        let fenced = super::setup_script::link_fenced(self.db, self.thread)?;
+        let asked = || match fenced {
+            true => Asked::RequestNotPermitted,
+            false => Asked::Permitted,
+        };
+        let cleared = match run::clear(self.db, &self.project, project_root, "create", asked()) {
+            None => return Ok(()),
+            Some(Err(refusal)) => {
+                eprintln!(
+                    "Restoring plain checkouts in place of the project's worktree layout at {}: {refusal}",
+                    root.display()
+                );
+                return Ok(());
+            }
+            Some(Ok(cleared)) => cleared,
+        };
+        fs::create_dir_all(root)?;
+        let selected: Vec<PathBuf> = repositories.iter().map(|(root, _)| root.clone()).collect();
+        let folder = run::Folder {
+            root,
+            project_path,
+            branch: &self.branch,
+            base_branch: "",
+            repositories: &selected,
+        };
+        if let Err(error) = run::run(self.db, cleared, &folder, asked, self.authorized) {
+            eprintln!("{error}");
         }
         Ok(())
     }
@@ -574,7 +627,7 @@ pub(crate) mod tests {
 
     impl Fixture {
         fn restore(&self) -> Result<()> {
-            restore(&self.db, &self.dir, "t", &|| true)
+            restore(&self.db, &self.dir, "t", "r", &|| true)
         }
     }
 
@@ -677,6 +730,21 @@ pub(crate) mod tests {
         assert!(failure.contains("Setup script exited with 3"), "{failure}");
         assert!(f.restore().is_err());
         f.db.execute("UPDATE projection_projects SET scripts_json='[]'", [])
+            .unwrap();
+        f.restore().unwrap();
+    }
+
+    #[test]
+    fn a_stopped_run_leaves_its_setup_owed() {
+        let f = fixture(Some("exit 0"));
+        f.db.execute_batch(
+            "CREATE TABLE orchestration_v2_projection_runs(run_id,status);
+             INSERT INTO orchestration_v2_projection_runs VALUES('r','interrupted');",
+        )
+        .unwrap();
+        let error = f.restore().unwrap_err().to_string();
+        assert!(error.contains("Could not recreate"), "{error}");
+        f.db.execute_batch("UPDATE orchestration_v2_projection_runs SET status='running';")
             .unwrap();
         f.restore().unwrap();
     }

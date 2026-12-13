@@ -260,6 +260,61 @@ async function cases({ agent, db, server, cookie }) {
     );
     seen.deletedFolderKept = await checkout("open");
 
+    // A delete takes the thread's stored files and preview tabs, and no other thread's.
+    const upload = async ({ bytes, ...metadata }) => {
+      metadata.sizeBytes = bytes.length;
+      const issued = await answer("attachments.createUploadUrl", metadata, (value) => value);
+      const response = await fetch(server.origin + issued.relativeUrl, {
+        method: "POST",
+        body: bytes,
+        signal: AbortSignal.timeout(10_000),
+      });
+      NodeAssert.equal(response.status, 204);
+      return { ...metadata, id: issued.attachmentId };
+    };
+    const owners = ["present", "attach"];
+    const text = Buffer.from("abc");
+    // The Rust server checks an image's first bytes.
+    const png = Buffer.from("89504e470d0a1a0a", "hex");
+    for (const thread of owners) {
+      const attachments = [
+        await upload({ type: "file", name: "notes.txt", mimeType: "text/plain", bytes: text }),
+        await upload({ type: "image", name: "shot.png", mimeType: "image/png", bytes: png }),
+      ];
+      seen[thread + " attached"] = await command("message.dispatch", "files-" + thread, {
+        threadId: thread,
+        messageId: "files-" + thread,
+        text: "Go [answer]",
+        attachments,
+        createdBy: "user",
+        creationSource: "web",
+        dispatchMode: { type: "start_immediately" },
+      });
+      await settled(thread);
+      seen[thread + " tab"] = await answer("preview.open", { threadId: thread });
+    }
+    const storedFiles = async () => {
+      const names = await NodeFSP.readdir(NodePath.join(server.state, "attachments"));
+      return names.filter((name) => !name.startsWith("pending-")).sort();
+    };
+    const filesOf = async (thread) =>
+      (await storedFiles())
+        .filter((name) => name.startsWith(thread + "-"))
+        .map((name) => NodePath.extname(name))
+        .sort();
+    const tabs = (thread) =>
+      answer("preview.list", { threadId: thread }, (value) => value.sessions.length);
+    seen.ownedBefore = [await filesOf("present"), await filesOf("attach"), await tabs("present")];
+    NodeAssert.equal(seen.ownedBefore[2], 1, JSON.stringify(seen["present tab"]));
+    seen.deleteOwner = await command("thread.delete", "delete-owner", { threadId: "present" });
+    // Node cleans up after answering.
+    await waitFor(
+      async () =>
+        (await filesOf("present")).length === 0 && (await tabs("present")) === 0 ? true : undefined,
+      () => "The deleted thread kept its files or preview tabs",
+    );
+    seen.ownedAfter = [await filesOf("attach"), await tabs("attach")];
+
     // The parent goes with its side chat and its running subagent.
     seen.fork = await command("thread.fork", "fork-side", {
       sourceThreadId: "parent",
@@ -325,11 +380,15 @@ for (const [label, native] of [
         codex: { driver: "codex", enabled: true, config: { binaryPath: codex } },
       },
     });
-    await withParent(native, { scratch, settings }, async (context) => {
-      const seen = await cases(context);
-      outcomes.set(label, seen);
-      if (process.env.T3_PARITY_PRINT) console.log(label, JSON.stringify(seen, null, 1));
-    });
+    await withParent(
+      native,
+      { scratch, settings, scopes: ["preview:operate"] },
+      async (context) => {
+        const seen = await cases(context);
+        outcomes.set(label, seen);
+        if (process.env.T3_PARITY_PRINT) console.log(label, JSON.stringify(seen, null, 1));
+      },
+    );
   });
 }
 

@@ -5,7 +5,7 @@ use super::Value;
 #[path = "tool_output.rs"]
 mod tool_metadata;
 pub(in crate::serve) use tool_metadata::calls_t3_tool;
-pub(crate) use tool_metadata::compact;
+pub(crate) use tool_metadata::{compact, tool_attachment};
 
 const MAX_DETAIL_STRING_BYTES: usize = 32_768;
 const MAX_DYNAMIC_VALUE_BYTES: usize = 16_384;

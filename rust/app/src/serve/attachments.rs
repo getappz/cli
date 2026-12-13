@@ -215,17 +215,30 @@ pub(super) fn delete(authority: &auth::Authority, input: &Value) {
 }
 
 pub(crate) fn delete_pending(dir: &Path, id: &str) {
-    let Some(("pending", suffix)) = attachment_id(id) else {
+    if attachment_segment(id) == Some("pending") {
+        delete_stored(dir, id);
+    }
+}
+
+/// The thread segment of a well-formed attachment id.
+pub(crate) fn attachment_segment(id: &str) -> Option<&str> {
+    attachment_id(id).map(|(segment, _)| segment)
+}
+
+/// Removes an attachment's stored file and its extracted text.
+pub(crate) fn delete_stored(dir: &Path, id: &str) {
+    let Some((_, suffix)) = attachment_id(id) else {
         return;
     };
     let dir = dir.join("attachments");
-    if let Some(ext) = suffix {
+    // An image id carries no extension, so each stored image type is tried.
+    let extensions: Vec<&str> = match suffix {
+        Some(ext) => vec![ext],
+        None => IMAGE_TYPES.iter().map(|(_, ext)| *ext).collect(),
+    };
+    for ext in extensions {
         let _ = fs::remove_file(dir.join(format!("{id}.{ext}")));
         let _ = fs::remove_file(dir.join(format!("{id}.{ext}.txt")));
-        return;
-    }
-    for (_, ext) in IMAGE_TYPES {
-        let _ = fs::remove_file(dir.join(format!("{id}.{ext}")));
     }
 }
 

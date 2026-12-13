@@ -34,6 +34,8 @@ commands.allow = [
   "download_update",
   "install_update",
   "get_server_exposure_state",
+  "set_tailscale_serve_enabled",
+  "get_advertised_endpoints",
   "get_wsl_state",
   "get_snap_shot_state",
   "request_snap_shot_permissions",

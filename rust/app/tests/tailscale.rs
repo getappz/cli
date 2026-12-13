@@ -608,6 +608,33 @@ fn a_browser_on_the_tailnet_name_can_pair_and_its_address_is_recorded() {
 }
 
 #[test]
+fn the_desktop_app_is_offered_the_magic_dns_endpoint() {
+    let endpoints = |machine: &Machine, port: &str, enabled: &str| {
+        let output = machine
+            .command()
+            .args(["__tailscale-endpoints", "http://127.0.0.1:1/", port, enabled])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let machine = Machine::new("box.tail0000.ts.net");
+    for (port, enabled, url) in [
+        ("443", "false", "https://box.tail0000.ts.net/"),
+        // Enabled, but nothing answers there.
+        ("8443", "true", "https://box.tail0000.ts.net:8443/"),
+    ] {
+        let found = endpoints(&machine, port, enabled);
+        assert_eq!(found[0]["id"], format!("tailscale-magicdns:{url}"), "{found}");
+        assert_eq!(found[0]["httpBaseUrl"], url);
+        assert_eq!(found[0]["status"], "unavailable");
+    }
+    assert!(machine.changes().is_empty(), "{:?}", machine.calls());
+    machine.status("", json!({}));
+    assert_eq!(endpoints(&machine, "443", "true"), json!([]));
+}
+
+#[test]
 fn server_config_offers_the_tailscale_open_target() {
     use tungstenite::{Message, connect};
     let machine = Machine::new("box.tail.invalid");

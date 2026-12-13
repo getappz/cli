@@ -9,8 +9,8 @@ use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
     path::PathBuf,
-    process::{Child, Command, Stdio},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    process::{Child, Command, ExitStatus, Stdio},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Manager};
 
@@ -28,6 +28,9 @@ pub struct ServerRuntime {
     pub preview_relay: bool,
     #[serde(skip)]
     pub native_rust: bool,
+    /// The standalone Rust server's program, when that is the server.
+    #[serde(skip)]
+    pub executable: Option<PathBuf>,
     #[cfg(windows)]
     #[serde(skip)]
     pub environment_id: Option<String>,
@@ -267,6 +270,37 @@ fn exchange_bearer(port: u16, credential: &str) -> Option<String> {
     value.get("access_token")?.as_str().map(str::to_owned)
 }
 
+/// Long enough for the server to remove its Tailscale Serve route.
+const STOP_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Stops a server, returning how it exited unless it had to be killed. One started with
+/// `T3CODE_TAURI_OWNER_PIPE` stops itself once its stdin closes, removing its Tailscale Serve route
+/// on the way, which a kill would leave behind.
+pub(crate) fn stop_server(mut child: Child) -> Option<ExitStatus> {
+    if child.stdin.take().is_some() {
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        while Instant::now() < deadline {
+            if let Ok(Some(status)) = child.try_wait() {
+                return Some(status);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
+}
+
+/// Sets what makes a standalone Rust server apply the saved Tailscale Serve choice, and take it
+/// down again when this app stops it.
+fn own_server(command: &mut Command, (serve, port): (bool, u16)) -> &mut Command {
+    command
+        .env("T3CODE_TAILSCALE_SERVE", serve.to_string())
+        .env("T3CODE_TAILSCALE_SERVE_PORT", port.to_string())
+        .env("T3CODE_TAURI_OWNER_PIPE", "1")
+        .stdin(Stdio::piped())
+}
+
 fn sidecar_debug(home: &std::path::Path, msg: &str) {
     let _ = std::fs::create_dir_all(home);
     let _ = std::fs::OpenOptions::new()
@@ -311,6 +345,8 @@ fn start_blocking_once(app: &AppHandle, home: &PathBuf) -> Option<ServerRuntime>
 
     let secret = random_secret();
     let token = bootstrap_token(&secret);
+    let (tailscale_serve, tailscale_port) =
+        crate::bridge::tailscale_serve(&app.state::<DesktopState>());
     #[allow(unused_mut)]
     let mut envelope = json!({
         "mode": "desktop",
@@ -321,8 +357,8 @@ fn start_blocking_once(app: &AppHandle, home: &PathBuf) -> Option<ServerRuntime>
         "desktopBootstrapToken": token,
         "desktopBootstrapSecret": secret,
         "shellEnvironmentPrepared": true,
-        "tailscaleServeEnabled": false,
-        "tailscaleServePort": port,
+        "tailscaleServeEnabled": tailscale_serve,
+        "tailscaleServePort": tailscale_port,
     });
 
     #[cfg(windows)]
@@ -411,6 +447,7 @@ fn start_blocking_once(app: &AppHandle, home: &PathBuf) -> Option<ServerRuntime>
         bearer_token: None,
         preview_relay: envelope.get("desktopBrowserSocket").is_some(),
         native_rust: false,
+        executable: None,
         #[cfg(windows)]
         environment_id: http_request(port, "GET", "/.well-known/t3/environment", None, None)
             .and_then(|(_, body)| serde_json::from_str::<Value>(&body).ok())
@@ -473,7 +510,7 @@ fn start_native(
     home: &std::path::Path,
     executable: &std::path::Path,
 ) -> Result<ServerRuntime, Box<dyn std::error::Error>> {
-    use std::{os::windows::process::CommandExt, time::Instant};
+    use std::os::windows::process::CommandExt;
 
     if !executable.is_absolute() || !executable.is_file() {
         return Err("T3CODE_TAURI_RUST_SERVER must name an absolute path to t3.exe".into());
@@ -490,8 +527,9 @@ fn start_native(
     let secret = random_secret();
     let relay = crate::preview_relay::start_standalone(app.clone(), secret.clone())?;
     let gates = crate::native_preview::start(app.clone())?;
-    let spawn = || -> std::io::Result<Child> {
-        command()
+    let mut tailscale = crate::bridge::tailscale_serve(&app.state::<DesktopState>());
+    let spawn = |tailscale| -> std::io::Result<Child> {
+        own_server(&mut command(), tailscale)
             .env("T3_STANDALONE_PREVIEW_RELAY", relay.to_string())
             .env("T3_STANDALONE_PREVIEW_SECRET", &secret)
             .env("T3_STANDALONE_PREVIEW_GATES", gates.to_string())
@@ -504,7 +542,7 @@ fn start_native(
             .stderr(File::create(home.join("tauri-server.err"))?)
             .spawn()
     };
-    let mut child = spawn()?;
+    let mut child = spawn(tailscale)?;
 
     let mut initialize = || -> Result<ServerRuntime, Box<dyn std::error::Error>> {
         let path = home.join("userdata/server-runtime.json");
@@ -512,7 +550,14 @@ fn start_native(
         let release = Instant::now() + HOME_OWNERSHIP_RELEASE_GRACE;
         let deadline = Instant::now() + READINESS_TIMEOUT;
         let (port, environment_id) = loop {
-            if child.try_wait()?.is_some() {
+            if let Some(exit) = child.try_wait()? {
+                // A managed policy refuses Serve. As Electron does, run without it and keep the
+                // saved choice for when the policy allows it.
+                if tailscale.0 && exit.code() == Some(77) {
+                    tailscale.0 = false;
+                    child = spawn(tailscale)?;
+                    continue;
+                }
                 let owned = std::fs::read_to_string(home.join("tauri-server.err"))
                     .is_ok_and(|err| err.contains("already owns"));
                 if !owned {
@@ -522,7 +567,7 @@ fn start_native(
                     return Err(home_owned_message(&path).into());
                 }
                 std::thread::sleep(Duration::from_millis(250));
-                child = spawn()?;
+                child = spawn(tailscale)?;
                 continue;
             }
             if let Some(port) = std::fs::read(&path)
@@ -566,6 +611,7 @@ fn start_native(
             bearer_token: Some(token.to_owned()),
             preview_relay: false,
             native_rust: true,
+            executable: Some(executable.to_owned()),
             environment_id: Some(environment_id),
         })
     };
@@ -578,8 +624,7 @@ fn start_native(
             Ok(register(app, child, runtime))
         }
         Err(error) => {
-            let _ = child.kill();
-            let _ = child.wait();
+            stop_server(child);
             Err(error)
         }
     }
@@ -658,9 +703,12 @@ fn start_rust(app: &AppHandle, home: &PathBuf, executable: PathBuf) -> Option<Se
             .env("T3CODE_HOME", home)
             .env("T3CODE_DESKTOP_CLIENT_DIR", client)
             .env("T3CODE_LAUNCHER_PID", std::process::id().to_string())
-            .stdin(Stdio::null())
             .stdout(File::create(home.join("tauri-server.log")).map_err(|e| e.to_string())?)
             .stderr(File::create(home.join("tauri-server.err")).map_err(|e| e.to_string())?);
+        own_server(
+            &mut command,
+            crate::bridge::tailscale_serve(&app.state::<DesktopState>()),
+        );
         drop(listener);
         let mut child = command.spawn().map_err(|e| e.to_string())?;
         let origin = format!("http://127.0.0.1:{port}");
@@ -696,8 +744,7 @@ fn start_rust(app: &AppHandle, home: &PathBuf, executable: PathBuf) -> Option<Se
         let bearer_token = match bearer {
             Ok(token) => token,
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop_server(child);
                 return Err(error);
             }
         };
@@ -709,6 +756,7 @@ fn start_rust(app: &AppHandle, home: &PathBuf, executable: PathBuf) -> Option<Se
             bearer_token: Some(bearer_token),
             preview_relay: false,
             native_rust: true,
+            executable: Some(executable),
             #[cfg(windows)]
             environment_id: None,
         };
@@ -734,9 +782,9 @@ pub fn sidecar_start(app: AppHandle) -> Option<ServerRuntime> {
 #[tauri::command]
 pub fn sidecar_stop(app: AppHandle, state: tauri::State<'_, DesktopState>) -> String {
     crate::project_view::close_preview(&app);
-    let mut guard = state.sidecar.lock().expect("sidecar lock");
-    if let Some(mut child) = guard.take() {
-        let _ = child.kill();
+    let child = state.sidecar.lock().expect("sidecar lock").take();
+    if let Some(child) = child {
+        stop_server(child);
     }
     "stopped".into()
 }
@@ -744,6 +792,22 @@ pub fn sidecar_stop(app: AppHandle, state: tauri::State<'_, DesktopState>) -> St
 #[tauri::command]
 pub fn sidecar_status(state: tauri::State<'_, DesktopState>) -> Option<ServerRuntime> {
     state.server.lock().expect("server lock").clone()
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+
+    /// `sort` reads until its input closes, as an owned server does.
+    #[test]
+    fn a_server_holding_an_owner_pipe_is_left_to_stop_itself() {
+        let child = Command::new("sort")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("sort");
+        assert!(stop_server(child).is_some_and(|exit| exit.success()));
+    }
 }
 
 #[cfg(all(test, windows))]

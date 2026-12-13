@@ -380,6 +380,7 @@ fn older_sidecar_is_reported_without_rendering_the_bearer() {
         bootstrap_token: String::new(),
         bearer_token: Some("test-token".into()),
         native_rust: true,
+        executable: None,
         preview_relay: false,
         #[cfg(windows)]
         environment_id: None,

@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) mod desktop;
 pub(crate) mod discovery;
 pub(crate) mod pair;
 pub(crate) mod server;

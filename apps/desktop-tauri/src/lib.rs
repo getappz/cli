@@ -161,6 +161,8 @@ pub fn run() {
         bridge::download_update,
         bridge::install_update,
         bridge::get_server_exposure_state,
+        bridge::set_tailscale_serve_enabled,
+        bridge::get_advertised_endpoints,
         bridge::get_wsl_state,
         bridge::get_snap_shot_state,
         bridge::request_snap_shot_permissions,
@@ -340,10 +342,9 @@ pub fn run() {
         .run(|app, event| {
             if let RunEvent::Exit = event {
                 let state = app.state::<DesktopState>();
-                if let Ok(mut guard) = state.sidecar.lock() {
-                    if let Some(mut child) = guard.take() {
-                        let _ = child.kill();
-                    }
+                let child = state.sidecar.lock().ok().and_then(|mut guard| guard.take());
+                if let Some(child) = child {
+                    sidecar::stop_server(child);
                 }
             }
         });

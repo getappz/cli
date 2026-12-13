@@ -439,6 +439,7 @@ pub(crate) fn create_threads(dir: &Path, principal: &McpPrincipal, args: &Value)
                     &launch,
                     &principal.scopes,
                     ceiling,
+                    principal.plan_only,
                     None,
                     false,
                 )

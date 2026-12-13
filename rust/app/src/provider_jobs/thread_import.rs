@@ -433,6 +433,7 @@ fn start_continuation(
         &send,
         scopes,
         ceiling,
+        false,
         None,
         false,
     )?

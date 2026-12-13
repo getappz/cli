@@ -619,12 +619,13 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
                 {
                     principal.runtime_mode_ceiling = mode.into();
                 }
+                // A link keeps its write scope, as in Node: the few tools it may call hold it
+                // to the narrowed modes. Other clients reach tools that do not, so lose it.
                 if interaction == "plan" || mode != "full-access" {
-                    let writes = principal.scopes.iter().any(|s| s == "orchestration:operate");
-                    principal.scopes.retain(|s| s == "orchestration:read");
-                    if writes && principal.peer_link {
-                        principal.scopes.push(crate::mcp_server::RECEIVES_MOVES.into());
-                    }
+                    let link = principal.peer_link;
+                    principal.scopes.retain(|s| {
+                        s == "orchestration:read" || link && s == "orchestration:operate"
+                    });
                 }
             }
             let expires = principal.link_expires_at.take();

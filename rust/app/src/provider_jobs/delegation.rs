@@ -1260,6 +1260,7 @@ fn spawn_task(
         &launch,
         &principal.scopes,
         ceiling,
+        principal.plan_only,
         None,
         false,
     )?

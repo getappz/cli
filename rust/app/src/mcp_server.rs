@@ -518,14 +518,17 @@ fn tool_schema(name: &str) -> Value {
     json!({"type":"object","properties":props,"required":required})
 }
 
-/// Stands for the write scope of a link narrowed below full access, for receiving a moved thread
-/// only: Node narrows just the modes, so an agent below full access can still move a thread.
-pub(crate) const RECEIVES_MOVES: &str = "t3:receives-moves";
+/// A link reaches a thread only within its own modes, then only its own link's, in Node's order.
+fn assert_link_target(db: &Connection, principal: &McpPrincipal, thread: &str) -> Result<(), String> {
+    let coded = |(code, message): (&str, String)| json!({"code":code,"message":message}).to_string();
+    if principal.peer_link && let Some(target) = configure::load(db, thread).map_err(coded)? {
+        let limits = configure::limits(principal, None);
+        return configure::assert_within(db, principal, thread, &target, limits).map_err(coded);
+    }
+    link_origin::assert_same_link(db, principal, thread)
+}
 pub(crate) fn may_receive_move(principal: &McpPrincipal) -> bool {
-    principal
-        .scopes
-        .iter()
-        .any(|s| s == "orchestration:operate" || s == RECEIVES_MOVES)
+    principal.scopes.iter().any(|s| s == "orchestration:operate")
 }
 pub(crate) const READ_ONLY_ATTACHMENT: &str =
     "This tool changes the environment, and this MCP client was approved for read-only access.";
@@ -884,7 +887,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                     if tool == "t3_thread_send" && let Some(thread) = args["threadId"].as_str() {
                         let db = Connection::open_with_flags(dir.join("statev2.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)
                             .map_err(|e| e.to_string())?;
-                        link_origin::assert_same_link(&db, &principal, thread)?;
+                        assert_link_target(&db, &principal, thread)?;
                     }
                     return crate::provider_jobs::submit(&dir,&tool,&args,&principal)
                 }
@@ -898,7 +901,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                     if let Some(thread) = args["threadId"].as_str() {
                         let db = Connection::open_with_flags(dir.join("statev2.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)
                             .map_err(|e| e.to_string())?;
-                        link_origin::assert_same_link(&db, &principal, thread)?;
+                        assert_link_target(&db, &principal, thread)?;
                     }
                     if args["stop"] == true {
                         return interrupt::stop(&dir, &principal, &args).map_err(|e| e.to_string());

@@ -619,6 +619,7 @@ pub(crate) mod tests {
                 &args,
                 &scopes,
                 "full-access",
+                false,
                 None,
                 &|| true,
             );

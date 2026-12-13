@@ -42,6 +42,50 @@ export async function buildFixtureCodex(scratch) {
   return codex;
 }
 
+/** A client's RPC socket for one server, signed in with a browser session cookie. */
+export async function session({ origin, cookie }) {
+  const ticketResponse = await fetch(origin + "/api/auth/websocket-ticket/rpc", {
+    method: "POST",
+    headers: { cookie },
+  });
+  NodeAssert.equal(ticketResponse.status, 200);
+  const { ticket } = await ticketResponse.json();
+  const socket = new WebSocket(
+    origin.replace("http:", "ws:") +
+      "/ws?orchestrationProtocol=2&wsTicket=" +
+      encodeURIComponent(ticket),
+  );
+  await NodeEvents.once(socket, "open", { signal: AbortSignal.timeout(10_000) });
+  const waiting = new Map();
+  socket.addEventListener("message", (event) => {
+    const frame = JSON.parse(event.data);
+    if (frame._tag === "Ping") socket.send(JSON.stringify({ _tag: "Pong" }));
+    if (frame._tag === "Exit") waiting.get(frame.requestId)?.(frame.exit);
+    // A stream's first chunk is all a case reads.
+    if (frame._tag === "Chunk") {
+      waiting.get(frame.requestId)?.({ _tag: "Success", value: frame.values[0] });
+      socket.send(JSON.stringify({ _tag: "Interrupt", requestId: frame.requestId }));
+    }
+  });
+  let next = 0;
+  return {
+    close: () => socket.close(),
+    call: (tag, payload) => {
+      const id = String(++next);
+      const exit = new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(tag + " did not answer")), 60_000);
+        waiting.set(id, (value) => {
+          clearTimeout(timer);
+          waiting.delete(id);
+          resolve(value);
+        });
+      });
+      socket.send(JSON.stringify({ _tag: "Request", id, tag, headers: [], payload }));
+      return exit;
+    },
+  };
+}
+
 /** The HTTP MCP server, as a provider or an outside client reaches it. */
 export function overHttp({ url, http_headers }) {
   let session;

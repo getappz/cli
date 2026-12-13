@@ -471,7 +471,7 @@
     "nodeDispatch": "ensureScratchProject and createNamedProject",
     "rustSource": "rust/app/src/serve/managed_projects.rs",
     "rustDispatch": "socket.rs -> managed_projects::handle",
-    "evidence": "managed_projects_parity.mjs pairs the records, files and commits with Node, on Windows. A thread in the scratch project runs in the scratch folder itself: the per-thread folder is made at thread launch, which Rust does not do yet, so createFromThread only promotes folders Node's launches made. The fixture seeds those threads."
+    "evidence": "managed_projects_parity.mjs pairs the records, files and commits with Node, on Windows. scratch_folders_parity.mjs pairs the folder each scratch thread gets at launch."
   },
   {
     "surface": "rpc",
@@ -544,6 +544,6 @@
     "nodeDispatch": "Toolkit registration -> orchestrator capabilities from the provider registry, settings and the caller's thread",
     "rustSource": "rust/app/src/provider_jobs/capabilities.rs",
     "rustDispatch": "mcp_server.rs -> provider_jobs::orchestrator_capabilities",
-    "evidence": "Ported from Node's capability listing: constraints, short model lists with favourites and inherited model pinned, search, option defaults, inherited options and features. Every Rust provider has a runner, so the missing-adapter constraint never appears. Unit tests cover listing, search, inheritance and a project-disabled instance; provider_capabilities_parity.mjs pairs it with Node, comparing the Codex instances only (a fixture Codex is the one runnable provider and the other drivers' snapshots differ). linked_delegation_parity.mjs pairs a call into a linked environment."
+    "evidence": "Ported from Node's capability listing: constraints, short model lists with favourites and inherited model pinned, search, option defaults, inherited options and features. Every Rust provider has a runner, so the missing-adapter constraint never appears. Unit tests cover listing, search, inheritance and a project-disabled instance; provider_capabilities_parity.mjs pairs it with Node across every configured provider instance except the dev replay agent, including create_threads targets; a fixture Codex is the one runnable provider. linked_delegation_parity.mjs pairs a call into a linked environment."
   }
 ]

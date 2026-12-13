@@ -195,6 +195,11 @@ pub(super) fn claim(tx: &Transaction, native: &Native, mid: &str, at: &str) -> R
 /// Projects one Codex `exec --json` item in the shape Node gives the same item from the app server.
 pub(super) fn item(tx: &Transaction, rid: &str, native: &Native, item: &Value, at: &str) -> Result<()> {
     let Some(native_id) = item["id"].as_str() else { return Ok(()) };
+    if item["type"] == "run_boundary" {
+        tx.execute("INSERT OR REPLACE INTO native_provider_boundaries(run_id,session,cursor) VALUES (?1,?2,?3)",
+            params![rid, item["session"].as_str(), native_id])?;
+        return Ok(());
+    }
     let status = match item["status"].as_str() {
         Some("in_progress") | None => "running",
         Some("completed") => "completed",
@@ -261,6 +266,10 @@ pub(super) fn item(tx: &Transaction, rid: &str, native: &Native, item: &Value, a
             entries.push((native_id.into(), "todo_list", "todo_list",
                 json!({"planId":format!("plan:{rid}:{native_id}"),"steps":steps})));
         }
+        Some("proposed_plan") => {
+            entries.push((native_id.into(), "proposed_plan", "plan",
+                json!({"planId":format!("plan:{rid}:{native_id}"),"markdown":item["text"],"streaming":status == "running"})));
+        }
         _ => return Ok(()),
     }
     let tid: String = tx.query_row("SELECT thread_id FROM orchestration_v2_projection_runs WHERE run_id=?1", [rid], |r| r.get(0))?;
@@ -288,6 +297,17 @@ pub(super) fn item(tx: &Transaction, rid: &str, native: &Native, item: &Value, a
             completed_at=excluded.completed_at,payload_json=excluded.payload_json",
             params![node, tid, rid, root(rid), node_kind, node_status, started.as_str(), ended, node_payload.to_string()])?;
         projection::event(tx, &tid, Some(rid), "node.updated", &node_payload, at)?;
+        if kind == "proposed_plan" {
+            // `active` is what offers "Implement plan"; a draft is still being written.
+            let state = if status == "running" { "draft" } else { "active" };
+            let plan = json!({"id":fields["planId"],"threadId":tid,"runId":rid,"nodeId":node,"kind":kind,
+                "status":state,"markdown":fields["markdown"]});
+            tx.execute("INSERT INTO orchestration_v2_projection_plans(plan_id,thread_id,run_id,node_id,kind,status,payload_json)
+                VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(plan_id) DO UPDATE SET status=excluded.status,
+                payload_json=excluded.payload_json",
+                params![fields["planId"].as_str(), tid, rid, node, kind, state, plan.to_string()])?;
+            projection::event(tx, &tid, Some(rid), "plan.updated", &plan, at)?;
+        }
         let mut payload = json!({"id":item_id,"threadId":tid,"runId":rid,"nodeId":node,"providerThreadId":native.thread,
             "providerTurnId":native.turn,"nativeItemRef":item_ref,"parentItemId":null,"ordinal":ordinal,"status":status,
             "title":item["title"],"startedAt":started,"completedAt":ended,"updatedAt":at,"type":kind});

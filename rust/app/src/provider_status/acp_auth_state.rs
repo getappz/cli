@@ -109,23 +109,11 @@ fn decoded_variable(stored: &Value) -> Value {
     Value::Object(variable)
 }
 
-/// `String.prototype.localeCompare` (ICU root collation) over environment variable names,
-/// which are limited to `[A-Za-z0-9_]`: `_` before digits before letters, case second with
-/// lower case first.
-fn locale_order(a: &str, b: &str) -> std::cmp::Ordering {
-    let primary = |text: &str| -> Vec<u32> {
-        text.chars()
-            .map(|c| match c {
-                '_' => 0,
-                '0'..='9' => 1 + c as u32 - '0' as u32,
-                _ => 100 + c.to_ascii_lowercase() as u32,
-            })
-            .collect()
-    };
-    let tertiary = |text: &str| -> Vec<bool> { text.chars().map(|c| c.is_uppercase()).collect() };
-    primary(a)
-        .cmp(&primary(b))
-        .then_with(|| tertiary(a).cmp(&tertiary(b)))
+/// `String.prototype.localeCompare`: ICU root collation.
+pub(crate) fn locale_order(a: &str, b: &str) -> std::cmp::Ordering {
+    icu_collator::Collator::try_new(Default::default(), Default::default())
+        .expect("compiled collation data")
+        .compare(a, b)
 }
 
 fn current_binding(dir: &Path, instance: &str) -> String {
@@ -300,6 +288,17 @@ mod tests {
         assert!(read(&file, "b"));
         std::fs::write(&file, "invalid").unwrap();
         assert!(!read(&file, "b"));
+    }
+
+    /// Expected order comes from Node's `localeCompare`.
+    #[test]
+    fn names_sort_as_locale_compare_does_including_accents() {
+        let mut names = ["Zeta", "Älpha", "alpha", "Alpha", "_x", "9a", "éb", "ea"];
+        names.sort_by(|a, b| locale_order(a, b));
+        assert_eq!(
+            names,
+            ["_x", "9a", "alpha", "Alpha", "Älpha", "ea", "éb", "Zeta"]
+        );
     }
 
     #[test]

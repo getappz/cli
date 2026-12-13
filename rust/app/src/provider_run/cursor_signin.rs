@@ -298,4 +298,4 @@ impl SignIn {
 
 #[cfg(test)]
 #[path = "cursor_signin_tests.rs"]
-mod tests;
+pub(crate) mod tests;

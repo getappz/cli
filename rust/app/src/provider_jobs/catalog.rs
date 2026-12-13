@@ -43,10 +43,12 @@ pub(crate) fn instances(dir: &Path) -> Vec<Instance> {
         .collect()
 }
 
-/// Node's two default instances and the configured ones that have a usable id and a
-/// configuration Rust can run, with whether each is enabled.
+/// Node's default instances (one per built-in driver but the ACP registry) and the configured
+/// ones that have a usable id and a configuration Rust can run, with whether each is enabled.
 fn listed<'a>(dir: &Path, settings: &'a Value) -> Vec<(&'a str, Provider, PathBuf, bool)> {
-    let mut instances = BTreeSet::from(["codex", "claudeAgent"]);
+    let mut instances = BTreeSet::from([
+        "codex", "claudeAgent", "cursor", "fx", "opencode", "antigravity", "kiro", "pi", "muse",
+    ]);
     if let Some(configured) = settings["providerInstances"].as_object() {
         instances.extend(configured.keys().map(String::as_str));
     }
@@ -397,7 +399,30 @@ pub(crate) fn strip_verbatim(path: PathBuf) -> PathBuf {
         .map_or_else(|| path.clone(), PathBuf::from)
 }
 
+/// Node's `orderProviderSnapshots`.
+fn order_snapshots(providers: &mut [Value]) {
+    use crate::provider_status::acp_auth_state::locale_order;
+    const DRIVER_ORDER: [&str; 7] =
+        ["codex", "claudeAgent", "cursor", "opencode", "antigravity", "fx", "kiro"];
+    let text = |provider: &Value, key: &str| provider[key].as_str().unwrap_or("").to_owned();
+    let rank = |driver: &str| DRIVER_ORDER.iter().position(|d| *d == driver).unwrap_or(DRIVER_ORDER.len());
+    providers.sort_by(|left, right| {
+        let (l, r) = (text(left, "driver"), text(right, "driver"));
+        rank(&l)
+            .cmp(&rank(&r))
+            .then_with(|| locale_order(&l, &r))
+            .then_with(|| locale_order(&text(left, "displayName"), &text(right, "displayName")))
+            .then_with(|| locale_order(&text(left, "instanceId"), &text(right, "instanceId")))
+    });
+}
+
 fn from_settings(dir: &Path, settings: &Value, claude: &[Value], checked_at: &str) -> Vec<Value> {
+    let mut providers = entries(dir, settings, claude, checked_at);
+    order_snapshots(&mut providers);
+    providers
+}
+
+fn entries(dir: &Path, settings: &Value, claude: &[Value], checked_at: &str) -> Vec<Value> {
     // An instance is always listed, to say why it cannot run.
     listed(dir, settings).into_iter().map(|(instance, provider, executable, enabled)| {
         let kind = provider.driver();
@@ -428,7 +453,8 @@ fn from_settings(dir: &Path, settings: &Value, claude: &[Value], checked_at: &st
             Provider::Antigravity => Vec::new(),
             Provider::LocalAcp if !registry_agent => with_custom_models(Vec::new(), custom, &Value::Null),
             Provider::LocalAcp | Provider::Pi | Provider::Muse | Provider::Cursor | Provider::OpenCode => {
-                let default = json!({"slug":"default","name":"Provider default","isCustom":false,
+                let name = if provider == Provider::Pi { "Pi default" } else { "Provider default" };
+                let default = json!({"slug":"default","name":name,"isCustom":false,
                     "isDefault":true,"capabilities":{"optionDescriptors":[]}});
                 with_custom_models(vec![default], custom, &Value::Null)
             }
@@ -491,20 +517,21 @@ fn from_settings(dir: &Path, settings: &Value, claude: &[Value], checked_at: &st
             }
         };
         if matches!(provider, Provider::Kiro | Provider::Fx | Provider::Antigravity | Provider::LocalAcp | Provider::Cursor | Provider::OpenCode | Provider::Pi | Provider::Muse) {
-            // Neither has a plan mode or reports a context window; fx's status brings its runtime
-            // modes (`FX_SUPPORTED_RUNTIME_MODES`) and has no slash commands.
-            entry["showInteractionModeToggle"] = false.into();
+            // None reports a context window, and only Grok Build has a plan mode; fx's status brings
+            // its runtime modes (`FX_SUPPORTED_RUNTIME_MODES`) and has no slash commands.
+            entry["showInteractionModeToggle"] = (provider == Provider::Cursor).into();
             if matches!(provider, Provider::LocalAcp | Provider::Cursor | Provider::OpenCode | Provider::Pi | Provider::Muse) {
-                entry["supportedRuntimeModes"] = match provider {
-                    Provider::Pi => json!(["approval-required", "auto-accept-edits", "full-access"]),
-                    Provider::Muse => json!(["approval-required", "full-access"]),
-                    Provider::Cursor if cfg!(windows) => json!(["approval-required", "auto", "full-access"]),
-                    Provider::Cursor => json!(["approval-required", "auto", "auto-accept-edits", "full-access"]),
-                    // External and T3-started OpenCode servers share the server API.
-                    Provider::OpenCode => json!(["approval-required", "auto-accept-edits", "full-access"]),
-                    _ => json!(["approval-required"]),
-                };
-                entry["supportsConversationRollback"] = false.into();
+                // Grok Build lists no modes, as Node's `CURSOR_PRESENTATION`, so clients offer every one.
+                if provider != Provider::Cursor {
+                    entry["supportedRuntimeModes"] = match provider {
+                        Provider::Pi => json!(["approval-required", "auto-accept-edits", "full-access"]),
+                        Provider::Muse => json!(["approval-required", "full-access"]),
+                        // External and T3-started OpenCode servers share the server API.
+                        Provider::OpenCode => json!(["approval-required", "auto-accept-edits", "full-access"]),
+                        _ => json!(["approval-required"]),
+                    };
+                }
+                entry["supportsConversationRollback"] = (provider == Provider::Cursor).into();
                 entry["supportsTextGeneration"] = false.into();
             }
             if provider == Provider::Kiro {
@@ -518,6 +545,18 @@ fn from_settings(dir: &Path, settings: &Value, claude: &[Value], checked_at: &st
         }
         if let (Some(entry), Some(status)) = (entry.as_object_mut(), status.as_object()) {
             entry.extend(status.clone());
+        }
+        // Node's OpenCode, Muse and Grok Build list only custom models until a probe answers, and
+        // only Muse states runtime modes. Rust cannot probe OpenCode or Muse, so an enabled,
+        // installed one keeps its placeholder.
+        let unprobed = !enabled || entry["installed"] != true;
+        if matches!(provider, Provider::OpenCode | Provider::Muse | Provider::Cursor) && unprobed {
+            entry["models"] = with_custom_models(Vec::new(), custom, &Value::Null).into();
+            if provider != Provider::Muse {
+                if let Some(entry) = entry.as_object_mut() {
+                    entry.remove("supportedRuntimeModes");
+                }
+            }
         }
         if let Some(key) = continuation_key(provider, instance, item) {
             entry["continuation"] = json!({"groupKey":key});
@@ -573,21 +612,24 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            ["claudeAgent", "claudeOff", "codex", "codexMissing", "custom", "withEnv"]
+            [
+                "codex", "codexMissing", "withEnv", "custom", "claudeAgent", "claudeOff", "cursor",
+                "opencode", "antigravity", "fx", "kiro", "muse", "pi"
+            ]
         );
-        assert_eq!(providers[5]["continuation"]["groupKey"], "codex:instance:withEnv");
+        assert_eq!(providers[2]["continuation"]["groupKey"], "codex:instance:withEnv");
         // Claude says the same, and a missing binary is the probe's to report.
-        assert_eq!(providers[1]["status"], "disabled");
+        assert_eq!(providers[5]["status"], "disabled");
         assert_eq!(
-            providers[1]["message"],
+            providers[5]["message"],
             "Claude is disabled in Appz Studio settings."
         );
-        assert_eq!(providers[0]["status"], "warning");
+        assert_eq!(providers[4]["status"], "warning");
         assert_eq!(
-            providers[0]["message"],
+            providers[4]["message"],
             "Claude provider status has not been checked in this session yet."
         );
-        let disabled = &providers[2];
+        let disabled = &providers[0];
         assert_eq!(disabled["instanceId"], "codex");
         assert_eq!(disabled["enabled"], false);
         assert_eq!(disabled["status"], "disabled");
@@ -596,7 +638,7 @@ mod tests {
             disabled["message"],
             "Codex is disabled in Appz Studio settings."
         );
-        let provider = &providers[4];
+        let provider = &providers[3];
         assert_eq!(provider["enabled"], true);
         assert_eq!(provider["status"], "warning");
         assert_eq!(provider["installed"], false);
@@ -645,8 +687,8 @@ mod tests {
         let providers = from_settings(Path::new("catalog-test"), &settings, &[], "2026-12-08T00:00:00.000Z");
         let ids: Vec<_> = providers.iter().map(|p| p["instanceId"].as_str().unwrap()).collect();
         // Provider-specific options Rust cannot run keep an instance out of the list.
-        assert_eq!(ids, ["claudeAgent", "codex", "fx", "fxOff"]);
-        let fx = &providers[2];
+        assert_eq!(ids, ["codex", "claudeAgent", "cursor", "opencode", "antigravity", "fx", "fxOff", "kiro", "muse", "pi"]);
+        let fx = &providers[5];
         assert_eq!(fx["driver"], "fx");
         assert_eq!(fx["displayName"], "fx");
         assert_eq!(fx["status"], "warning");
@@ -659,8 +701,27 @@ mod tests {
         let slugs: Vec<_> = fx["models"].as_array().unwrap().iter().map(|m| m["slug"].as_str().unwrap()).collect();
         assert_eq!(slugs, ["default", "mine"]);
         // fx is off unless enabled.
-        assert_eq!(providers[3]["status"], "disabled");
-        assert_eq!(providers[3]["message"], "fx is disabled in Appz Studio settings.");
+        assert_eq!(providers[6]["status"], "disabled");
+        assert_eq!(providers[6]["message"], "fx is disabled in Appz Studio settings.");
+    }
+
+    #[test]
+    fn grok_build_offers_plan_mode_and_rollback() {
+        let settings = json!({"providerInstances":{"grok":{"driver":"cursor","enabled":true}}});
+        let providers = from_settings(Path::new("catalog-test"), &settings, &[], "2026-12-08T00:00:00.000Z");
+        let grok = providers.iter().find(|p| p["instanceId"] == "grok").unwrap();
+        // Node's `CURSOR_PRESENTATION`.
+        assert_eq!(grok["showInteractionModeToggle"], true);
+        assert_eq!(grok["supportsConversationRollback"], true);
+    }
+
+    #[test]
+    fn an_enabled_grok_build_lists_no_runtime_modes() {
+        let settings = json!({"providerInstances":{"grok":{"driver":"cursor","enabled":true}}});
+        let providers = from_settings(Path::new("catalog-test"), &settings, &[], "2026-12-08T00:00:00.000Z");
+        let grok = providers.iter().find(|p| p["instanceId"] == "grok").unwrap();
+        assert_eq!(grok["enabled"], true);
+        assert!(grok.get("supportedRuntimeModes").is_none(), "{grok}");
     }
 
     #[test]
@@ -678,8 +739,8 @@ mod tests {
         let providers = from_settings(Path::new("catalog-test"), &settings, &[], "2026-12-08T00:00:00.000Z");
         let ids: Vec<_> = providers.iter().map(|p| p["instanceId"].as_str().unwrap()).collect();
         // A key in the secret store, and options Rust cannot run, keep an instance out.
-        assert_eq!(ids, ["ag", "agKey", "agOff", "claudeAgent", "codex"]);
-        let ag = &providers[0];
+        assert_eq!(ids, ["codex", "claudeAgent", "cursor", "opencode", "ag", "agKey", "agOff", "antigravity", "fx", "kiro", "muse", "pi"]);
+        let ag = &providers[4];
         assert_eq!(ag["driver"], "antigravity");
         assert_eq!(ag["displayName"], "Antigravity");
         assert_eq!(ag["status"], "warning");
@@ -688,8 +749,8 @@ mod tests {
         assert_eq!(ag["supportedRuntimeModes"], json!(["approval-required", "auto-accept-edits", "full-access"]));
         assert_eq!(ag["models"], json!([]));
         assert_eq!(ag["continuation"]["groupKey"], "antigravity:instance:ag");
-        assert_eq!(providers[2]["status"], "disabled");
-        assert_eq!(providers[2]["message"], "Antigravity is disabled in Appz Studio settings.");
+        assert_eq!(providers[6]["status"], "disabled");
+        assert_eq!(providers[6]["message"], "Antigravity is disabled in Appz Studio settings.");
     }
 
     #[test]

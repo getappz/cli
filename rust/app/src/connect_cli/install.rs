@@ -155,6 +155,36 @@ fn install_from(
     install_pinned(dir, releases, report)
 }
 
+/// Node's `acquireInstallLock`: `attempts` tries 100 ms apart, then `install_locked`.
+fn lock_install(path: &Path, attempts: u32) -> std::result::Result<fs::File, Failure> {
+    let unavailable = |_| {
+        fail(
+            "write_failed",
+            "Could not acquire the relay client installation lock.",
+        )
+    };
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .map_err(unavailable)?;
+    for attempt in 0..attempts {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(fs::TryLockError::WouldBlock) if attempt + 1 < attempts => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(fs::TryLockError::WouldBlock) => break,
+            Err(fs::TryLockError::Error(error)) => return Err(unavailable(error)),
+        }
+    }
+    Err(fail(
+        "install_locked",
+        "Another relay client installation is still in progress.",
+    ))
+}
+
 fn install_pinned(
     dir: &Path,
     releases: &str,
@@ -190,18 +220,7 @@ fn install_pinned(
         )
     })?;
     report("waiting_for_lock");
-    let _lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(managed.join(".native-install.lock"))
-        .and_then(|lock| lock.lock().map(|()| lock))
-        .map_err(|_| {
-            fail(
-                "write_failed",
-                "Could not acquire the relay client installation lock.",
-            )
-        })?;
+    let _lock = lock_install(&managed.join(".native-install.lock"), 100)?;
     if let Some(client) = installed() {
         return Ok(client);
     }
@@ -372,6 +391,21 @@ mod tests {
             failure.message,
             "Downloaded relay client checksum did not match the pinned release."
         );
+    }
+
+    #[test]
+    fn relay_install_gives_up_on_a_held_lock_like_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".native-install.lock");
+        let held = lock_install(&path, 1).unwrap();
+        let failure = lock_install(&path, 3).unwrap_err();
+        assert_eq!(failure.reason, "install_locked");
+        assert_eq!(
+            failure.message,
+            "Another relay client installation is still in progress."
+        );
+        drop(held);
+        lock_install(&path, 1).unwrap();
     }
 
     #[test]

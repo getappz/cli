@@ -27,6 +27,33 @@ pub(crate) struct Options {
     terminal_auth: bool,
     args: Vec<String>,
     options: Vec<Value>,
+    /// The agent reads the tool list once, so T3 lists a few tools and reaches the rest through
+    /// `tool_search` and `tool_call`.
+    proxy_tools: bool,
+}
+
+/// Node's `isAntigravityCli`: a local Antigravity CLI added as an ACP agent.
+fn is_antigravity_cli(config: &Value) -> bool {
+    let name = config["commandPath"].as_str().unwrap_or_default();
+    let name = name.rsplit(['/', '\\']).next().unwrap_or_default().to_ascii_lowercase();
+    let name = [".exe", ".cmd", ".bat"]
+        .iter()
+        .find_map(|extension| name.strip_suffix(extension))
+        .unwrap_or(&name);
+    config["source"] == "local" && matches!(name, "agy" | "antigravity")
+}
+
+/// T3's own MCP servers as ACP stdio entries.
+fn acp_mcp_servers(servers: serde_json::Map<String, Value>, proxy_tools: bool) -> Vec<Value> {
+    servers.into_iter().map(|(name, server)| {
+        // `__agent-mcp` sends this on as `t3-tool-exposure`, as Node's stdio bridge does.
+        let env = if proxy_tools && name == "t3-code" {
+            json!([{"name":"T3_ACP_MCP_TOOL_EXPOSURE","value":"deferred-proxy"}])
+        } else {
+            json!([])
+        };
+        json!({"name":name,"command":server["command"],"args":server["args"],"env":env})
+    }).collect()
 }
 
 impl Options {
@@ -47,6 +74,7 @@ impl Options {
                 .map(str::to_owned),
             args: command_args(config.get("commandArgs"))?,
             options: selection["options"].as_array().cloned().unwrap_or_default(),
+            proxy_tools: is_antigravity_cli(config),
         })
     }
 
@@ -349,9 +377,8 @@ fn command_args(value: Option<&Value>) -> Result<Vec<String>, String> {
 }
 
 pub(super) fn session_servers(turn: &Turn, initialized: &Value) -> Result<Vec<Value>, String> {
-    let own = turn.mcp_servers()?.into_iter().map(|(name, server)| {
-        json!({"name":name,"command":server["command"],"args":server["args"],"env":[]})
-    }).collect();
+    let proxy_tools = turn.local_acp.as_ref().is_some_and(|options| options.proxy_tools);
+    let own = acp_mcp_servers(turn.mcp_servers()?, proxy_tools);
     Ok(super::user_mcp::acp_session(&turn.user_mcp_servers, own, initialized, false))
 }
 
@@ -692,6 +719,26 @@ fn failure(method: &str, error: Failure) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_local_antigravity_cli_takes_the_fixed_tool_list() {
+        for (source, command, proxy) in [
+            ("local", "agy", true),
+            ("local", r"C:\Tools\Antigravity.CMD", true),
+            ("local", "/usr/bin/agy-acp", false),
+            ("registry", "agy", false),
+        ] {
+            let config = json!({"source":source,"commandPath":command});
+            assert_eq!(is_antigravity_cli(&config), proxy, "{source} {command}");
+        }
+        let servers = json!({"t3-code":{"command":"t3","args":[]},"t3_skills":{"command":"t3","args":[]}});
+        let entries = acp_mcp_servers(servers.as_object().unwrap().clone(), true);
+        assert_eq!(
+            entries[0]["env"],
+            json!([{"name":"T3_ACP_MCP_TOOL_EXPOSURE","value":"deferred-proxy"}])
+        );
+        assert_eq!(entries[1]["env"], json!([]));
+    }
 
     #[test]
     fn replayed_history_keeps_non_text_content_and_whole_messages_as_node() {

@@ -103,7 +103,7 @@ NodeTest.test("records reviewed gaps alongside declarations on this branch", () 
   NodeAssert.equal(candidate("service update").status, "implemented");
   NodeAssert.equal(candidate("__ssh-helper wait-ready").review, "__ssh-helper");
   NodeAssert.equal(candidate("connect publish").status, "implemented");
-  NodeAssert.equal(candidate("tool_search").status, "absent");
+  NodeAssert.equal(candidate("tool_search").status, "partially-implemented");
   NodeAssert.equal(candidate("device.action").status, "absent");
   NodeAssert.equal(candidate("t3_background_wait").status, "absent");
   NodeAssert.equal(candidate("acp-mcp-call").status, "implemented");

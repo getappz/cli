@@ -24,7 +24,7 @@ mod configure;
 mod environment;
 mod links;
 mod mcp_servers;
-mod forward;
+pub(crate) mod forward;
 pub(crate) mod link_origin;
 mod preview_tabs;
 mod pull_requests;
@@ -88,6 +88,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("t3_environment_preferences_update", "Update environment-wide preferences. Live full-access or default caller thread only. Omitted fields are unchanged; `customInstructions: ''` clears it."),
     ("t3_environment_links", "List linked environments (the user's other machines) and whether each answers now. Pass one's `environmentId` to a tool to act there; `delegate_task` takes `target.environmentId`. Expired: link it again with `t3_environment_link`."),
     ("t3_environment_link", "Ask the user to link another machine, in a card. For a machine the user names that is not linked. Pass `hint` from their words, `environmentId` when one names it (already linked: returns `linked`), `url` only when the user gave an address. Returns `pending`; the outcome arrives as a message in this thread. Do not wait, poll, or call it again to check. Never ask for a pairing code in chat."),
+    ("t3_thread_handoff", "Move THIS thread with its code and edits. Call this even if the destination is unlinked or unknown: the move card handles linking. Stop at a safe point when the user is leaving. `environmentId` suggests a machine. Call this instead of asking in chat, then end your turn. Put remaining work in `continuationPrompt`."),
     ("t3_environment_unlink", "Forget a linked environment. Its session on that machine ends too when the machine answers."),
     ("t3_mcp_servers_read", "List the MCP servers this environment gives agents, or with `projectId` that project's own entries. A secret shows as `{ stored }`."),
     ("t3_mcp_server_update", "Add, replace or remove (`server: null`) an MCP server this environment gives agents. Live full-access or default caller only. `command` (+ `args`, `env`) or `url` (+ `headers`, `oauth` for a client the user registered with a server that needs one, such as Google's). Values are saved as written, so a secret is `${ENV_VAR}`, `{ secretRef, prefix? }` from `request_secret`, or `{ stored: true }` to keep one. With `projectId`, that project only; there `{ enabled }` alone switches the environment's server."),
@@ -267,6 +268,11 @@ fn tool_schema(name: &str) -> Value {
             props["reason"] = json!({"type":"string","description":"One sentence for the card."});
             props["requestedAccess"] = json!({"type":"string","enum":["read-only","approval-required","auto-accept-edits","auto","full-access"],"description":"Suggested access. The user picks; default approval-required."});
             props["clientRequestId"] = json!({"type":"string","maxLength":256});
+        }
+        "t3_thread_handoff" => {
+            props["environmentId"] = json!({"type":"string","description":"Suggested machine, linked or not. Omit to let the user pick."});
+            props["projectId"] = json!({"type":"string","description":"That environment's project; omit for the one with this thread's repository."});
+            props["continuationPrompt"] = json!({"type":"string","minLength":1,"maxLength":120000});
         }
         "t3_environment_unlink" => {
             props["environmentId"] = json!({"type":"string","description":"The linked environment to forget, from t3_environment_links."});
@@ -510,6 +516,15 @@ fn tool_schema(name: &str) -> Value {
     json!({"type":"object","properties":props,"required":required})
 }
 
+/// Stands for the write scope of a link narrowed below full access, for receiving a moved thread
+/// only: Node narrows just the modes, so an agent below full access can still move a thread.
+pub(crate) const RECEIVES_MOVES: &str = "t3:receives-moves";
+pub(crate) fn may_receive_move(principal: &McpPrincipal) -> bool {
+    principal
+        .scopes
+        .iter()
+        .any(|s| s == "orchestration:operate" || s == RECEIVES_MOVES)
+}
 pub(crate) const READ_ONLY_ATTACHMENT: &str =
     "This tool changes the environment, and this MCP client was approved for read-only access.";
 
@@ -563,7 +578,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
             json!({"tools":TOOLS.iter().chain(issue_tools::TOOLS).chain(pull_requests::TOOLS).chain(preview_tabs::TOOLS).filter(|(name,_)|
                 (!(matches!(*name, "t3_submit_output" | "t3_worktree_status" | "html_render" | "html_preview" | "send_to_user" | "create_threads" | "delegate_task" | "task_status" | "task_cancel") || preview_tabs::serves(name))
                     || principal.thread_id.is_some())
-                    && (links_on || !links::TOOLS.contains(name))
+                    && (links_on || !(links::TOOLS.contains(name) || *name == "t3_thread_handoff"))
                     // A linked environment's handoff calls this; nothing else is offered it.
                     && (*name != "t3_thread_import" || principal.peer_link)
                     && crate::environment_cli::allowed_tool(&principal,name,&json!({}))
@@ -582,7 +597,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
             // not register a thread's own status for such a client.
             if (!TOOLS.iter().any(|(name, _)| *name == tool) && !pull_requests::serves(&tool) && !issue_tools::serves(&tool)
                 && !(preview_tabs::serves(&tool) && principal.thread_id.is_some()))
-                || (links::TOOLS.contains(&tool.as_str()) && !crate::environment_cli::enabled(dir))
+                || ((links::TOOLS.contains(&tool.as_str()) || tool == "t3_thread_handoff") && !crate::environment_cli::enabled(dir))
                 || (matches!(tool.as_str(), "t3_worktree_status" | "send_to_user" | "create_threads" | "delegate_task" | "task_status" | "task_cancel" | "request_secret") && principal.thread_id.is_none())
                 || (tool == "t3_thread_import" && !principal.peer_link)
             {
@@ -633,6 +648,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                         | "unlink_issue"
                         | "create_threads"
                         | "t3_thread_import"
+                        | "t3_thread_handoff"
                         | "delegate_task"
                         | "request_secret"
                         | "task_status"
@@ -651,7 +667,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                     return crate::serve::scheduled_tasks::mcp::route(authority.dir(),&principal,&tool,&args);
                 }
                 // Here `environmentId` names the machine to link or forget, not where to run.
-                let linking = matches!(tool.as_str(), "t3_environment_link" | "t3_environment_unlink");
+                let linking = matches!(tool.as_str(), "t3_environment_link" | "t3_environment_unlink" | "t3_thread_handoff");
                 if !linking {
                     if let Some(target) = forward::target(authority.dir(), &args)? {
                         if !forward::FORWARDED.contains(&tool.as_str()) {
@@ -666,7 +682,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                     fields.remove("environmentId");
                 }
                 if matches!(tool.as_str(), "t3_attachment_prepare_upload" | "t3_attachment_discard") {
-                    if !principal.scopes.iter().any(|s| s == "orchestration:operate") {
+                    if !may_receive_move(&principal) {
                         return Err(READ_ONLY_ATTACHMENT.into());
                     }
                     return attachments::mcp_call(
@@ -804,6 +820,10 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                     return crate::provider_jobs::link_request::request(&dir, &principal.session_id, &args, check)
                         .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
                 }
+                if tool == "t3_thread_handoff" {
+                    return crate::provider_jobs::thread_handoff::propose(&dir, &principal, &args)
+                        .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
                 if tool == "t3_environment_unlink" {
                     let check = || access::writes_environment(&dir, &principal);
                     return links::unlink(&dir, &args, check)
@@ -909,6 +929,12 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                 let mut page = crate::project_cli::list_page(&tx, cursor, limit).map_err(|e| e.to_string())?;
                 for listed in page["projects"].as_array_mut().into_iter().flatten() {
                     *listed = project::with_saved_settings(&dir, listed.take());
+                    // A linked environment matches a moving thread's repository against these.
+                    if let Some(root) = listed["workspaceRoot"].as_str()
+                        && let Some(identity) = crate::serve::repository_identity(Path::new(root))
+                    {
+                        listed["repositoryIdentity"] = identity;
+                    }
                 }
                 Ok(page)
             })

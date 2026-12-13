@@ -2,6 +2,7 @@
 //! handed off over a link. Its history is run-less and marked imported, so the first run gets it
 //! as context. Ids derive from the source and handoff, so a retry returns the same thread.
 use super::create_threads::{agent_mode_pick, runtime_mode, snapshot};
+use super::thread_handoff::arrival::{self, Arrival, Bundle};
 use super::*;
 use sha2::{Digest, Sha256};
 
@@ -217,6 +218,7 @@ struct Import<'a> {
     branch: Option<&'a str>,
     messages: Vec<Message<'a>>,
     prompt: Option<&'a str>,
+    bundle: Option<Bundle<'a>>,
 }
 
 /// A trimmed, non-empty string bounded in UTF-16 units, as Node's schemas are.
@@ -243,6 +245,29 @@ fn only(value: &Value, allowed: &[&str], what: &str) -> Outcome<()> {
         Some(unknown) => Err(invalid(format!("Unknown argument \"{unknown}\""))),
         None => Ok(()),
     }
+}
+
+fn bundle(value: &Value) -> Outcome<Option<Bundle<'_>>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    only(value, &["attachmentId", "branch", "tip", "snapshot"], "bundle")?;
+    let branch = match value.get("branch") {
+        Some(Value::Null) => None,
+        // Node's `GitRefName` trims ASCII whitespace only.
+        Some(Value::String(name)) => Some(name.trim_matches(|c: char| c.is_ascii_whitespace()))
+            .filter(|name| !name.is_empty()),
+        _ => return Err(invalid("Invalid bundle.branch")),
+    };
+    if value["branch"].is_string() && branch.is_none() {
+        return Err(invalid("Invalid bundle.branch"));
+    }
+    Ok(Some(Bundle {
+        attachment: required(&value["attachmentId"], "bundle.attachmentId", 256)?,
+        branch,
+        tip: required(&value["tip"], "bundle.tip", 64)?,
+        snapshot: required(&value["snapshot"], "bundle.snapshot", 64)?,
+    }))
 }
 
 fn parse(args: &Value) -> Outcome<Import<'_>> {
@@ -310,7 +335,26 @@ fn parse(args: &Value) -> Outcome<Import<'_>> {
         branch: optional(&args["branch"], "branch", 512)?,
         messages,
         prompt: optional(&args["continuationPrompt"], "continuationPrompt", 120_000)?,
+        bundle: bundle(&args["bundle"])?,
     })
+}
+
+/// Node's `HandoffImport.applyBundle`: the uploaded git work in a new worktree of the project.
+/// The upload is spent either way.
+fn arrive(dir: &Path, root: &str, handoff: &str, bundle: &Bundle) -> Outcome<Arrival> {
+    use crate::serve::attachments::{delete_pending, pending_upload_file};
+    let file = pending_upload_file(dir, bundle.attachment)
+        .ok_or_else(|| {
+            invalid("The bundle must be a pending upload from t3_attachment_prepare_upload.")
+        })?
+        .ok_or_else(|| invalid("The bundle upload was not found. Upload it again."))?;
+    let settings = super::settings(dir).unwrap_or_default();
+    let parent = super::launch_worktree::worktrees_directory(dir, &settings).map_err(|_| {
+        invalid("This environment's worktree location is not usable. Fix it in Settings → Storage.")
+    })?;
+    let applied = arrival::apply(Path::new(root), &parent, handoff, &file, bundle);
+    delete_pending(dir, bundle.attachment);
+    applied.map_err(invalid)
 }
 
 /// The registered worktree of `root` that `requested` names.
@@ -508,11 +552,7 @@ fn start_continuation(
 
 pub(crate) fn thread_import(dir: &Path, principal: &McpPrincipal, args: &Value) -> Outcome<Value> {
     let import = parse(args)?;
-    if !principal
-        .scopes
-        .iter()
-        .any(|s| s == "orchestration:operate")
-    {
+    if !crate::mcp_server::may_receive_move(principal) {
         return Err((
             "capability_denied",
             crate::mcp_server::READ_ONLY_ATTACHMENT.into(),
@@ -563,14 +603,9 @@ pub(crate) fn thread_import(dir: &Path, principal: &McpPrincipal, args: &Value) 
         .optional()
         .map_err(broken)?
         .ok_or_else(|| invalid("The project was not found."))?;
-    if !args["bundle"].is_null() {
-        if import.worktree.is_some() {
-            return Err(invalid(
-                "A bundle lands in a new worktree; omit worktreePath.",
-            ));
-        }
+    if import.bundle.is_some() && import.worktree.is_some() {
         return Err(invalid(
-            "The native server cannot apply a git bundle yet. Move the work through git, then import without `bundle`.",
+            "A bundle lands in a new worktree; omit worktreePath.",
         ));
     }
     let worktree = import
@@ -607,6 +642,23 @@ pub(crate) fn thread_import(dir: &Path, principal: &McpPrincipal, args: &Value) 
         .collect();
     let tid = format!("thread:import:{hex}");
 
+    // One checkout at a time: two racing for a path would each see it free, and the loser's
+    // forced cleanup would take the winner's.
+    static LANDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let landing = import.bundle.as_ref().map(|bundle| {
+        let guard = LANDING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (guard, bundle)
+    });
+    // Git runs before the transaction, so a slow fetch holds no database lock.
+    let workspace = match &landing {
+        Some((_, bundle)) if record(&db, &tid).map_err(broken)?.is_none() => {
+            Some(arrive(dir, &root, import.handoff, bundle)?)
+        }
+        _ => None,
+    };
+
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(broken)?;
@@ -636,10 +688,14 @@ pub(crate) fn thread_import(dir: &Path, principal: &McpPrincipal, args: &Value) 
             policy.check_mode(&mode).map_err(broken)?;
             let driver = policy.driver(instance).map_err(broken)?.0.driver();
             let at = now();
+            let (branch, worktree) = match &workspace {
+                Some(made) => (made.branch.as_deref(), Some(made.worktree.as_str())),
+                None => (import.branch, worktree.as_deref()),
+            };
             let mut thread = json!({"createdBy":"agent","creationSource":"mcp","id":tid,
                 "projectId":import.project,"title":import.title,"providerInstanceId":instance,
                 "modelSelection":import.selection,"runtimeMode":mode,"interactionMode":interaction,
-                "branch":import.branch,"worktreePath":worktree,"linkedPullRequest":null,
+                "branch":branch,"worktreePath":worktree,"linkedPullRequest":null,
                 "branchPullRequest":null,"activeProviderThreadId":null,"historyOrigin":"v1_import",
                 "lineage":{"parentThreadId":null,"relationshipToParent":null,"rootThreadId":tid},
                 "forkedFrom":null,"createdAt":at,"updatedAt":at,"archivedAt":null,
@@ -657,7 +713,15 @@ pub(crate) fn thread_import(dir: &Path, principal: &McpPrincipal, args: &Value) 
         }
     };
     tx.commit().map_err(broken)?;
+    // Only a thread this import created owns the checkout; otherwise dropping it takes it back.
+    if let Some(workspace) = workspace.filter(|_| created) {
+        workspace.keep();
+    }
+    drop(landing);
     publish_projection(&tid);
+    // The move carries its own first message, whatever the link was narrowed to.
+    let mut scopes = principal.scopes.clone();
+    scopes.push("orchestration:operate".into());
     // The thread already exists. Confirm the import even if its first run could not start.
     let run = import.prompt.and_then(|prompt| {
         start_continuation(
@@ -666,7 +730,7 @@ pub(crate) fn thread_import(dir: &Path, principal: &McpPrincipal, args: &Value) 
             &tid,
             prompt,
             &import,
-            &principal.scopes,
+            &scopes,
             &mode,
         )
         .inspect_err(|error| eprintln!("thread-import continuation failed for {tid}: {error}"))

@@ -30,6 +30,7 @@ mod create_threads;
 mod delegation;
 pub(crate) use create_threads::create_threads;
 pub(crate) use delegation::{delegate_task, task_cancel, task_status};
+pub(crate) mod thread_handoff;
 pub(crate) mod thread_import;
 pub(crate) use thread_import::thread_import;
 mod edit;
@@ -1106,7 +1107,15 @@ fn prepare_submission(
         if rank(&mode)? > rank(ceiling)? {
             return Err("Thread mode exceeds the credential ceiling".into());
         }
-        let mut selection = serde_json::from_str::<Value>(&raw)?["modelSelection"].clone();
+        let payload: Value = serde_json::from_str(&raw)?;
+        // One copy stays live: a thread moving or moved takes no turns here.
+        let label = payload["handoff"]["label"].as_str().unwrap_or_default();
+        match payload["handoff"]["state"].as_str() {
+            Some("departed") => return Err(format!("This thread moved to {label}. Continue it there.").into()),
+            Some("departing") => return Err(format!("This thread is moving to {label}.").into()),
+            _ => {}
+        }
+        let mut selection = payload["modelSelection"].clone();
         if let Some(requested) = browser.and_then(|browser| browser.model_selection) {
             update_follow_up_model(&mut selection, requested)?;
         } else if let Some(queued_model) = db.query_row(

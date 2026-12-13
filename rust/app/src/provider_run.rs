@@ -25,6 +25,7 @@ pub(crate) mod title_launch;
 mod fx;
 mod kiro;
 mod local_acp;
+pub(crate) mod user_mcp;
 pub(crate) mod cursor;
 mod opencode_remote;
 pub(crate) use opencode_remote::server_url as open_code_url;
@@ -108,6 +109,8 @@ pub(crate) struct Turn {
     pub delivery_scope: Option<(PathBuf, String)>,
     pub preview: Option<crate::serve::preview::Credential>,
     pub skill_state_dir: Option<PathBuf>,
+    /// The user's saved MCP servers, resolved for this thread (Node's `ResolvedMcpServer`s).
+    pub user_mcp_servers: Vec<Value>,
     /// What an Antigravity turn needs besides the rest: its instance and settings.
     pub antigravity: Option<AntigravityLaunch>,
     /// The instance whose installation a provider update must not replace while this turn
@@ -492,6 +495,14 @@ impl Turn {
                 if let Some(model) = self.model.as_deref().filter(|model| *model != "default") {
                     cmd.args(["--model", model]);
                 }
+                // As in Node, T3's own entry replaces a saved server of the same name.
+                for server in &self.user_mcp_servers {
+                    let name = server["name"].as_str().unwrap_or_default();
+                    if mcp_servers.contains_key(name) {
+                        continue;
+                    }
+                    cmd.arg("-c").arg(format!("mcp_servers.{name}={}", user_mcp::toml_inline(&user_mcp::codex(server))));
+                }
                 for (name, config) in &mcp_servers {
                     cmd.arg("-c").arg(format!("mcp_servers.{name}.command={}", config["command"]))
                         .arg("-c").arg(format!("mcp_servers.{name}.args={}", config["args"]));
@@ -567,6 +578,12 @@ impl Turn {
                 if let Some(preview) = &self.preview {
                     mcp_servers.insert("t3-preview".into(), preview.claude_server(&mut cmd));
                 }
+                // Node spreads T3's own servers over the user's.
+                let mut servers: Map<_, _> = self.user_mcp_servers.iter()
+                    .map(|server| (server["name"].as_str().unwrap_or_default().to_owned(), user_mcp::claude(server, true)))
+                    .collect();
+                servers.extend(std::mem::take(&mut mcp_servers));
+                let mcp_servers = servers;
                 if !mcp_servers.is_empty() {
                     cmd.arg("--mcp-config").arg(json!({"mcpServers": mcp_servers}).to_string());
                 }
@@ -1077,6 +1094,36 @@ pub(crate) mod compiler;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn claude_and_codex_launches_carry_saved_mcp_servers_under_t3s_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = serde_json::json!({"name":"gh","transport":{"type":"stdio","command":"gh-mcp","args":["-v"],
+            "env":[{"name":"TOKEN","value":"t"}]}});
+        let t3 = serde_json::json!({"name":"t3-code","transport":{"type":"http","url":"https://user","headers":[]}});
+        let mut turn = Turn {
+            environment: Vec::new(), launch_args: Vec::new(), local_acp: None, provider: Provider::Claude,
+            executable: std::env::current_exe().unwrap(), cwd: dir.path().to_owned(), model: None, effort: None,
+            service_tier: None, runtime_mode: "full-access".into(), plan: false, prompt: "hi".into(), resume: None,
+            fork_session: false, preview_thread_id: None, delivery_scope: Some((dir.path().to_owned(), "run".into())),
+            skill_state_dir: None, user_mcp_servers: vec![server, t3], antigravity: None, instance: None, cursor: None,
+            resume_cursor: None, images: Vec::new(), preview: None,
+        };
+        let args = |turn: &Turn| -> Vec<String> {
+            turn.command(false).unwrap().0.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect()
+        };
+        let claude = args(&turn);
+        let config: serde_json::Value =
+            serde_json::from_str(&claude[claude.iter().position(|a| a == "--mcp-config").unwrap() + 1]).unwrap();
+        assert_eq!(config["mcpServers"]["gh"],
+            serde_json::json!({"type":"stdio","command":"gh-mcp","args":["-v"],"env":{"TOKEN":"t"}}));
+        assert_eq!(config["mcpServers"]["t3-code"]["args"][0], "__agent-mcp");
+        turn.provider = Provider::Codex;
+        let codex = args(&turn);
+        assert!(codex.iter().any(|a| a == r#"mcp_servers.gh={"command" = "gh-mcp", "args" = ["-v"], "env" = {"TOKEN" = "t"}}"#));
+        assert!(!codex.iter().any(|a| a.starts_with("mcp_servers.t3-code={")));
+        assert!(codex.iter().any(|a| a.starts_with("mcp_servers.t3-code.command=")));
+    }
+
 
     #[test]
     fn executable_cache_distinguishes_two_instance_paths() {
@@ -1156,7 +1203,7 @@ mod tests {
                 effort: None, service_tier: None, runtime_mode: mode.into(), plan: false,
                 prompt: "question".into(), resume: None, fork_session: false, resume_cursor: None,
                 images: Vec::new(), preview_thread_id: None, delivery_scope: None, preview: None,
-                skill_state_dir: None, antigravity: None, instance: None, cursor: None,
+                skill_state_dir: None, user_mcp_servers: Vec::new(), antigravity: None, instance: None, cursor: None,
             };
             let first = run_turn(&turn, || true, |_| Ok(())).unwrap_or_else(|error| panic!("{provider:?}: {error}"));
             assert_eq!(first.text, "answer", "{provider:?}");
@@ -1296,7 +1343,7 @@ mod tests {
             fork_session: false,
             preview_thread_id: None,
             delivery_scope: None,
-            skill_state_dir: None,
+            skill_state_dir: None, user_mcp_servers: crate::provider_run::user_mcp::launch_fixture(),
             antigravity: None, instance: None,
             cursor: None,
             resume_cursor: None,
@@ -1356,6 +1403,7 @@ mod tests {
             log.contains(r#""hooks":{"enabled":true,"v2":true}"#),
             "{log}"
         );
+        assert!(log.contains(r#""mcpServers":[{"name":"gh","command":"gh-mcp","args":["-v"],"env":[{"name":"TOKEN","value":"t"}]}]"#), "{log}");
         // A resumed turn loads the session; Approval required refuses the permission request.
         turn.resume = Some("kiro-session".into());
         turn.runtime_mode = "approval-required".into();
@@ -1391,7 +1439,7 @@ mod tests {
             fork_session: false,
             preview_thread_id: None,
             delivery_scope: None,
-            skill_state_dir: None,
+            skill_state_dir: None, user_mcp_servers: crate::provider_run::user_mcp::launch_fixture(),
             antigravity: None, instance: None,
             cursor: None,
             resume_cursor: None,
@@ -1436,6 +1484,7 @@ mod tests {
             ]
         );
         let first = log();
+        assert!(first.contains(r#""mcpServers":[{"name":"gh","command":"gh-mcp","args":["-v"],"env":[{"name":"TOKEN","value":"t"}]}]"#), "{first}");
         // fx loads the user's MCP servers when asked, and starts on the backend the model names.
         assert!(first.contains(r#""_meta":{"fx":{"profileMcpServers":true}}"#), "{first}");
         let at = |needle: &str| first.find(needle).unwrap_or_else(|| panic!("{needle} in {first}"));
@@ -1514,7 +1563,7 @@ mod tests {
             fork_session: false,
             preview_thread_id: None,
             delivery_scope: None,
-            skill_state_dir: None,
+            skill_state_dir: None, user_mcp_servers: Vec::new(),
             antigravity: None, instance: None,
             cursor: None,
             resume_cursor: None,

@@ -6,7 +6,7 @@ pub(crate) fn dispatch(
     dir: &Path,
     input: &Value,
     authorized: impl Fn() -> bool,
-    mut close_terminals: impl FnMut(&str),
+    mut release: impl FnMut(&str),
 ) -> Result<Value> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -69,6 +69,7 @@ pub(crate) fn dispatch(
         .collect::<rusqlite::Result<_>>()?
     };
     let at = now();
+    let mut files = std::collections::BTreeSet::new();
     for thread in &threads {
         let runs: Vec<String> = tx
             .prepare(
@@ -91,7 +92,8 @@ pub(crate) fn dispatch(
         } else {
             format!("{}:cascade:{thread}", command.command_id)
         };
-        crate::project_cli::delete_thread(&tx, thread, &cmd, &at, serde_json::from_str(&payload)?)?;
+        let payload = serde_json::from_str(&payload)?;
+        files.extend(crate::project_cli::delete_thread(&tx, thread, &cmd, &at, payload)?);
     }
     let sequence: i64 = tx.query_row(
         "SELECT coalesce(max(sequence),0) FROM orchestration_events",
@@ -103,8 +105,11 @@ pub(crate) fn dispatch(
     tx.commit()?;
     worker::notify();
     for thread in &threads {
-        close_terminals(thread);
+        release(thread);
         publish_projection(thread);
+    }
+    for file in &files {
+        crate::serve::attachments::delete_stored(dir, file);
     }
     Ok(result)
 }
@@ -227,6 +232,42 @@ mod tests {
         )
         .unwrap();
         control::enqueue_steer(&tx, "parent", "parent-run", "steer", "also", &at).unwrap();
+        // Files tool results point at go with their thread; another thread's id stays.
+        let attachments = dir.join("attachments");
+        std::fs::create_dir_all(&attachments).unwrap();
+        let id = |thread: &str, n: u8| format!("{thread}-00000000-0000-4000-8000-00000000000{n}");
+        let rendered = format!("{}-html", id("parent", 1));
+        let viewed = format!("{}-html", id("parent", 2));
+        let recorded = format!("{}-webm", id("parent", 3));
+        let borrowed = format!("{}-html", id("used", 4));
+        let html = |id: &str| json!({"htmlRender":{"attachmentId":id,"title":"Page","height":100}});
+        for (item, tool, output) in [
+            ("render", "mcp__t3-code__html_render", html(&rendered)),
+            ("borrow", "html_render", html(&borrowed)),
+            (
+                "view",
+                "demo.chart",
+                json!({"t3McpApp":{"attachmentId":viewed,"server":"demo","tool":"chart",
+                    "resourceUri":"ui://demo/chart"}}),
+            ),
+            ("record", "t3-code.preview_recording_stop", json!({"id":recorded})),
+        ] {
+            tx.execute(
+                "INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,ordinal,type,status,updated_at,payload_json)
+                 VALUES(?1,'parent',1,'dynamic_tool','completed',?2,?3)",
+                params![item, at, json!({"toolName":tool,"output":output}).to_string()],
+            )
+            .unwrap();
+        }
+        let files = [
+            format!("{rendered}.html"),
+            format!("{viewed}.html"),
+            format!("{recorded}.webm"),
+            format!("{borrowed}.html"),
+        ];
+        for file in &files {
+            std::fs::write(attachments.join(file), "x").unwrap();
+        }
         tx.commit().unwrap();
         let deleted = || -> Vec<String> {
             db.prepare(
@@ -248,6 +289,10 @@ mod tests {
         let command = json!({"type":"thread.delete", "commandId":"delete", "threadId":"parent"});
         let first = dispatch_browser_command(dir, &command, || true).unwrap();
         assert_eq!(deleted(), ["child", "grandchild", "parent", "side"]);
+        assert_eq!(
+            files.map(|file| attachments.join(file).exists()),
+            [false, false, false, true]
+        );
         assert_eq!(
             dispatch_browser_command(dir, &command, || true).unwrap(),
             first

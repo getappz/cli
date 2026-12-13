@@ -95,7 +95,18 @@ async fn post(a: Authority, token: Option<&str>, origin: bool, body: &str) -> (S
     let status = response.status();
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    (status, serde_json::from_slice(&bytes).unwrap())
+    (status, if bytes.is_empty() { Value::Null } else { serde_json::from_slice(&bytes).unwrap() })
+}
+
+#[tokio::test]
+async fn a_body_over_the_api_limit_is_an_empty_413_as_node() {
+    let request = r#"{"scopes":["orchestration:read"],"clientLabel":"Laptop"}"#;
+    let padded = format!("{request}{}", " ".repeat(512 * 1024));
+    let (_dir, a, _) = full_access_link();
+    assert_eq!(post(a, None, false, &padded).await.0, StatusCode::UNAUTHORIZED);
+    let (_dir, a, _) = full_access_link();
+    let over = format!("{request}{}", " ".repeat(1024 * 1024));
+    assert_eq!(post(a, None, false, &over).await, (StatusCode::PAYLOAD_TOO_LARGE, Value::Null));
 }
 
 #[tokio::test]
@@ -112,7 +123,7 @@ async fn the_route_refuses_browsers_and_other_sessions_and_answers_a_link() {
         )
     );
     let (_dir, a, token) = full_access_link();
-    assert_eq!(post(a, Some(&token), false, r#"{"scopes":[]}"#).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(post(a, Some(&token), false, r#"{"scopes":[]}"#).await, (StatusCode::BAD_REQUEST, Value::Null));
     let (_dir, a, token) = full_access_link();
     let (status, issued) = post(a, Some(&token), false, body).await;
     assert_eq!(status, StatusCode::OK);
@@ -134,4 +145,13 @@ async fn a_session_store_that_cannot_be_read_is_a_server_error_not_a_refusal() {
             json!({"_tag":"EnvironmentHttpInternalServerError","message":"The session could not be checked."})
         )
     );
+}
+
+#[tokio::test]
+async fn a_request_that_is_not_a_client_pairing_request_is_refused_before_its_sender() {
+    let refused = (StatusCode::BAD_REQUEST, Value::Null);
+    let (_dir, a, _) = full_access_link();
+    assert_eq!(post(a, None, false, r#"{"scopes":[]}"#).await, refused);
+    let (_dir, a, _) = full_access_link();
+    assert_eq!(post(a, Some("nope"), true, r#"{"scopes":[]}"#).await, refused);
 }

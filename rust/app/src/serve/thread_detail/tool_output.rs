@@ -251,6 +251,59 @@ fn entries(value: &Value, read: impl Fn(&Value) -> Option<Value>) -> Option<Valu
         .map(Value::Array)
 }
 
+/// The stored file a tool item points at, as Node's `threadHtmlRenderAttachmentIds` reads it:
+/// an HTML render, an MCP app view or a preview recording.
+pub(crate) fn tool_attachment(output: Value, tool: Option<&str>) -> Option<String> {
+    let name = tool?;
+    if calls_t3_tool(name, "preview_recording_stop") {
+        let mut budget = ReadBudget {
+            bytes: 16_384,
+            nodes: 128,
+            exceeded: false,
+        };
+        let result = budget.read(output, 0);
+        if result.failed || budget.exceeded {
+            return None;
+        }
+        return id(&result.data?["id"]).map(str::to_owned);
+    }
+    let compact = compact(output, tool)?;
+    let owned = |value: &Value| value.as_str().map(str::to_owned);
+    // OpenCode's Code Mode reports its nested T3 calls as one `execute` item.
+    if (name == "execute" || calls_t3_tool(name, "html_render")) && compact["isError"] != true {
+        if let Some(id) = owned(&compact["htmlRender"]["attachmentId"]) {
+            return Some(id);
+        }
+    }
+    let app = &compact["t3McpApp"];
+    let (server, tool) = (app["server"].as_str()?, app["tool"].as_str()?);
+    (name == format!("{server}.{tool}") || name == claude_mcp_tool_name(server, tool))
+        .then(|| owned(&app["attachmentId"]))?
+}
+
+/// Claude Code's `mcp__<server>__<tool>`.
+fn claude_mcp_tool_name(server: &str, tool: &str) -> String {
+    let part = |value: &str| -> String {
+        value
+            .chars()
+            .map(|ch| match ch {
+                ch if ch.is_ascii_alphanumeric() || ch == '-' => ch,
+                _ => '_',
+            })
+            .collect()
+    };
+    let mut prefix = part(server);
+    // Claude also collapses and trims `_` in `claude.ai ` connector names.
+    if server.starts_with("claude.ai ") {
+        prefix = prefix
+            .split('_')
+            .filter(|piece| !piece.is_empty())
+            .collect::<Vec<_>>()
+            .join("_");
+    }
+    format!("mcp__{prefix}__{}", part(tool))
+}
+
 pub(crate) fn compact(output: Value, tool: Option<&str>) -> Option<Value> {
     let thread_read = tool.is_some_and(reads_thread);
     let mut budget = ReadBudget {

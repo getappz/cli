@@ -544,6 +544,6 @@
     "nodeDispatch": "Toolkit registration -> orchestrator capabilities from the provider registry, settings and the caller's thread",
     "rustSource": "rust/app/src/provider_jobs/capabilities.rs",
     "rustDispatch": "mcp_server.rs -> provider_jobs::orchestrator_capabilities",
-    "evidence": "Ported from Node's capability listing: constraints, short model lists with favourites and inherited model pinned, search, option defaults, inherited options and features. Every Rust provider has a runner, so the missing-adapter constraint never appears. Unit tests cover listing, search, inheritance and a project-disabled instance; provider_capabilities_parity.mjs pairs it with Node, comparing the Codex instances only (a fixture Codex is the one runnable provider and the other drivers' snapshots differ). linked_delegation_parity.mjs pairs a call into a linked environment."
+    "evidence": "Ported from Node's capability listing: constraints, short model lists with favourites and inherited model pinned, search, option defaults, inherited options and features. Every Rust provider has a runner, so the missing-adapter constraint never appears. Unit tests cover listing, search, inheritance and a project-disabled instance; provider_capabilities_parity.mjs pairs it with Node across every configured provider instance except the dev replay agent, including create_threads targets; a fixture Codex is the one runnable provider. linked_delegation_parity.mjs pairs a call into a linked environment."
   }
 ]

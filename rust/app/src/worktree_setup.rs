@@ -173,7 +173,8 @@ pub(crate) fn seal(thread: &str) -> bool {
 /// Ends a running setup as `done` or `failed`, or `cancelled` where a cancel caused the failure;
 /// the first ending wins.
 pub(crate) fn finish(thread: &str, phase: &str, error: Option<&str>) {
-    let (phase, stopped, error) = if phase == "failed" && cancelled(thread) {
+    let (phase, stopped, error) = if phase == "cancelled" || phase == "failed" && cancelled(thread)
+    {
         ("cancelled", "skipped", None)
     } else {
         (phase, phase, error)

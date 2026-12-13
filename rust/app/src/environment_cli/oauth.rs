@@ -43,6 +43,8 @@ fn invalid() -> Response {
 }
 pub(crate) async fn handle(a: Arc<Authority>, request: Request) -> Response {
     let path = request.uri().path().to_owned();
+    let origin =
+        crate::serve::mcp_public_origin(request.headers()).unwrap_or_else(|| a.origin.clone());
     if request.method() == axum::http::Method::GET {
         return browser::authorize(&a, request.uri().query().unwrap_or_default());
     }
@@ -99,7 +101,7 @@ pub(crate) async fn handle(a: Arc<Authority>, request: Request) -> Response {
         v
     };
     let result = tokio::task::spawn_blocking(move || {
-        process(&a, &path, &input, browser_token.as_deref()).map_err(|_| ())
+        process(&a, &path, &input, browser_token.as_deref(), &origin).map_err(|_| ())
     })
     .await;
     match result {
@@ -117,6 +119,8 @@ fn process(
     path: &str,
     input: &Value,
     browser_token: Option<&str>,
+    // The address this request arrived at, which is the one a linking environment names.
+    origin: &str,
 ) -> super::Result<Outcome> {
     if path == "/oauth/mcp/revoke" {
         if let Some(token) = input["token"].as_str() {
@@ -177,7 +181,7 @@ fn process(
             if decision["_tag"] != "pairing-code"
                 || auth["response_type"] != "code"
                 || auth["redirect_uri"] != REDIRECT
-                || auth["resource"] != format!("{}/mcp", a.origin)
+                || auth["resource"] != format!("{origin}/mcp")
                 || auth["code_challenge_method"] != "S256"
                 || challenge.len() != 43
                 || B64.decode(challenge)?.len() != 32
@@ -228,7 +232,7 @@ fn process(
                 code.clone(),
                 Decision {
                     client: client.into(),
-                    origin: a.origin.clone(),
+                    origin: origin.into(),
                     redirect: REDIRECT.into(),
                     peer: true,
                     name,
@@ -277,9 +281,9 @@ fn process(
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             if d.expires <= Instant::now()
                 || d.client != client
-                || d.origin != a.origin
+                || d.origin != if d.peer { origin } else { &a.origin }
                 || d.redirect != redirect
-                || (d.peer && input["resource"] != format!("{}/mcp", a.origin))
+                || (d.peer && input["resource"] != format!("{origin}/mcp"))
                 || (!d.peer && !browser::same_resource(a, input))
                 || !(43..=128).contains(&verifier.len())
                 || !verifier

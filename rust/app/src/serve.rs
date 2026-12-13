@@ -559,11 +559,14 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
         if read && path.starts_with(crate::project_coordination::references::PREFIX) {
             return attachments::reference_view(authority.clone(), request).await;
         }
-        if local && (request.method() == Method::GET && path == "/oauth/mcp/authorize"
-            || request.method() == Method::POST && path.starts_with("/oauth/mcp/")) {
+        // A linked environment or MCP client carries its own credential and arrives under
+        // whatever name a tunnel, proxy or LAN gives this server. Browsers send `Origin`.
+        let machine = !headers.contains_key(header::ORIGIN) && !headers.contains_key("dpop");
+        if local && request.method() == Method::GET && path == "/oauth/mcp/authorize"
+            || (local || machine) && request.method() == Method::POST && path.starts_with("/oauth/mcp/") {
             return crate::environment_cli::oauth::handle(authority.clone(), request).await;
         }
-        if local && path == "/mcp" {
+        if (local || machine) && path == "/mcp" {
             let Some(token) = headers
                 .get(header::AUTHORIZATION)
                 .and_then(|v| v.to_str().ok())

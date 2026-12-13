@@ -23,11 +23,62 @@ pub(crate) fn purge(db: &mut Connection) -> Result<()> {
     tx.commit()
 }
 
+/// Node's `attachment.cleanup` for deleted threads. A row is settled only once its files are
+/// gone; one that cannot remove them keeps its thread's content for a later pass.
+fn remove_attachments(db: &Connection) -> Result<()> {
+    let Some(dir) = db
+        .path()
+        .and_then(|path| std::path::Path::new(path).parent())
+    else {
+        return Ok(());
+    };
+    // `skipReferenced` rows are Node's queued edits, whose files a live fork may still show.
+    let rows = db
+        .prepare(
+            "SELECT rowid,payload_json FROM orchestration_v2_effect_outbox
+             WHERE status='pending' AND effect_type='attachment.cleanup'
+               AND json_extract(payload_json,'$.skipReferenced') IS NOT 1
+               AND thread_id IN(SELECT thread_id FROM orchestration_v2_projection_threads
+                 WHERE deleted_at IS NOT NULL)",
+        )?
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<Result<Vec<_>>>()?;
+    for (row, payload) in rows {
+        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap_or_default();
+        let Some(ids) = payload["attachmentIds"].as_array() else {
+            continue;
+        };
+        let mut removed = true;
+        for id in ids.iter().filter_map(|id| id.as_str()) {
+            if let Err(error) = crate::serve::attachments::delete_stored(dir, id) {
+                eprintln!("Could not remove attachment {id}: {error}");
+                removed = false;
+            }
+        }
+        if removed {
+            db.execute(
+                "UPDATE orchestration_v2_effect_outbox SET status='succeeded' WHERE rowid=?1",
+                [row],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn purge_deleted(db: &Connection) -> Result<()> {
+    remove_attachments(db)?;
     db.execute(
         "UPDATE orchestration_v2_effect_outbox SET status='succeeded'
          WHERE status='pending' AND effect_type IN('provider-session.detach','scheduled-tasks.cleanup',
-             'terminal.cleanup','preview.cleanup','attachment.cleanup')
+             'terminal.cleanup','preview.cleanup')
+           AND thread_id IN(SELECT thread_id FROM orchestration_v2_projection_threads
+             WHERE deleted_at IS NOT NULL)",
+        [],
+    )?;
+    db.execute(
+        "UPDATE orchestration_v2_effect_outbox SET status='succeeded'
+         WHERE status='pending' AND effect_type='attachment.cleanup'
+           AND json_extract(payload_json,'$.skipReferenced') IS 1
            AND thread_id IN(SELECT thread_id FROM orchestration_v2_projection_threads
              WHERE deleted_at IS NOT NULL)",
         [],

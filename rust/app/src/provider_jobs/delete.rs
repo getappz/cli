@@ -18,7 +18,8 @@ impl Deleted {
             publish_projection(thread);
         }
         for file in &self.files {
-            crate::serve::attachments::delete_stored(dir, file);
+            // The purge retries what stays behind, from the thread's `attachment.cleanup` effect.
+            let _ = crate::serve::attachments::delete_stored(dir, file);
         }
     }
 }
@@ -366,8 +367,23 @@ mod tests {
         assert_eq!(released, ["fork", "used"]);
         assert!(!attachments.join(format!("{borrowed}.html")).exists());
 
-        // The server's sweep then drops the deleted threads' content.
+        // A file that could not be removed, stood in for by a folder of its name, keeps its effect
+        // and its thread's content until a later sweep removes it.
+        fs::create_dir(attachments.join(format!("{borrowed}.html"))).unwrap();
         let mut purging = open(dir).unwrap();
+        crate::doctor_cli::store::purge(&mut purging).unwrap();
+        let owed: i64 = db
+            .query_row(
+                "SELECT count(*) FROM orchestration_v2_effect_outbox
+                 WHERE status='pending' AND effect_type='attachment.cleanup'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(owed, 1);
+        fs::remove_dir(attachments.join(format!("{borrowed}.html"))).unwrap();
+
+        // The server's sweep then drops the deleted threads' content.
         crate::doctor_cli::store::purge(&mut purging).unwrap();
         let left: (i64, i64) = db
             .query_row(

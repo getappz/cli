@@ -205,6 +205,16 @@ async function cases(parent, peer) {
         clientRequestId: "again",
       }),
     );
+  // Until the thread there has captured its finished turn, it takes a send as arriving during that
+  // turn and queues it. Send after that, so both get the one answer.
+  const captured = () =>
+    there
+      .prepare(
+        `SELECT json_extract(payload_json,'$.checkpointId') AS id
+           FROM orchestration_v2_projection_runs WHERE thread_id=? ORDER BY ordinal DESC LIMIT 1`,
+      )
+      .get(row(started).remoteChild.threadId).id;
+  await waitFor(captured, () => "The turn there was not captured");
   const sent = await followUp();
   NodeAssert.ok(sent.taskId, JSON.stringify(sent));
   await waitFor(
@@ -212,8 +222,7 @@ async function cases(parent, peer) {
     () => "The parent was not woken: " + JSON.stringify(row(sent.taskId)),
   );
   seen.followed = {
-    // The thread there starts or queues the message by how far its last turn got; both count.
-    delivery: ["started", "queued"].includes(sent.delivery),
+    delivery: sent.delivery,
     ...outcome(await agent.call("task_status", { taskId: sent.taskId })),
     childThreadId: undefined,
     replayed: (await followUp()).taskId === sent.taskId,
@@ -345,6 +354,7 @@ await withServer(peerBinary, { scratch, settings }, async (server) => {
         if (selected || process.env.DUMP) console.log("SEEN " + JSON.stringify(seen));
         NodeAssert.equal(seen.waited.summary, "the report");
         NodeAssert.equal(seen.later.status, "completed");
+        NodeAssert.equal(seen.followed.delivery, "started");
         NodeAssert.equal(seen.cancelled.status, "cancelled");
         NodeAssert.equal(seen.stop, "Success");
         NodeAssert.equal(seen.stopped.delivery, "disposed");

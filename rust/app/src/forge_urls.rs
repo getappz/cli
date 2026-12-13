@@ -40,6 +40,8 @@ pub(crate) struct Remote {
     pub url: String,
     pub host: String,
     pub forge: Option<Forge>,
+    /// The repository's canonical path below the host.
+    pub path: String,
 }
 
 /// A repository path in one lower-case spelling, escaped as `encodeURIComponent` does.
@@ -351,15 +353,13 @@ pub(crate) fn parse_remote(remote: &str) -> Option<Remote> {
         .unwrap_or(path)
         .to_ascii_lowercase();
     let key = canonical_key(&format!("{hostname}/{path}"));
-    let host = key
-        .split_once('/')
-        .map_or(key.as_str(), |(host, _)| host)
-        .to_owned();
+    let (host, path) = key.split_once('/').unwrap_or((&key, ""));
     let forge = recognize(&hostname);
     Some(Remote {
         url: remote.to_owned(),
-        host,
+        host: host.to_owned(),
         forge,
+        path: path.to_owned(),
     })
 }
 

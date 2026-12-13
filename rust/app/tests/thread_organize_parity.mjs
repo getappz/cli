@@ -2050,7 +2050,7 @@ for (const [name, native] of [
   );
 }
 
-// Rust only: Node keeps agent MCP sessions in memory, so a fixture cannot bind one to a thread.
+// Rust only, over a seeded session. create_threads_parity.mjs pairs the tool with Node.
 NodeTest.test("rust create_threads", { skip: selected === "node" }, () =>
   withServer(NodePath.resolve(binary), async ({ state, request }) => {
     // An external server reads as installed without a probe, and the prompted thread reaches none.

@@ -1,12 +1,15 @@
 //! The background fetch behind a full VCS status subscription, and the refs counter a client
 //! reloads its branch list on.
 
-use super::git_vcs::{git_cmd, refs_digest};
+use super::{
+    auth::Authority,
+    git_vcs::{git_cmd, refs_digest, vcs_refresh_status},
+};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex, mpsc},
     time::{Duration, Instant},
 };
 
@@ -16,15 +19,28 @@ const MIN_INTERVAL: Duration = Duration::from_secs(15);
 const FAILURE_BASE: Duration = Duration::from_secs(30);
 const FAILURE_MAX: Duration = Duration::from_secs(15 * 60);
 const TIMEOUT: Duration = Duration::from_secs(60);
+/// A remote fetched this recently is not fetched again, as in Node.
+const FRESH: Duration = Duration::from_secs(15);
+/// How long an explicit refresh waits for its fetch before it answers from the old refs.
+const REFRESH_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct Repository {
     next: Option<Instant>,
     running: bool,
-    failures: u32,
+    /// Held while fetching, so the poll and an explicit refresh share one fetch.
+    fetching: Arc<Mutex<HashMap<String, Fetched>>>,
+    /// Held while pulling.
+    pulling: Arc<Mutex<()>>,
     digest: Option<String>,
     revision: u64,
     polls: u64,
+}
+
+/// What the last fetch of one remote found.
+struct Fetched {
+    until: Instant,
+    failures: u32,
 }
 
 /// By git common directory, so linked worktrees share one schedule.
@@ -59,31 +75,47 @@ pub(super) fn polls(common: &Path) -> u64 {
         .map_or(0, |repository| repository.polls)
 }
 
-/// Fetches the current branch's upstream when one is due. Cheap enough for every socket tick.
-pub(super) fn tick(common: &Path, cwd: &Path, settings_dir: &Path) {
-    {
+/// Fetches the current branch's upstream when one is due, and pulls it if the project asks.
+/// Cheap enough for every socket tick.
+pub(super) fn tick(common: &Path, cwd: &Path, authority: &Arc<Authority>) {
+    let first = {
         let mut repositories = repositories();
         let repository = repositories.entry(common.to_owned()).or_default();
         if repository.running || repository.next.is_some_and(|next| next > Instant::now()) {
             return;
         }
         repository.running = true;
-    }
-    let (common, cwd, settings_dir) = (common.to_owned(), cwd.to_owned(), settings_dir.to_owned());
+        repository.next.is_none()
+    };
+    let (common, cwd, authority) = (common.to_owned(), cwd.to_owned(), authority.clone());
     std::thread::spawn(move || {
-        let interval = interval(&super::limit_sources::settings(&settings_dir));
-        let fetched = (!interval.is_zero()).then(|| fetch(&cwd)).flatten();
+        let settings = super::limit_sources::settings(authority.dir());
+        let interval = interval(&settings);
+        // Like Node, the first read always runs; later ones only while a client is looking.
+        // Node also pauses on host power, which this server does not read.
+        let (performance, pause_low_power) = client_rules(&settings);
+        let folder = cwd.to_string_lossy();
+        if !first
+            && !authority
+                .activity
+                .watches_status(&folder, performance, pause_low_power)
+        {
+            let mut repositories = repositories();
+            let repository = repositories.entry(common).or_default();
+            repository.running = false;
+            repository.next = Some(Instant::now() + interval.max(MIN_INTERVAL));
+            return;
+        }
+        let failures = (!interval.is_zero()).then(|| fetch_if_stale(&common, &cwd));
+        if failures == Some(Some(0)) {
+            auto_pull(&common, &cwd, &authority, &settings);
+        }
         let mut repositories = repositories();
         let repository = repositories.entry(common).or_default();
         repository.running = false;
-        repository.failures = match fetched {
-            Some(false) => repository.failures + 1,
-            _ => 0,
-        };
-        let wait = if repository.failures > 0 {
-            FAILURE_BASE
-                .saturating_mul(1 << (repository.failures - 1).min(16))
-                .min(FAILURE_MAX)
+        let failures = failures.flatten().unwrap_or(0);
+        let wait = if failures > 0 {
+            cooldown(failures)
         } else if interval.is_zero() {
             DEFAULT_INTERVAL
         } else {
@@ -96,14 +128,126 @@ pub(super) fn tick(common: &Path, cwd: &Path, settings_dir: &Path) {
     });
 }
 
-/// `automaticGitFetchInterval` as the background activity profile resolves it; zero is off.
-fn interval(settings: &serde_json::Value) -> Duration {
+/// What an explicit status refresh does first: fetches the upstream, then pulls if the project
+/// asks. Like Node it pulls on what the last fetch left even when this one failed or is slow.
+pub(super) fn refresh(common: &Path, cwd: &Path, authority: &Arc<Authority>) {
+    let settings = super::limit_sources::settings(authority.dir());
+    if interval(&settings).is_zero() {
+        return;
+    }
+    let (done, fetched) = mpsc::channel();
+    let (held, folder) = (common.to_owned(), cwd.to_owned());
+    std::thread::spawn(move || {
+        fetch_if_stale(&held, &folder);
+        let _ = done.send(());
+    });
+    let _ = fetched.recv_timeout(REFRESH_WAIT);
+    auto_pull(common, cwd, authority, &settings);
+}
+
+fn cooldown(failures: u32) -> Duration {
+    FAILURE_BASE
+        .saturating_mul(1 << failures.saturating_sub(1).min(16))
+        .min(FAILURE_MAX)
+}
+
+/// Fetches the upstream's remote unless that was just done or is backing off. How many times it
+/// has now failed in a row, or `None` without a remote upstream.
+fn fetch_if_stale(common: &Path, cwd: &Path) -> Option<u32> {
+    let remote = upstream_remote(cwd)?;
+    let fetching = repositories()
+        .entry(common.to_owned())
+        .or_default()
+        .fetching
+        .clone();
+    let mut remotes = fetching.lock().unwrap_or_else(|error| error.into_inner());
+    let before = match remotes.get(&remote) {
+        Some(last) if last.until > Instant::now() => return Some(last.failures),
+        last => last.map_or(0, |last| last.failures),
+    };
+    let failures = if fetch_remote(cwd, &remote) {
+        0
+    } else {
+        before + 1
+    };
+    let wait = if failures > 0 {
+        cooldown(failures)
+    } else {
+        FRESH
+    };
+    remotes.insert(
+        remote,
+        Fetched {
+            until: Instant::now() + wait,
+            failures,
+        },
+    );
+    Some(failures)
+}
+
+/// Pulls a project's default branch when it asks for that, and drops what the pull made stale.
+fn auto_pull(common: &Path, cwd: &Path, authority: &Authority, settings: &serde_json::Value) {
+    let folder = cwd.to_string_lossy();
+    if !authority.auto_pull(&folder, settings) {
+        return;
+    }
+    let pulling = repositories()
+        .entry(common.to_owned())
+        .or_default()
+        .pulling
+        .clone();
+    let _pulling = pulling.lock().unwrap_or_else(|error| error.into_inner());
+    if pull(cwd) {
+        authority.git_refs.invalidate();
+        super::git_pr::forget(&folder);
+    }
+}
+
+/// Fast-forwards a clean default branch that is only behind. Whether it moved.
+fn pull(cwd: &Path) -> bool {
+    let Ok(status) = vcs_refresh_status(cwd, false) else {
+        return false;
+    };
+    if status["isDefaultRef"] != true
+        || status["hasWorkingTreeChanges"] != false
+        || status["hasUpstream"] != true
+        || status["aheadCount"] != 0
+        || status["behindCount"].as_u64().unwrap_or(0) == 0
+    {
+        return false;
+    }
+    // No deadline: killing Git mid-checkout would strand a half-updated tree.
+    let pulled = quiet_git(cwd, &["pull", "--quiet", "--ff-only"])
+        .status()
+        .is_ok_and(|status| status.success());
+    if !pulled {
+        eprintln!("Automatic project pull failed");
+    }
+    pulled
+}
+
+fn profile(settings: &serde_json::Value) -> Option<&str> {
     let background = &settings["backgroundActivity"];
-    let profile = match background["profile"].as_str() {
+    match background["profile"].as_str() {
         Some("custom") => background["baseProfile"].as_str(),
         profile => profile,
     }
-    .or_else(|| settings["backgroundActivityProfile"].as_str());
+    .or_else(|| settings["backgroundActivityProfile"].as_str())
+}
+
+/// Whether unfocused clients count, and whether a client saving power is passed over.
+fn client_rules(settings: &serde_json::Value) -> (bool, bool) {
+    let performance = profile(settings) == Some("performance");
+    let pause_low_power = settings["backgroundActivity"]["overrides"]["pauseWhenClientLowPower"]
+        .as_bool()
+        .unwrap_or(!performance);
+    (performance, pause_low_power)
+}
+
+/// `automaticGitFetchInterval` as the background activity profile resolves it; zero is off.
+fn interval(settings: &serde_json::Value) -> Duration {
+    let background = &settings["backgroundActivity"];
+    let profile = profile(settings);
     background["overrides"]["automaticGitFetchInterval"]
         .as_u64()
         .or_else(|| settings["automaticGitFetchInterval"].as_u64())
@@ -115,27 +259,15 @@ fn interval(settings: &serde_json::Value) -> Duration {
         })
 }
 
-/// `None` when the branch has no remote upstream, else whether the fetch worked.
-pub(super) fn fetch(cwd: &Path) -> Option<bool> {
-    let read = |args: &[&str]| {
-        let (0, out, _) = git_cmd(cwd, args).ok()? else {
-            return None;
-        };
-        Some(out.trim().to_owned()).filter(|out| !out.is_empty())
-    };
-    let head = read(&["symbolic-ref", "--quiet", "HEAD"])?;
-    let remote = read(&["for-each-ref", "--format=%(upstream:remotename)", &head])
-        .filter(|remote| remote != ".")?;
+/// Git with nobody there to answer a prompt.
+fn quiet_git(cwd: &Path, args: &[&str]) -> Command {
     let mut command = Command::new("git");
-    // No FETCH_HEAD: it is written without a lock, and a user's own `git pull` reads it.
     command
-        .args(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--"])
-        .arg(remote)
+        .args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // Nobody is there to answer a prompt.
     for (key, value) in [
         ("GCM_INTERACTIVE", "never"),
         ("GIT_ASKPASS", ""),
@@ -148,18 +280,51 @@ pub(super) fn fetch(cwd: &Path) -> Option<bool> {
     for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"] {
         command.env_remove(key);
     }
+    command
+}
+
+/// The remote the current branch's upstream is on, unless that is a local branch.
+fn upstream_remote(cwd: &Path) -> Option<String> {
+    let read = |args: &[&str]| {
+        let (0, out, _) = git_cmd(cwd, args).ok()? else {
+            return None;
+        };
+        Some(out.trim().to_owned()).filter(|out| !out.is_empty())
+    };
+    let head = read(&["symbolic-ref", "--quiet", "HEAD"])?;
+    read(&["for-each-ref", "--format=%(upstream:remotename)", &head]).filter(|remote| remote != ".")
+}
+
+/// `None` when the branch has no remote upstream, else whether the fetch worked.
+pub(super) fn fetch(cwd: &Path) -> Option<bool> {
+    upstream_remote(cwd).map(|remote| fetch_remote(cwd, &remote))
+}
+
+fn fetch_remote(cwd: &Path, remote: &str) -> bool {
+    // No FETCH_HEAD: it is written without a lock, and a user's own `git pull` reads it.
+    let mut command = quiet_git(
+        cwd,
+        &[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--",
+        ],
+    );
+    command.arg(remote);
     let Ok(mut child) = command.spawn() else {
-        return Some(false);
+        return false;
     };
     let deadline = Instant::now() + TIMEOUT;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return Some(status.success()),
+            Ok(Some(status)) => return status.success(),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Some(false);
+                return false;
             }
         }
     }
@@ -178,5 +343,56 @@ mod tests {
         let custom = json!({"backgroundActivity":{"profile":"custom","baseProfile":"battery-saver",
             "overrides":{"automaticGitFetchInterval":90_000}}});
         assert_eq!(interval(&custom), Duration::from_secs(90));
+    }
+
+    fn git(cwd: &Path, args: &[&str]) -> String {
+        let (code, out, error) = git_cmd(cwd, args).unwrap();
+        assert_eq!(code, 0, "git {args:?}: {error}");
+        out.trim().to_owned()
+    }
+
+    #[test]
+    fn only_a_clean_default_branch_that_is_behind_is_pulled() {
+        let root = tempfile::tempdir().unwrap();
+        let at = |name: &str| root.path().join(name);
+        let commit = |repository: &Path, message: &str| {
+            git(
+                repository,
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.invalid",
+                    "commit",
+                    "-qm",
+                    message,
+                    "--allow-empty",
+                ],
+            );
+        };
+        git(
+            root.path(),
+            &["init", "-q", "--bare", "-b", "main", "origin.git"],
+        );
+        git(root.path(), &["clone", "-q", "origin.git", "theirs"]);
+        commit(&at("theirs"), "first");
+        git(&at("theirs"), &["push", "-q", "origin", "HEAD:main"]);
+        git(root.path(), &["clone", "-q", "origin.git", "mine"]);
+        let mine = at("mine");
+        assert!(!pull(&mine), "nothing to pull");
+        commit(&at("theirs"), "second");
+        git(&at("theirs"), &["push", "-q", "origin", "HEAD:main"]);
+        assert_eq!(fetch(&mine), Some(true));
+        std::fs::write(mine.join("draft"), "x").unwrap();
+        assert!(!pull(&mine), "uncommitted work");
+        std::fs::remove_file(mine.join("draft")).unwrap();
+        git(&mine, &["switch", "-qc", "side", "--track", "origin/main"]);
+        assert!(!pull(&mine), "not the default branch");
+        git(&mine, &["switch", "-q", "main"]);
+        assert!(pull(&mine));
+        assert_eq!(
+            git(&mine, &["rev-parse", "HEAD"]),
+            git(&at("theirs"), &["rev-parse", "HEAD"])
+        );
     }
 }

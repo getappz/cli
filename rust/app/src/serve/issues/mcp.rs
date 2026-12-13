@@ -1,6 +1,6 @@
 //! Node's `mcp/toolkits/issues` tools that read or write an issue. They answer through the same
 //! `issues.*` operations the clients call; linking stays in `provider_jobs/issue_links.rs`.
-use super::{Binding, TRACKER, project_bindings, resolve};
+use super::{Binding, bindings_of, resolve};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Map, Value, json};
 use std::path::Path;
@@ -145,8 +145,7 @@ fn valid(tool: &str, args: &Map<String, Value>) -> bool {
                     "query" => text(value, 200),
                     "title" => text(value, 1024),
                     "body" => value.as_str().is_some_and(|v| {
-                        v.chars().count() <= 65_536
-                            && (tool != "comment_on_issue" || !v.is_empty())
+                        v.chars().count() <= 65_536 && (tool != "comment_on_issue" || !v.is_empty())
                     }),
                     _ => text(value, usize::MAX),
                 }
@@ -166,17 +165,12 @@ fn thread_project(db: &Connection, thread: &str) -> Option<String> {
 
 /// Node's `projectScope`: the named repository of the project, else its first.
 fn project_scope(db: &Connection, project: &str, named: Option<&str>) -> Result<Binding, Value> {
-    let bindings = db
-        .query_row(
-            "SELECT workspace_root FROM projection_projects
-             WHERE project_id=?1 AND deleted_at IS NULL",
-            [project],
-            |row| row.get::<_, String>(0),
+    let bindings = bindings_of(db, project).map_err(|_| {
+        refusal(
+            "IssueOperationError",
+            "Could not read this environment's projects.",
         )
-        .optional()
-        .map_err(|_| refusal("IssueOperationError", "Could not read this environment's projects."))?
-        .map(|root| project_bindings(&root))
-        .unwrap_or_default();
+    })?;
     if bindings.is_empty() {
         return Err(refusal(
             "IssueProjectNotFoundError",
@@ -215,8 +209,17 @@ fn entry(issue: &Value) -> Value {
     let mut entry = pick(
         issue,
         &[
-            "projectId", "tracker", "host", "scope", "key", "url", "displayKey", "title", "state",
-            "updatedAt", "commentCount",
+            "projectId",
+            "tracker",
+            "host",
+            "scope",
+            "key",
+            "url",
+            "displayKey",
+            "title",
+            "state",
+            "updatedAt",
+            "commentCount",
         ],
     );
     let labels = issue["labels"].as_array().into_iter().flatten();
@@ -235,14 +238,25 @@ fn read(mut answer: Value, detail: &Value) -> Value {
         answer["url"] = detail["url"].clone();
     }
     for key in [
-        "displayKey", "title", "state", "writable", "capabilities", "states", "createdAt",
-        "updatedAt", "closedAt", "body",
+        "displayKey",
+        "title",
+        "state",
+        "writable",
+        "capabilities",
+        "states",
+        "createdAt",
+        "updatedAt",
+        "closedAt",
+        "body",
     ] {
         answer[key] = detail[key].clone();
     }
     answer["author"] = detail["author"]["login"].clone();
     answer["assignees"] = logins(&detail["assignees"]).into();
-    answer["labels"] = each("labels").map(|l| l["name"].clone()).collect::<Vec<_>>().into();
+    answer["labels"] = each("labels")
+        .map(|l| l["name"].clone())
+        .collect::<Vec<_>>()
+        .into();
     answer["comments"] = each("comments")
         .map(|comment| {
             let mut out = pick(comment, &["id", "body", "createdAt"]);
@@ -283,7 +297,10 @@ pub(crate) fn call(
     }
     let args = Value::Object(args);
     let db = crate::serve::shell::open(dir).map_err(|_| {
-        refusal("IssueOperationError", "Could not read this environment's projects.")
+        refusal(
+            "IssueOperationError",
+            "Could not read this environment's projects.",
+        )
     })?;
     let project = args["projectId"]
         .as_str()
@@ -297,14 +314,12 @@ pub(crate) fn call(
             )
         })
     };
-    let reference = |project: &str, host: &str, scope: &str| {
-        json!({"projectId":project,"tracker":TRACKER,"host":host,"scope":scope})
-    };
+    let reference = |project: &str, tracker: &str, host: &str, scope: &str| json!({"projectId":project,"tracker":tracker,"host":host,"scope":scope});
     if matches!(tool, "list_issues" | "create_issue") {
         let project = required()?;
         let binding = project_scope(&db, &project, args["scope"].as_str())?;
         if tool == "create_issue" {
-            let mut answer = reference(&project, &binding.host, &binding.scope);
+            let mut answer = reference(&project, binding.tracker, &binding.host, &binding.scope);
             let mut input = answer.clone();
             input["title"] = args["title"].as_str().unwrap_or_default().trim().into();
             input["body"] = args["body"].as_str().unwrap_or_default().into();
@@ -340,9 +355,14 @@ pub(crate) fn call(
     } else {
         project.clone().unwrap_or_default()
     };
-    let target = resolve(&db, &args, &preferred)
-        .map_err(|(code, message)| refusal(code, message))?;
-    let mut answer = reference(&target.project_id, &target.host, &target.scope);
+    let target =
+        resolve(dir, &db, &args, &preferred).map_err(|(code, message)| refusal(code, message))?;
+    let mut answer = reference(
+        &target.project_id,
+        target.tracker,
+        &target.host,
+        &target.scope,
+    );
     answer["key"] = target.key.clone().into();
     let mut input = answer.clone();
     if let Some(url) = &target.url {

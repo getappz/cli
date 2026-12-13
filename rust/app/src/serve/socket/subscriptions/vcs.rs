@@ -69,6 +69,13 @@ fn common_dir(cwd: &Path) -> Option<PathBuf> {
     })
 }
 
+pub(in crate::serve) fn refresh_upstream(cwd: &str, authority: &Arc<auth::Authority>) {
+    let cwd = Path::new(cwd.trim());
+    if let Some(common) = common_dir(cwd) {
+        crate::serve::git_fetch::refresh(&common, cwd, authority);
+    }
+}
+
 fn read_branch(cwd: &Path) -> Value {
     let Some(head) = git_dir(cwd).and_then(|git| std::fs::read_to_string(git.join("HEAD")).ok())
     else {
@@ -207,7 +214,7 @@ pub(super) async fn update(
             .then(|| common_dir(&watch.cwd))
             .flatten();
         if let Some(common) = &polled {
-            crate::serve::git_fetch::tick(common, &watch.cwd, authority.dir());
+            crate::serve::git_fetch::tick(common, &watch.cwd, authority);
         }
         if watch.waiting_for_ack {
             continue;

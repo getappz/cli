@@ -273,11 +273,11 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
       settingKeys={["fallbackModelSelection"]}
       mixed={mixedFallback}
       {...searchableSetting("fallback-model")}
-      description={gt`Used for new threads when the default model's provider is out of usage.`}
+      description={gt`Automatically choose a model when the default provider is out of usage, or select a specific fallback.`}
       resetAction={
         mixedFallback || settings.fallbackModelSelection !== null ? (
           <SettingResetButton
-            ariaLabel={gt`Reset fallback model to default`}
+            ariaLabel={gt`Use automatic fallback`}
             onClick={() => updateSettings({ fallbackModelSelection: null })}
           />
         ) : null
@@ -297,7 +297,7 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
               {...(mixedFallback
                 ? { triggerLabel: gt({ context: "values differ across targets" })`Mixed` }
                 : settings.fallbackModelSelection === null
-                  ? { triggerLabel: gt({ context: "no fallback model" })`None` }
+                  ? { triggerLabel: gt({ context: "automatic fallback" })`Auto` }
                   : {})}
               getModelDisabledReason={modelDisabledReason}
               onInstanceModelChange={(instanceId, model) => {

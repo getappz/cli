@@ -1198,7 +1198,16 @@ fn prepare_submission(
         }
         if args["modelSelection"].is_null() && prompt.is_some()
             && let Some((fallback, fallback_provider)) =
-                quota_fallback(dir, &policy, overrides, &sel, provider, refresh_limits)?
+                quota_fallback(
+                    dir,
+                    &policy,
+                    overrides,
+                    &sel,
+                    provider,
+                    prompt.unwrap_or(""),
+                    args["design"] == true,
+                    refresh_limits,
+                )?
         {
             sel = fallback;
             provider = fallback_provider;
@@ -1295,7 +1304,7 @@ fn valid_launch_model(selection: &Value) -> bool {
 
 fn quota_fallback(
     dir: &Path, policy: &ExecutionPolicy, overrides: &Value, preferred: &Value,
-    provider: Provider, refresh_limits: bool,
+    provider: Provider, prompt: &str, design: bool, refresh_limits: bool,
 ) -> Result<Option<(Value, Provider)>> {
     let settings = &policy.settings;
     let instance = preferred["instanceId"].as_str().ok_or("Missing provider instance")?;
@@ -1311,8 +1320,8 @@ fn quota_fallback(
             dir,
             settings,
             Some(overrides),
-            "",
-            false,
+            prompt,
+            design,
             Some(instance),
             &std::collections::HashMap::new(),
         );
@@ -1341,8 +1350,8 @@ fn quota_fallback(
             dir,
             settings,
             Some(overrides),
-            "",
-            false,
+            prompt,
+            design,
             Some(instance),
             &std::collections::HashMap::new(),
         );

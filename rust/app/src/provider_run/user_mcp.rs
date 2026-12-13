@@ -151,6 +151,33 @@ pub(crate) fn expand_from_environment(servers: Vec<Value>) -> Vec<Value> {
     expand(servers, |name| std::env::var(name).ok().or_else(|| shell.get(name).cloned()))
 }
 
+/// The first of Node's `listLoginShellCandidates`: `$SHELL`, else the account's shell (a launcher
+/// may start T3 without `SHELL`), else the platform's.
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
+fn login_shell(shell: Option<String>, account: Option<String>) -> String {
+    let fallback = if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/bash" };
+    [shell, account].iter().flatten().map(|shell| shell.trim()).find(|shell| !shell.is_empty())
+        .unwrap_or(fallback).to_owned()
+}
+
+/// Node's `readUserLoginShell`: the shell in the user's passwd entry.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn account_shell() -> Option<String> {
+    // SAFETY: `passwd` is plain C data, so all zeroes is a valid value.
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buffer = vec![0; 16 * 1024];
+    let mut found = std::ptr::null_mut();
+    // SAFETY: every pointer is live for the call, and the length is the buffer's own.
+    let status = unsafe {
+        libc::getpwuid_r(libc::geteuid(), &mut entry, buffer.as_mut_ptr(), buffer.len(), &mut found)
+    };
+    if status != 0 || found.is_null() || entry.pw_shell.is_null() {
+        return None;
+    }
+    // SAFETY: on success `pw_shell` is a C string inside `buffer`, which is still alive.
+    unsafe { std::ffi::CStr::from_ptr(entry.pw_shell) }.to_str().ok().map(str::to_owned)
+}
+
 /// Node's `readLoginShellVariables`. `names` are identifiers, so they are safe as shell words.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn login_shell_variables(shell: Option<OsString>, names: &BTreeSet<String>) -> BTreeMap<String, String> {
@@ -158,8 +185,7 @@ fn login_shell_variables(shell: Option<OsString>, names: &BTreeSet<String>) -> B
     if names.is_empty() {
         return BTreeMap::new();
     }
-    let shell = shell.and_then(|shell| shell.into_string().ok()).filter(|shell| !shell.trim().is_empty());
-    let fallback = if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/bash" };
+    let shell = login_shell(shell.and_then(|shell| shell.into_string().ok()), account_shell());
     // A profile may replace PATH, so as in Node `printenv` is also resolved on T3's own PATH.
     let printenv = crate::serve::editors::command_path_with("printenv", None)
         .filter(|path| !path.contains(['\'', '\\']))
@@ -169,8 +195,7 @@ fn login_shell_variables(shell: Option<OsString>, names: &BTreeSet<String>) -> B
         r#"/bin/sh -c 'p=$(command -v printenv) || p=$1; shift; printf "T3_MCP_ENV\000"; for name; do printf "%s\000" "$("$p" "$name")"; done' t3 '{printenv}' {}"#,
         names.iter().map(String::as_str).collect::<Vec<_>>().join(" ")
     );
-    let shell = shell.as_deref().map_or(fallback, str::trim);
-    let Ran::Done(true, output) = run(shell, &["-ilc", &script], std::time::Duration::from_secs(5)) else {
+    let Ran::Done(true, output) = run(&shell, &["-ilc", &script], std::time::Duration::from_secs(5)) else {
         return BTreeMap::new();
     };
     // Whatever the profile printed comes before the marker.
@@ -323,6 +348,22 @@ mod tests {
         assert_eq!(toml_inline(&codex(&servers[0])),
             r#"{"command" = "gh-mcp", "args" = ["-v"], "env" = {"TOKEN" = "s3cret"}}"#);
         assert!(resolve(dir.path(), &settings, None, &Value::Null).iter().all(|s| s["name"] != "web"));
+    }
+
+    #[test]
+    fn uses_the_account_shell_when_shell_is_unset_or_blank() {
+        let account = || Some("/usr/bin/fish".to_owned());
+        assert_eq!(login_shell(Some("/bin/dash".into()), account()), "/bin/dash");
+        assert_eq!(login_shell(None, account()), "/usr/bin/fish");
+        assert_eq!(login_shell(Some(" ".into()), account()), "/usr/bin/fish");
+        let fallback = if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/bash" };
+        assert_eq!(login_shell(None, Some(String::new())), fallback);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn reads_the_account_shell() {
+        assert!(account_shell().is_some_and(|shell| shell.starts_with('/')));
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

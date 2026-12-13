@@ -79,6 +79,7 @@ mod launch_worktree;
 pub(crate) mod link_request;
 mod worktree_freshness;
 mod worktree_restore;
+pub(crate) mod delete;
 pub(crate) use worktree_restore::recreate_for_terminal;
 #[cfg(test)]
 pub(crate) use worktree_restore::tests::fixture as removed_worktree;
@@ -458,6 +459,9 @@ pub(crate) fn dispatch_browser_command(
     }
     if organize::COMMANDS.contains(&input["type"].as_str().unwrap_or_default()) {
         return organize::dispatch(dir, input, authorized);
+    }
+    if input["type"] == "thread.delete" {
+        return delete::dispatch(dir, input, authorized, |_| {});
     }
     if issue_links::COMMANDS.contains(&input["type"].as_str().unwrap_or_default()) {
         return issue_links::dispatch(dir, input, authorized);

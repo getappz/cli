@@ -167,7 +167,7 @@ pub(crate) fn stop_instance_sessions(
     Ok(())
 }
 
-fn stop_native_job(
+pub(super) fn stop_native_job(
     tx: &Transaction,
     thread_id: &str,
     run_id: &str,

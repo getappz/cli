@@ -353,7 +353,7 @@ fn dispatch_command(
                 hold_stopped_thread(
                     &tx,
                     thread_id,
-                    reason.as_deref().unwrap_or("Stopped by user"),
+                    reason.as_deref(),
                     &at,
                     &mut stopped,
                 )?;
@@ -601,7 +601,7 @@ pub(crate) fn stop_thread(
     }
     let at = now();
     let mut stopped = Vec::new();
-    let run = stop_tree(&tx, thread_id, reason, &at, &mut stopped)?;
+    let run = stop_tree(&tx, thread_id, Some(reason), &at, &mut stopped)?;
     save_receipt(&tx, &key, &input, &json!({"runId": run}))?;
     tx.commit()?;
     for thread in &stopped {
@@ -614,7 +614,7 @@ pub(crate) fn stop_thread(
 fn stop_tree(
     tx: &Transaction,
     thread_id: &str,
-    reason: &str,
+    reason: Option<&str>,
     at: &str,
     stopped: &mut Vec<String>,
 ) -> Result<Option<String>> {
@@ -647,7 +647,7 @@ fn stop_tree(
         }
     };
     if let Some(run) = &run {
-        request_interrupt(tx, thread_id, run, Some(reason), at)?;
+        request_interrupt(tx, thread_id, run, reason, at)?;
     }
     hold_stopped_thread(tx, thread_id, reason, at, stopped)?;
     Ok(run)
@@ -663,22 +663,66 @@ pub(crate) fn agent_stop_reason(reason: Option<&str>) -> String {
 
 /// Node's `run_interrupt_request` item: the transcript's record of a Stop and why. A run keeps
 /// the first one, as Node's `markStoppedRun` does.
-fn request_interrupt(
+pub(super) fn request_interrupt(
     tx: &Transaction,
     thread_id: &str,
     run_id: &str,
     reason: Option<&str>,
     at: &str,
 ) -> Result<()> {
+    write_signal(tx, thread_id, run_id, "interrupt-request", reason.unwrap_or("Stopped by user"), at)?;
+    // A running turn gets its result from the worker once its provider has stopped.
+    let running: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM native_provider_jobs WHERE run_id=?1 AND state='running')",
+        [run_id],
+        |row| row.get(0),
+    )?;
+    if !running {
+        interrupt_result(tx, run_id, at)?;
+    }
+    Ok(())
+}
+
+/// Node's `run_interrupt_result` item: the transcript's Stop row, which the clients show in place
+/// of the request it pairs with. It ends a stopped run once, carrying the request's reason.
+pub(super) fn interrupt_result(tx: &Transaction, run_id: &str, at: &str) -> Result<()> {
+    let request: Option<(String, String)> = tx
+        .query_row(
+            "SELECT thread_id,json_extract(payload_json,'$.message') FROM orchestration_v2_projection_turn_items
+             WHERE turn_item_id=?1 AND status<>'cancelled'",
+            [signal_item(run_id, "interrupt-request")],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    match request {
+        Some((thread_id, reason)) => write_signal(tx, &thread_id, run_id, "interrupt-result", &reason, at),
+        None => Ok(()),
+    }
+}
+
+/// Node's `IdAllocator.derive.runSignalTurnItem`.
+fn signal_item(run_id: &str, signal: &str) -> String {
     use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
     // `encodeURIComponent`, as Node's `IdAllocator` joins id parts.
     const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
         .remove(b'-').remove(b'_').remove(b'.').remove(b'!').remove(b'~')
         .remove(b'*').remove(b'\'').remove(b'(').remove(b')');
-    let item = format!(
-        "turn-item:run:{}:signal:interrupt-request",
-        utf8_percent_encode(run_id, COMPONENT)
-    );
+    format!("turn-item:run:{}:signal:{signal}", utf8_percent_encode(run_id, COMPONENT))
+}
+
+fn write_signal(
+    tx: &Transaction,
+    thread_id: &str,
+    run_id: &str,
+    signal: &str,
+    message: &str,
+    at: &str,
+) -> Result<()> {
+    let item = signal_item(run_id, signal);
+    let (kind, status, title, parent) = match signal {
+        "interrupt-request" => ("run_interrupt_request", "completed", "Interrupt requested", None),
+        _ => ("run_interrupt_result", "interrupted", "Interrupted", Some(signal_item(run_id, "interrupt-request"))),
+    };
     let (run, turn, ordinal): (String, Option<String>, i64) = tx.query_row(
         "SELECT run.payload_json,
             (SELECT turn.provider_turn_id FROM orchestration_v2_projection_provider_turns AS turn
@@ -694,13 +738,12 @@ fn request_interrupt(
     let node = run["rootNodeId"].as_str().map_or_else(|| format!("node:{run_id}"), str::to_owned);
     let payload = json!({"id":item,"threadId":thread_id,"runId":run_id,"nodeId":node,
         "providerThreadId":run["providerThreadId"],"providerTurnId":turn,"nativeItemRef":null,
-        "parentItemId":null,"ordinal":ordinal,"status":"completed","title":"Interrupt requested",
-        "startedAt":at,"completedAt":at,"updatedAt":at,"type":"run_interrupt_request",
-        "message":reason.unwrap_or("Stopped by user")});
+        "parentItemId":parent,"ordinal":ordinal,"status":status,"title":title,
+        "startedAt":at,"completedAt":at,"updatedAt":at,"type":kind,"message":message});
     let inserted = tx.execute(
         "INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json)
-         VALUES (?1,?2,?3,?4,?5,'run_interrupt_request','completed',?6,?7) ON CONFLICT(turn_item_id) DO NOTHING",
-        params![item, thread_id, run_id, node, ordinal, at, payload.to_string()],
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(turn_item_id) DO NOTHING",
+        params![item, thread_id, run_id, node, ordinal, kind, status, at, payload.to_string()],
     )?;
     if inserted > 0 {
         projection::event(tx, thread_id, Some(run_id), "turn-item.updated", &payload, at)?;
@@ -728,13 +771,14 @@ fn delegating_run(tx: &Transaction, thread_id: &str) -> Result<Option<String>> {
 fn hold_stopped_thread(
     tx: &Transaction,
     thread_id: &str,
-    reason: &str,
+    reason: Option<&str>,
     at: &str,
     stopped: &mut Vec<String>,
 ) -> Result<()> {
     set_queue_held(tx, thread_id, true, at)?;
     link_request::close_pending(tx, thread_id, at)?;
     delegation::drop_wakes(tx, thread_id, None, at)?;
+    delegation::remote::stop_all(tx, thread_id, reason, at)?;
     if let Ok(mut thread) = organize::read_thread(tx, thread_id) {
         let mut ended = false;
         for link in thread["pullRequests"]
@@ -762,6 +806,35 @@ fn hold_stopped_thread(
         .collect::<rusqlite::Result<_>>()?;
     for child in children {
         stop_tree(tx, &child, reason, at, stopped)?;
+    }
+    Ok(())
+}
+
+/// Node's archive cancels the runs that have not started: the queued and the preparing ones.
+pub(super) fn cancel_unstarted(tx: &Transaction, thread_id: &str, at: &str) -> Result<()> {
+    let runs = tx
+        .prepare(
+            "SELECT run_id FROM orchestration_v2_projection_runs
+             WHERE thread_id=?1 AND status IN ('queued','preparing') ORDER BY ordinal",
+        )?
+        .query_map([thread_id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for run_id in runs {
+        tx.execute(
+            "UPDATE native_provider_jobs SET state='cancelled' WHERE run_id=?1 AND state='queued'",
+            [&run_id],
+        )?;
+        for table in [
+            "native_provider_rebase_waits",
+            "native_provider_setup_waits",
+        ] {
+            tx.execute(&format!("DELETE FROM {table} WHERE run_id=?1"), [&run_id])?;
+        }
+        tx.execute(
+            "DELETE FROM native_queued_steers WHERE queued_run_id=?1",
+            [&run_id],
+        )?;
+        projection::status(tx, &run_id, "cancelled", at)?;
     }
     Ok(())
 }

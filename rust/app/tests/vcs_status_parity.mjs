@@ -1,12 +1,13 @@
 // Paired Node/Rust cases for subscribeVcsStatus, subscribeVcsBranch and vcs.refreshStatus over a
 // disposable repository with a local bare remote. No provider runs. It compiles stand-ins for
-// `gt`, `glab` and `az`, so it needs `rustc`.
+// `gt`, `glab` and `az`, so it needs `rustc`, and answers for Bitbucket's API itself.
 //
 //   node rust/app/tests/vcs_status_parity.mjs <Rust binary> [node|rust]
 import * as NodeAssert from "node:assert/strict";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeEvents from "node:events";
 import * as NodeFSP from "node:fs/promises";
+import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -161,7 +162,41 @@ async function fakePath(path) {
   return [fakes, ...kept].join(NodePath.delimiter);
 }
 
-/** `pr` for a branch on GitLab, from a GitLab fork, and on Azure DevOps. */
+// A stand-in for Bitbucket's API: one branch's own merged pull request, and a fork's newer one.
+const bitbucketAsked = [];
+const bitbucketPull = (id, repository) => ({
+  id,
+  title: "request " + id,
+  state: id === 11 ? "MERGED" : "OPEN",
+  updated_on: `2026-02-${id}T10:00:00.123456+00:00`,
+  links: { html: { href: "https://bitbucket.org/ws/app/pull-requests/" + id } },
+  source: {
+    branch: { name: "on-bitbucket" },
+    commit: { hash: "0123456789ab" },
+    repository: { full_name: repository },
+  },
+  destination: { branch: { name: "main" }, repository: { full_name: "ws/app" } },
+});
+const bitbucket = NodeHttp.createServer((request, response) => {
+  const url = new URL(request.url, "http://stand-in");
+  if (!url.pathname.endsWith("/pullrequests")) return void response.writeHead(404).end();
+  bitbucketAsked.push({
+    path: url.pathname,
+    query: [...url.searchParams].map((pair) => pair.join("=")).sort(),
+    authorization: request.headers.authorization,
+  });
+  response.writeHead(200, { "content-type": "application/json" });
+  response.end(
+    JSON.stringify({ values: [bitbucketPull(12, "them/app"), bitbucketPull(11, "ws/app")] }),
+  );
+}).listen(0, "127.0.0.1");
+await NodeEvents.once(bitbucket, "listening");
+NodeTest.after(() => {
+  bitbucket.closeAllConnections();
+  bitbucket.close();
+});
+
+/** `pr` for a branch on GitLab, from a GitLab fork, on Azure DevOps and on Bitbucket. */
 async function forgeScenario(client) {
   const answers = [];
   const answer = (name, value) =>
@@ -226,6 +261,13 @@ async function forgeScenario(client) {
   ]);
   await check("azure", "on/azure", "origin", "https://org@dev.azure.com/org/proj/_git/app");
 
+  bitbucketAsked.length = 0;
+  await check("bitbucket", "on-bitbucket", "origin", "https://bitbucket.org/ws/app.git");
+  answers.push({
+    step: "bitbucket calls",
+    asked: [...new Set(bitbucketAsked.map((call) => JSON.stringify(call)))].sort(),
+  });
+
   // What each server asked, without order or repeats.
   for (const name of ["glab", "az"]) {
     const log = await NodeFSP.readFile(NodePath.join(fakes, name + ".log"), "utf8");
@@ -270,6 +312,8 @@ async function withServer(native, run, granted = scopes, faked = false) {
   if (faked) {
     const key = Object.keys(env).find((name) => name.toUpperCase() === "PATH");
     env[key] = await fakePath(env[key]);
+    env.T3CODE_BITBUCKET_API_BASE_URL = `http://127.0.0.1:${bitbucket.address().port}/2.0`;
+    env.T3CODE_BITBUCKET_ACCESS_TOKEN = "stand-in-access-token";
   }
   const argv = ["serve", "--host", "127.0.0.1", "--port", String(port), "--base-dir", home];
   argv.push("--no-browser", "--dev-url", "http://127.0.0.1:1");
@@ -680,7 +724,7 @@ for (const [label, native] of [
   for (const [name, play, granted, faked] of [
     ["VCS status streams", scenario],
     ["vcs.refreshStatus", refreshScenario, [...scopes, "settings:write"]],
-    ["GitLab and Azure DevOps pull requests", forgeScenario, undefined, true],
+    ["GitLab, Azure DevOps and Bitbucket pull requests", forgeScenario, undefined, true],
   ]) {
     NodeTest.test(label + " " + name, { timeout: 600_000 }, async () => {
       await seed();

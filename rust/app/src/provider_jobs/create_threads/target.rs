@@ -282,18 +282,30 @@ fn by_driver(
 
 /// The model selection for `request`, and the runtime modes its provider offers. `caller` is the
 /// calling thread's record.
+fn sets_mode(provider: &Value, option: &Value) -> bool {
+    option["id"] == SESSION_MODE_OPTION
+        || list(&provider["models"])
+            .iter()
+            .filter_map(descriptors)
+            .flatten()
+            .any(|d| d["id"] == option["id"] && d["role"] == "mode")
+}
+
+/// Node's `withoutAgentModePicks`: what a caller below full access may carry to another machine.
+pub(super) fn without_agent_mode_picks(provider: &Value, options: &Value) -> Value {
+    list(options)
+        .iter()
+        .filter(|option| !sets_mode(provider, option))
+        .cloned()
+        .collect::<Vec<_>>()
+        .into()
+}
+
 pub(super) fn agent_mode_pick(provider: &Value, options: &Value, runtime: &str) -> Outcome<()> {
     if runtime == "full-access" {
         return Ok(());
     }
-    let sets_mode = |option: &Value| {
-        option["id"] == SESSION_MODE_OPTION
-            || list(&provider["models"])
-                .iter()
-                .filter_map(descriptors)
-                .flatten()
-                .any(|d| d["id"] == option["id"] && d["role"] == "mode")
-    };
+    let sets_mode = |option: &Value| sets_mode(provider, option);
     match selections(options)?
         .iter()
         .flatten()

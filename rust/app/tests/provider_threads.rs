@@ -233,6 +233,15 @@ export default T3.workflow("agent-restart", {
     wait(&db, &turn, "interrupted");
     wait(&db, sibling["runId"].as_str().unwrap(), "completed");
     assert_eq!(status(&cancelled), "cancelled");
+    let stopped: String = db
+        .query_row(
+            "SELECT json_extract(payload_json,'$.message') FROM orchestration_v2_projection_turn_items
+             WHERE run_id=?1 AND type='run_interrupt_request'",
+            [&turn],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stopped, "Its workflow run was cancelled");
 
     fs::remove_file(home.join("design-gate-ready")).unwrap();
     let recovering = launch("recover", true);
@@ -2186,6 +2195,57 @@ fn worktree_launches_run_the_project_setup_script() {
         .query_row("SELECT status FROM orchestration_v2_projection_runs WHERE run_id=?1", [&run], |row| row.get(0))
         .unwrap();
     assert_eq!(status, "failed");
+
+    // A stopped held setup takes its worktree back and unbinds the thread from it.
+    let (run, worktree) = launch("stopped-setup", marks(&["setup-started", "setup-done"], 30, 0), true);
+    appears(&worktree.join("setup-started"));
+    db.execute("UPDATE orchestration_v2_projection_runs SET status='interrupted' WHERE run_id=?1", [&run])
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(30);
+    while held(&run) {
+        assert!(Instant::now() < end, "the stopped setup was never recorded");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!worktree.exists());
+    let unbound: bool = db
+        .query_row(
+            "SELECT json_extract(payload_json,'$.worktreePath') IS NULL
+                AND json_extract(payload_json,'$.branch') IS NULL
+             FROM orchestration_v2_projection_threads WHERE thread_id='stopped-setup'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(unbound);
+
+    // One stopped after the thread moved on leaves the thread where it is. One transaction, so the
+    // script's thread sees the stop and the move together.
+    let (run, worktree) = launch("moved-setup", marks(&["setup-started", "setup-done"], 30, 0), true);
+    appears(&worktree.join("setup-started"));
+    db.execute_batch(&format!(
+        "BEGIN IMMEDIATE;
+         UPDATE orchestration_v2_projection_runs SET status='interrupted' WHERE run_id='{run}';
+         UPDATE orchestration_v2_projection_threads
+         SET payload_json=json_set(payload_json,'$.worktreePath','elsewhere','$.branch','kept')
+         WHERE thread_id='moved-setup';
+         COMMIT;"
+    ))
+    .unwrap();
+    let end = Instant::now() + Duration::from_secs(30);
+    while held(&run) {
+        assert!(Instant::now() < end, "the stopped setup was never recorded");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!worktree.exists());
+    let binding: (String, String) = db
+        .query_row(
+            "SELECT json_extract(payload_json,'$.worktreePath'), json_extract(payload_json,'$.branch')
+             FROM orchestration_v2_projection_threads WHERE thread_id='moved-setup'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(binding, ("elsewhere".into(), "kept".into()));
 
     // A server that stops while it holds a launch fails it on restart instead of starting the agent.
     let (run, worktree) = launch("restarted-setup", marks(&["setup-started", "setup-done"], 4, 0), true);

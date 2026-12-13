@@ -1,7 +1,8 @@
 //! The `pr` half of VCS status: which head `GitManager` looks up for a branch, and which pull
-//! request on it the status reports. GitHub, GitLab and Azure DevOps; other forges report none.
+//! request on it the status reports, on every forge Node reads.
 
 mod forges;
+mod hosted;
 
 use super::git_vcs::{git_cmd, remote_url};
 use super::pull_requests::{github_graphql, github_rest, github_token};
@@ -65,7 +66,12 @@ struct Lookup {
     default: Option<String>,
 }
 
-/// Fills `status.pr`. A `fresh` read asks GitHub now; a stream takes what is cached and reads
+/// Where saved host tokens are read from.
+pub(super) fn configure(dir: &Path) {
+    hosted::configure(dir);
+}
+
+/// Fills `status.pr`. A `fresh` read asks the forge now; a stream takes what is cached and reads
 /// again once a background lookup has changed it.
 pub(super) fn apply(cwd: &Path, status: &mut Value, default: Option<String>, fresh: bool) {
     let Some(branch) = status["refName"].as_str().map(str::to_owned) else {
@@ -732,7 +738,13 @@ fn find(cwd: &Path, lookup: &Lookup) -> Result<Found, String> {
             remotes: remotes.clone(),
             target: None,
         }),
-        _ => None,
+        _ => split_remote(url)
+            .filter(|(host, _, _)| hosted::serves(&forge, host))
+            .map(|_| Checkout {
+                cwd,
+                remotes: remotes.clone(),
+                target: None,
+            }),
     };
     let Some(checkout) = checkout else {
         return Ok(Found::default());
@@ -749,11 +761,17 @@ fn find(cwd: &Path, lookup: &Lookup) -> Result<Found, String> {
         Some(target) => find_github(cwd, lookup, &head, target)?,
         None if forge == "gitlab" => {
             let run = gitlab_cli(cwd, url, &remotes);
-            pick(&head, |open| forges::gitlab(&run, &head.branch, open, head.cross))?
+            pick(&head, PAGE, |open| forges::gitlab(&run, &head.branch, open, head.cross))?
+        }
+        None if forge == "azure-devops" => {
+            let run = azure_cli(cwd);
+            pick(&head, PAGE, |open| forges::azure(&run, url, &head.branch, open))?
         }
         None => {
-            let run = azure_cli(cwd);
-            pick(&head, |open| forges::azure(&run, url, &head.branch, open))?
+            let (host, repository, _) = split_remote(url).ok_or("Unreadable remote.")?;
+            pick(&head, hosted::PAGE, |open| {
+                hosted::list(cwd, &forge, &host, &repository, &head.branch, open)
+            })?
         }
     };
     let on_default = lookup.default.as_deref() == Some(lookup.branch.as_str());
@@ -769,10 +787,11 @@ fn find(cwd: &Path, lookup: &Lookup) -> Result<Found, String> {
 /// The match among a head's pull requests in every state, `list(true)` asking for open ones only.
 fn pick(
     head: &Head,
+    page: usize,
     list: impl Fn(bool) -> Result<Vec<Value>, String>,
 ) -> Result<Option<Candidate>, String> {
     let nodes = list(false)?;
-    let full = nodes.len() >= PAGE;
+    let full = nodes.len() >= page;
     let mut found = latest(nodes.iter().filter_map(candidate).collect(), head);
     // Forks reusing the head name can fill the page before the branch's own open one.
     if full && found.as_ref().is_none_or(|found| found.state != "open") {
@@ -851,7 +870,7 @@ fn find_github(
         let nodes = data["repository"]["pullRequests"]["nodes"].as_array();
         Ok(nodes.ok_or("The repository could not be read.")?.clone())
     };
-    pick(head, list)
+    pick(head, PAGE, list)
 }
 
 #[cfg(test)]

@@ -85,7 +85,7 @@
     "status": "partially-implemented",
     "nodeSource": "apps/server/src/mcp/OrchestratorMcpService.ts",
     "rustSource": "rust/app/src/provider_jobs/delegation.rs",
-    "evidence": "delegation_parity.mjs pairs async and wait delegation, the parent wake, the settled task, node, timeline item and result transfer against Node through a fixture Codex (Windows run). Rust refuses isolation \"worktree\" and linked-environment targets, ignores `role`, does not wait for a child's provider background work, restart continuations or follow-up runs as Node does, queues a wake on a running parent rather than steering it, and Stop on the parent drops later wakes but leaves running delegates working.",
+    "evidence": "delegation_parity.mjs pairs async and wait delegation, the parent wake, the settled task, node, timeline item and result transfer against Node through a fixture Codex (Windows run). delegation_parity.mjs also pairs isolation \"worktree\", and linked_delegation_parity.mjs pairs a task run in a linked environment: its result, a later send, cancel and Stop. Rust ignores `role`, does not wait for a child's provider background work, restart continuations or follow-up runs as Node does, queues a wake on a running parent rather than steering it, and Stop on the parent drops later wakes but leaves running delegates working. While the linked machine is down, a cancelled or stopped linked task still shows running; Node marks it cancelled at once.",
     "nodeDispatch": "Orchestrator toolkit delegate_task -> OrchestratorMcpService",
     "rustDispatch": "mcp_server::handle -> provider_jobs::delegate_task"
   },

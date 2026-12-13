@@ -1380,6 +1380,7 @@ fn end(
     )?;
     interactive::cancel(tx, &tid, rid, completed_at)?;
     if current == Some("interrupted") {
+        control::interrupt_result(tx, rid, completed_at)?;
         for text in control::cancel_steers(tx, &tid, rid, completed_at)? {
             notice(tx, rid, &format!("The agent did not confirm reading your steer before Stop. It may not have been delivered. Resend it if needed: {text:?}"), completed_at)?;
         }
@@ -1484,6 +1485,83 @@ pub(super) fn notice(tx: &Transaction, rid: &str, error: &str, at: &str) -> Resu
             "nativeItemRef":null,"parentItemId":null,"ordinal":ordinal,"status":"completed","title":null,"startedAt":at,"completedAt":at,"updatedAt":at,"type":"system_notice","message":error});
     tx.execute("INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json) VALUES (?1,?2,?3,?4,?5,'system_notice','completed',?6,?7)",params![item,tid,rid,format!("node:{rid}"),ordinal,at,payload.to_string()])?;
     projection::event(tx, &tid, Some(rid), "turn-item.updated", &payload, at)
+}
+
+#[cfg(test)]
+mod stop_row_tests {
+    use super::*;
+
+    fn signals(db: &rusqlite::Connection, run: &str) -> Vec<(String, String, String, Option<String>, String)> {
+        db.prepare(
+            "SELECT type,status,json_extract(payload_json,'$.title'),json_extract(payload_json,'$.parentItemId'),
+                json_extract(payload_json,'$.message')
+             FROM orchestration_v2_projection_turn_items WHERE run_id=?1 AND type LIKE 'run_interrupt_%' ORDER BY ordinal",
+        )
+        .unwrap()
+        .query_map([run], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
+
+    #[test]
+    fn a_stopped_run_shows_its_stop_row_with_the_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        crate::migrations::startup::standalone(&dir.join("statev2.sqlite"), |_| Ok(())).unwrap();
+        let _workers = prepare(dir, None).unwrap();
+        let mut db = open(dir).unwrap();
+        let at = now();
+        let tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at,tracked_folders_json)
+            VALUES('project','Project',?1,'[]',?2,?2,'[]')", params![dir.to_str(), at]).unwrap();
+        let selection = json!({"instanceId":"codex","model":"gpt-5","options":[]});
+        for (thread, status, job) in [("running", "running", "running"), ("unstarted", "preparing", "queued")] {
+            projection::create_thread(
+                &tx, thread, "project", "Thread", &selection, "codex", "approval-required",
+                "default", "web", None, None, None, None, &at,
+            )
+            .unwrap();
+            projection::create_run(&tx, thread, thread, &format!("{thread}-message"), &selection, "codex", status, false, None, &at)
+                .unwrap();
+            tx.execute(
+                "INSERT INTO native_provider_jobs(run_id,thread_id,project_id,selection,mode,prompt,state)
+                 VALUES(?1,?1,'project','{}','default','go',?2)",
+                params![thread, job],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        for run in ["running", "unstarted"] {
+            control::dispatch(
+                dir,
+                &json!({"type":"run.interrupt","commandId":format!("stop-{run}"),"threadId":run,"runId":run,"reason":"Not this way"}),
+                || true,
+            )
+            .unwrap();
+        }
+
+        let request = |_run: &str| {
+            ("run_interrupt_request".to_owned(), "completed".to_owned(), "Interrupt requested".to_owned(), None, "Not this way".to_owned())
+        };
+        let result = |run: &str| {
+            (
+                "run_interrupt_result".to_owned(),
+                "interrupted".to_owned(),
+                "Interrupted".to_owned(),
+                Some(format!("turn-item:run:{run}:signal:interrupt-request")),
+                "Not this way".to_owned(),
+            )
+        };
+        // A run the provider never started ends at Stop; a running turn ends when its provider stops.
+        assert_eq!(signals(&db, "unstarted"), [request("unstarted"), result("unstarted")]);
+        assert_eq!(signals(&db, "running"), [request("running")]);
+
+        let tx = db.transaction().unwrap();
+        end(&tx, "running", "interrupted", None, None, None, None, false).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(signals(&db, "running"), [request("running"), result("running")]);
+    }
 }
 
 #[cfg(test)]

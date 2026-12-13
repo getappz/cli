@@ -79,7 +79,7 @@ fn settings_token(dir: &Path, host: &str) -> Result<Option<String>, Failure> {
 }
 
 /// Finds a `.cmd` shim as Node does; `Command` alone only finds `.exe` on Windows.
-pub(super) fn cli(program: &str) -> Command {
+pub(in crate::serve) fn cli(program: &str) -> Command {
     let found = crate::provider_status::antigravity_command_candidates(program);
     found
         .first()
@@ -162,10 +162,10 @@ fn token_from(
 
 /// A bearer request for `{origin}{prefix}{path}`, following redirects only within that API, so
 /// the token never leaves it. `None` when the server could not be reached.
-pub(super) fn exchange(
+pub(in crate::serve) fn exchange(
     origin: &str,
     prefix: &str,
-    token: &str,
+    authorization: &str,
     method: &str,
     path: &str,
     body: Option<&str>,
@@ -178,7 +178,7 @@ pub(super) fn exchange(
     let send = |url: &Url| {
         let request = agent
             .request_url(method, url)
-            .set("Authorization", &format!("Bearer {token}"))
+            .set("Authorization", authorization)
             .set("Accept", "application/json")
             .set("User-Agent", "t3code");
         match body {
@@ -232,7 +232,7 @@ pub(super) fn problem_text(said: Option<&str>) -> Option<String> {
 }
 
 fn get(origin: &str, token: &str, path: &str) -> Result<String, Failure> {
-    let response = exchange(origin, "/api", token, "GET", path, None)
+    let response = exchange(origin, "/api", &format!("Bearer {token}"), "GET", path, None)
         .ok_or_else(|| refused("Could not reach GitCafe."))?;
     let status = response.status();
     let mut text = String::new();

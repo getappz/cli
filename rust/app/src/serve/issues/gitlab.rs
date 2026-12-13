@@ -177,6 +177,19 @@ fn execute(command: Command, body: &Value) -> Result<String, Failure> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
+/// One `glab` subcommand in a checkout, answered with its stdout. `without_tokens` blanks the
+/// environment's tokens.
+pub(crate) fn cli(cwd: &Path, args: &[String], without_tokens: bool) -> Result<String, String> {
+    let mut command = Command::new("glab");
+    command.args(args).current_dir(cwd);
+    if without_tokens {
+        for name in TOKEN_VARIABLES {
+            command.env(name, "");
+        }
+    }
+    execute(command, &Value::Null).map_err(|failure| failure.detail)
+}
+
 pub(crate) fn api(
     host: &str,
     cwd: &Path,

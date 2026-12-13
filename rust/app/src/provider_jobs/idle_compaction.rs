@@ -113,6 +113,7 @@ fn enqueue(dir: &Path, tid: &str, rid: &str, clock: SystemTime) -> Result<bool> 
          WHERE t.thread_id=?1 AND r.run_id=?2 AND r.status='completed' AND r.completed_at IS NOT NULL
            AND t.archived_at IS NULL AND t.deleted_at IS NULL AND p.archived_at IS NULL AND p.deleted_at IS NULL
            AND json_extract(t.payload_json,'$.settledAt') IS NULL
+           AND coalesce(json_extract(t.payload_json,'$.handoff.state'),'failed')='failed'
            AND json_extract(t.payload_json,'$.settledOverride') IS NOT 'settled'
            AND coalesce(julianday(json_extract(t.payload_json,'$.snoozedUntil')) > julianday(?3),0)=0
            AND json_extract(t.payload_json,'$.lineage.relationshipToParent') IS NOT 'subagent'
@@ -303,6 +304,10 @@ mod tests {
         db.execute("UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.settledOverride','settled')", []).unwrap();
         assert!(!enqueue(dir, "thread", "run", clock).unwrap());
         db.execute("UPDATE orchestration_v2_projection_threads SET payload_json=json_remove(payload_json,'$.settledOverride')", []).unwrap();
+        // A thread waiting to move, moving or moved starts nothing here.
+        db.execute("UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.handoff.state','pending')", []).unwrap();
+        assert!(!enqueue(dir, "thread", "run", clock).unwrap());
+        db.execute("UPDATE orchestration_v2_projection_threads SET payload_json=json_remove(payload_json,'$.handoff')", []).unwrap();
 
         let mut result = provider_run::Completed {
             session_id: session.into(),

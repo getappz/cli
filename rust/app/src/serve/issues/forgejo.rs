@@ -9,6 +9,8 @@ use std::path::Path;
 
 mod cli;
 
+pub(crate) use cli::server_of;
+
 pub(crate) const TRACKER: &str = "forgejo";
 /// Forgejo's own ceiling on a page, which a self-hosted server may lower.
 const PAGE_SIZE: usize = 50;

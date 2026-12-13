@@ -7,6 +7,7 @@ fn login(name: &str, url: &str, default: bool) -> Login {
         name: name.into(),
         url: url.into(),
         default,
+        ssh_host: None,
     }
 }
 
@@ -21,6 +22,7 @@ fn the_deepest_mount_and_then_the_default_account_win() {
     let remote = |path: &str| Remote {
         host: "git.test".into(),
         path: path.into(),
+        ssh_hostname: None,
     };
     assert_eq!(
         match_login(&logins, &remote("forge/a/b"), false),
@@ -125,4 +127,22 @@ fn fj_follows_a_redirect_only_below_the_api_base() {
     let refused = request_fj(&base, "t", "repos/a/b", "GET", None).unwrap_err();
     assert_eq!(refused.reason, "failed");
     served.join().unwrap();
+}
+
+#[test]
+fn an_ssh_remote_is_served_by_the_login_that_names_its_host_or_alias() {
+    let raw = r#"{"hosts":{"git.test":{"type":"Application","token":"t"},"other.test":{"type":"Application","token":"t"}},"aliases":{"ssh.test":"git.test"}}"#;
+    let logins = aliased(
+        fj_logins(&parse_keys(raw).unwrap(), None),
+        &parse_aliases(raw).unwrap(),
+    );
+    let served = |url: &str| {
+        let remote = parse_git_remote(url).unwrap();
+        match_login(&logins, &remote, false).map(|login| login.url)
+    };
+    let git = Some("https://git.test".to_owned());
+    assert_eq!(served("git@SSH.test:group/project.git"), git);
+    assert_eq!(served("ssh://git@git.test:2222/group/project.git"), git);
+    assert_eq!(served("git@nowhere.test:group/project.git"), None);
+    assert!(parse_git_remote("git://git.test/group/project").is_none());
 }

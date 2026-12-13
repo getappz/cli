@@ -99,6 +99,17 @@ async fn post(a: Authority, token: Option<&str>, origin: bool, body: &str) -> (S
 }
 
 #[tokio::test]
+async fn a_body_over_the_api_limit_is_an_empty_413_as_node() {
+    let request = r#"{"scopes":["orchestration:read"],"clientLabel":"Laptop"}"#;
+    let padded = format!("{request}{}", " ".repeat(512 * 1024));
+    let (_dir, a, _) = full_access_link();
+    assert_eq!(post(a, None, false, &padded).await.0, StatusCode::UNAUTHORIZED);
+    let (_dir, a, _) = full_access_link();
+    let over = format!("{request}{}", " ".repeat(1024 * 1024));
+    assert_eq!(post(a, None, false, &over).await, (StatusCode::PAYLOAD_TOO_LARGE, Value::Null));
+}
+
+#[tokio::test]
 async fn the_route_refuses_browsers_and_other_sessions_and_answers_a_link() {
     let body = r#"{"scopes":["orchestration:read"],"clientLabel":"Laptop"}"#;
     let (_dir, a, token) = full_access_link();

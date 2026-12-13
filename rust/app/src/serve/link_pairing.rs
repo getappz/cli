@@ -115,8 +115,9 @@ pub(super) fn issue(
 
 pub(super) async fn handle(authority: Arc<Authority>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
-    let Ok(body) = axum::body::to_bytes(body, 64 * 1024).await else {
-        return answer(StatusCode::BAD_REQUEST, "HttpApiDecodeError", "The request could not be read.");
+    // Node's API routes read up to 1 MiB and answer an empty 413 past it.
+    let Ok(body) = axum::body::to_bytes(body, 1024 * 1024).await else {
+        return (StatusCode::PAYLOAD_TOO_LARGE, [(header::CACHE_CONTROL, "no-store")]).into_response();
     };
     // As Node's HttpApi, which decodes the payload before the handler sees the request: an empty 400.
     let Some((scopes, client_label, link)) = decode(&body) else {

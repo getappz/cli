@@ -128,6 +128,11 @@ pub(crate) fn install_with_progress(
     dir: &Path,
     report: &mut dyn FnMut(&'static str),
 ) -> std::result::Result<Value, Failure> {
+    // Node swaps the installer for this refusal, so no progress is reported first.
+    match connect_refusal() {
+        Ok(None) => {}
+        Ok(Some(message)) | Err(message) => return Err(fail("managed_by_policy", message)),
+    }
     install_from(
         dir,
         configured_value("T3CODE_CLOUDFLARED_PATH", None),
@@ -318,6 +323,20 @@ mod tests {
             stages.push(stage)
         });
         (stages, result)
+    }
+
+    #[test]
+    fn relay_install_is_refused_when_policy_turns_connect_off_like_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = json!({"organization":"Acme","limits":{"connect":false}});
+        let mut stages = Vec::new();
+        let refused = crate::policy_cli::with_test_policy(Some(policy), || {
+            install_with_progress(dir.path(), &mut |stage| stages.push(stage))
+        })
+        .unwrap_err();
+        assert_eq!(refused.reason, "managed_by_policy");
+        assert_eq!(refused.message, "Acme's policy does not allow T3 Connect");
+        assert!(stages.is_empty());
     }
 
     #[test]

@@ -267,17 +267,26 @@ fn identity_suffix(token: &oauth::Token) -> String {
 }
 
 fn require_allowed() -> Result<()> {
-    if let Some((_, policy)) = crate::policy_cli::installed_policy()? {
-        let limits = &policy["limits"];
-        if limits["connect"] == false
-            || limits["clients"]
-                .as_array()
-                .is_some_and(|clients| !clients.iter().any(|client| client == "remote"))
-        {
-            return Err("T3 Connect is disabled by managed policy.".into());
-        }
+    if connect_refusal()?.is_some() {
+        return Err("T3 Connect is disabled by managed policy.".into());
     }
     Ok(())
+}
+
+/// Node's `ManagedLimits.refuseConnect` message when the installed policy turns T3 Connect off.
+fn connect_refusal() -> std::result::Result<Option<String>, String> {
+    let Some((_, policy)) = crate::policy_cli::installed_policy()? else {
+        return Ok(None);
+    };
+    let limits = &policy["limits"];
+    let disallowed = limits["connect"] == false
+        || limits["clients"]
+            .as_array()
+            .is_some_and(|clients| !clients.iter().any(|client| client == "remote"));
+    Ok(disallowed.then(|| {
+        let organization = policy["organization"].as_str().unwrap_or("Your organization");
+        format!("{organization}'s policy does not allow T3 Connect")
+    }))
 }
 
 pub(crate) struct Secrets(PathBuf);

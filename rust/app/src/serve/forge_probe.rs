@@ -1,6 +1,6 @@
 //! Asks the forge CLIs about a host `recognizeRemote` cannot name, as Node's
-//! `refineUnknownRemoteProvider` does: GitHub Enterprise through `gh`, then a
-//! self-hosted GitLab through `glab`. Forgejo sign-ins are not read yet.
+//! `refineUnknownRemoteProvider` does: GitHub Enterprise through `gh`, a self-hosted
+//! GitLab through `glab`, then Forgejo and Gitea through `fj` and `gt`.
 
 use regex::Regex;
 use serde_json::{Value, json};
@@ -45,7 +45,7 @@ pub(super) fn provider_info(cwd: &Path, remote: &str) -> Option<Value> {
     if let Some(answer) = held(remote) {
         return Some(answer);
     }
-    let (answer, settled) = refine(cwd, &provider);
+    let (answer, settled) = refine(cwd, remote, &provider);
     let answer = answer.unwrap_or(provider);
     // A CLI that could not answer might have claimed this host, so ask it again.
     if settled && let Ok(mut answers) = ANSWERS.lock() {
@@ -58,7 +58,7 @@ pub(super) fn provider_info(cwd: &Path, remote: &str) -> Option<Value> {
 }
 
 /// The provider a sign-in names, and whether every CLI asked gave an answer.
-fn refine(cwd: &Path, provider: &Value) -> (Option<Value>, bool) {
+fn refine(cwd: &Path, remote: &str, provider: &Value) -> (Option<Value>, bool) {
     let (Some(host), Some(base_url)) = (provider["name"].as_str(), provider["baseUrl"].as_str())
     else {
         return (None, true);
@@ -86,6 +86,14 @@ fn refine(cwd: &Path, provider: &Value) -> (Option<Value>, bool) {
             None => settled = false,
         },
         Err(error) => settled &= error.kind() == std::io::ErrorKind::NotFound,
+    }
+    match super::issues::forgejo::server_of(cwd, remote.trim()) {
+        Ok(Some(base_url)) => {
+            let forgejo = json!({"kind":"forgejo","name":"Forgejo / Gitea","baseUrl":base_url});
+            return (Some(forgejo), settled);
+        }
+        Ok(None) => {}
+        Err(_) => settled = false,
     }
     (None, settled)
 }

@@ -109,16 +109,15 @@ fn decoded_variable(stored: &Value) -> Value {
     Value::Object(variable)
 }
 
-/// `String.prototype.localeCompare` (ICU root collation) over environment variable names,
-/// which are limited to `[A-Za-z0-9_]`: `_` before digits before letters, case second with
-/// lower case first.
-fn locale_order(a: &str, b: &str) -> std::cmp::Ordering {
+/// `String.prototype.localeCompare` (ICU root collation) as far as names and ids need it:
+/// punctuation before digits before letters, case second with lower case first.
+pub(crate) fn locale_order(a: &str, b: &str) -> std::cmp::Ordering {
     let primary = |text: &str| -> Vec<u32> {
         text.chars()
             .map(|c| match c {
-                '_' => 0,
-                '0'..='9' => 1 + c as u32 - '0' as u32,
-                _ => 100 + c.to_ascii_lowercase() as u32,
+                '0'..='9' => 0x1_0000 + c as u32,
+                c if c.is_alphabetic() => 0x2_0000 + c.to_lowercase().next().unwrap_or(c) as u32,
+                _ => c as u32,
             })
             .collect()
     };

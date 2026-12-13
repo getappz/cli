@@ -43,10 +43,12 @@ pub(crate) fn instances(dir: &Path) -> Vec<Instance> {
         .collect()
 }
 
-/// Node's two default instances and the configured ones that have a usable id and a
-/// configuration Rust can run, with whether each is enabled.
+/// Node's default instances (one per built-in driver but the ACP registry) and the configured
+/// ones that have a usable id and a configuration Rust can run, with whether each is enabled.
 fn listed<'a>(dir: &Path, settings: &'a Value) -> Vec<(&'a str, Provider, PathBuf, bool)> {
-    let mut instances = BTreeSet::from(["codex", "claudeAgent"]);
+    let mut instances = BTreeSet::from([
+        "codex", "claudeAgent", "cursor", "fx", "opencode", "antigravity", "kiro", "pi", "muse",
+    ]);
     if let Some(configured) = settings["providerInstances"].as_object() {
         instances.extend(configured.keys().map(String::as_str));
     }
@@ -359,7 +361,30 @@ pub(crate) fn strip_verbatim(path: PathBuf) -> PathBuf {
         .map_or_else(|| path.clone(), PathBuf::from)
 }
 
+/// Node's `orderProviderSnapshots`.
+fn order_snapshots(providers: &mut [Value]) {
+    use crate::provider_status::acp_auth_state::locale_order;
+    const DRIVER_ORDER: [&str; 7] =
+        ["codex", "claudeAgent", "cursor", "opencode", "antigravity", "fx", "kiro"];
+    let text = |provider: &Value, key: &str| provider[key].as_str().unwrap_or("").to_owned();
+    let rank = |driver: &str| DRIVER_ORDER.iter().position(|d| *d == driver).unwrap_or(DRIVER_ORDER.len());
+    providers.sort_by(|left, right| {
+        let (l, r) = (text(left, "driver"), text(right, "driver"));
+        rank(&l)
+            .cmp(&rank(&r))
+            .then_with(|| locale_order(&l, &r))
+            .then_with(|| locale_order(&text(left, "displayName"), &text(right, "displayName")))
+            .then_with(|| locale_order(&text(left, "instanceId"), &text(right, "instanceId")))
+    });
+}
+
 fn from_settings(dir: &Path, settings: &Value, claude: &[Value], checked_at: &str) -> Vec<Value> {
+    let mut providers = entries(dir, settings, claude, checked_at);
+    order_snapshots(&mut providers);
+    providers
+}
+
+fn entries(dir: &Path, settings: &Value, claude: &[Value], checked_at: &str) -> Vec<Value> {
     // An instance is always listed, to say why it cannot run.
     listed(dir, settings).into_iter().map(|(instance, provider, executable, enabled)| {
         let kind = provider.driver();
@@ -390,7 +415,8 @@ fn from_settings(dir: &Path, settings: &Value, claude: &[Value], checked_at: &st
             Provider::Antigravity => Vec::new(),
             Provider::LocalAcp if !registry_agent => with_custom_models(Vec::new(), custom, &Value::Null),
             Provider::LocalAcp | Provider::Pi | Provider::Muse | Provider::Cursor | Provider::OpenCode => {
-                let default = json!({"slug":"default","name":"Provider default","isCustom":false,
+                let name = if provider == Provider::Pi { "Pi default" } else { "Provider default" };
+                let default = json!({"slug":"default","name":name,"isCustom":false,
                     "isDefault":true,"capabilities":{"optionDescriptors":[]}});
                 with_custom_models(vec![default], custom, &Value::Null)
             }
@@ -480,6 +506,18 @@ fn from_settings(dir: &Path, settings: &Value, claude: &[Value], checked_at: &st
         }
         if let (Some(entry), Some(status)) = (entry.as_object_mut(), status.as_object()) {
             entry.extend(status.clone());
+        }
+        // Node's OpenCode, Muse and Grok Build list only custom models until a probe answers, and
+        // only Muse states runtime modes. Rust cannot probe OpenCode or Muse, so an enabled,
+        // installed one keeps its placeholder.
+        let unprobed = !enabled || entry["installed"] != true;
+        if matches!(provider, Provider::OpenCode | Provider::Muse | Provider::Cursor) && unprobed {
+            entry["models"] = with_custom_models(Vec::new(), custom, &Value::Null).into();
+            if provider != Provider::Muse {
+                if let Some(entry) = entry.as_object_mut() {
+                    entry.remove("supportedRuntimeModes");
+                }
+            }
         }
         if let Some(key) = continuation_key(provider, instance, item) {
             entry["continuation"] = json!({"groupKey":key});

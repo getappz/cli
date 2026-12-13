@@ -149,13 +149,11 @@ function capabilities(result) {
   if (result.isError) {
     return { code: result.structuredContent.code, message: result.structuredContent.message };
   }
-  // Only the Codex instances: the provider snapshots differ for the other drivers.
   const answer = JSON.parse(
     JSON.stringify(result.structuredContent).replaceAll(scratchJson, "<scratch>"),
   );
-  answer.providers = answer.providers
-    .filter((provider) => provider.driverKind === "codex")
-    .sort((left, right) => left.providerInstanceId.localeCompare(right.providerInstanceId));
+  // Only a Node server run from source seeds the replay agent.
+  answer.providers = answer.providers.filter((provider) => provider.providerInstanceId !== "devReplay");
   return answer;
 }
 
@@ -194,6 +192,21 @@ async function cases({ agent, db, state, ui, endTurn }, server) {
   for (const access of ["full-access", "approval-required"]) {
     const token = await threadless(state, access);
     seen["threadless " + access] = capabilities(await threadlessCall(server.origin, token, {}));
+  }
+
+  // Targets the shared provider snapshot decides: a built-in Claude both servers find
+  // unauthenticated, a default instance, and the parent's model and options inherited.
+  for (const [label, target] of Object.entries({
+    "built-in Claude": { providerInstanceId: "claudeAgent" },
+    "default Grok Build": { providerInstanceId: "cursor" },
+    "inherited options": { driverKind: "codex" },
+  })) {
+    const result = await agent.call("create_threads", { threads: [{ title: label, target }] });
+    seen["target " + label] = JSON.parse(
+      JSON.stringify(result.structuredContent ?? result, (key, value) =>
+        key === "threadId" ? undefined : value,
+      ),
+    );
   }
 
   const created = await agent.call("create_threads", { threads: [{ title: "Idle" }] });

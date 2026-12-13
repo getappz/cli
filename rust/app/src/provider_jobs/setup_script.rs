@@ -246,7 +246,8 @@ fn report(setup: &Setup, outcome: Option<Option<Option<i32>>>, failure: Option<&
 fn abandon(dir: &Path, setup: Setup) {
     worktree_setup::finish(&setup.thread, "cancelled", None);
     let thread = setup.thread;
-    if let Err(error) = discard(dir, &thread, setup.run.as_deref(), setup.created) {
+    let run = setup.run.as_deref();
+    if let Err(error) = discard(dir, &thread, run, &setup.worktree, setup.created) {
         eprintln!("Could not record the cancelled setup of thread {thread}: {error}");
     }
     worker::notify();
@@ -257,6 +258,7 @@ fn discard(
     dir: &Path,
     thread: &str,
     run: Option<&str>,
+    worktree: &Path,
     created: Option<launch_worktree::Created>,
 ) -> Result<()> {
     let mut db = open(dir)?;
@@ -277,8 +279,11 @@ fn discard(
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some(folder) = removed {
         tx.execute("DELETE FROM task_folders WHERE root=?1", [folder.to_str()])?;
-        // A thread deleted while its script ran keeps no record to clear.
-        if let Ok(mut record) = organize::read_thread(&tx, thread) {
+        // A thread deleted while its script ran keeps no record to clear, and one since moved
+        // to another workspace keeps that one, as Node's `expectedWorktreePath` has it.
+        if let Ok(mut record) = organize::read_thread(&tx, thread)
+            && record["worktreePath"].as_str() == Some(&*worktree.to_string_lossy())
+        {
             let at = now();
             record["worktreePath"] = Value::Null;
             record["branch"] = Value::Null;

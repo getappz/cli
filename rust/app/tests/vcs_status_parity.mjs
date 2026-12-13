@@ -1,5 +1,6 @@
 // Paired Node/Rust cases for subscribeVcsStatus, subscribeVcsBranch and vcs.refreshStatus over a
-// disposable repository with a local bare remote. No provider runs.
+// disposable repository with a local bare remote. No provider runs. The GitLab and Azure DevOps
+// case compiles stand-ins for `glab` and `az`, so it needs `rustc`.
 //
 //   node rust/app/tests/vcs_status_parity.mjs <Rust binary> [node|rust]
 import * as NodeAssert from "node:assert/strict";
@@ -55,7 +56,134 @@ async function seed() {
   git(project, "push", "-qu", "origin", "main");
 }
 
-async function withServer(native, run, granted = scopes) {
+// `glab` and `az` stand-ins: each logs its arguments and prints the answer the case wrote.
+const fakes = NodePath.join(workspace, "fakes");
+const fakeSource = `
+use std::io::Write;
+fn main() {
+    let exe = std::env::current_exe().unwrap();
+    let name = exe.file_stem().unwrap().to_string_lossy().into_owned();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let log = exe.with_file_name(format!("{name}.log"));
+    let mut log = std::fs::OpenOptions::new().create(true).append(true).open(log).unwrap();
+    writeln!(log, "{}", args.join("\\t")).unwrap();
+    let kind = match args.first().map(String::as_str) {
+        Some("api") => "api",
+        Some("mr") | Some("repos") if args.iter().any(|arg| arg == "list") => "list",
+        _ => std::process::exit(1),
+    };
+    match std::fs::read(exe.with_file_name(format!("{name}.{kind}.json"))) {
+        Ok(answer) => std::io::stdout().write_all(&answer).unwrap(),
+        Err(_) => std::process::exit(1),
+    }
+}
+`;
+
+async function buildFakes() {
+  await NodeFSP.mkdir(fakes, { recursive: true });
+  const code = NodePath.join(fakes, "fake.rs");
+  await NodeFSP.writeFile(code, fakeSource);
+  const suffix = NodePath.delimiter === ";" ? ".exe" : "";
+  const built = NodePath.join(fakes, "glab" + suffix);
+  NodeChildProcess.execFileSync("rustc", ["--edition", "2021", "-o", built, code], {
+    stdio: "inherit",
+    windowsHide: true,
+  });
+  await NodeFSP.copyFile(built, NodePath.join(fakes, "az" + suffix));
+}
+
+/** The environment's PATH with the fakes first and no real `az` batch file left on it. */
+async function fakePath(path) {
+  const kept = [];
+  for (const directory of path.split(NodePath.delimiter)) {
+    const real = await NodeFSP.access(NodePath.join(directory, "az.cmd")).then(
+      () => true,
+      () => false,
+    );
+    if (!real) kept.push(directory);
+  }
+  return [fakes, ...kept].join(NodePath.delimiter);
+}
+
+/** `pr` for a branch on GitLab, from a GitLab fork, and on Azure DevOps. */
+async function forgeScenario(client) {
+  const answers = [];
+  const answer = (name, value) =>
+    NodeFSP.writeFile(NodePath.join(fakes, name + ".json"), JSON.stringify(value));
+  // Nothing leaves the machine: every fetch is refused at once.
+  git(project, "config", "http.proxy", "http://127.0.0.1:1");
+  git(project, "config", "credential.helper", "");
+  const check = async (step, branch, remote, url) => {
+    if (remote === "origin") git(project, "remote", "set-url", "origin", url);
+    else git(project, "remote", "add", remote, url);
+    git(project, "switch", "-qc", branch, "main");
+    git(project, "commit", "-qm", step, "--allow-empty");
+    // As if pushed: a branch no remote has is never looked up.
+    git(project, "update-ref", `refs/remotes/${remote}/${branch}`, "HEAD");
+    git(project, "branch", "-q", `--set-upstream-to=${remote}/${branch}`);
+    // Node keeps a folder's forge for five seconds.
+    await NodeTimersPromises.setTimeout(5_500);
+    const exit = await client.call("vcs.refreshStatus", { cwd: project });
+    NodeAssert.equal(exit._tag, "Success", step + ": " + JSON.stringify(exit));
+    NodeAssert.ok(exit.value.pr, step + " found no pull request: " + JSON.stringify(exit.value));
+    answers.push({ step, pr: exit.value.pr });
+  };
+  const merge = (number, branch, state, more = {}) => ({
+    iid: number,
+    title: "request " + number,
+    web_url: "https://gitlab.com/group/sub/project/-/merge_requests/" + number,
+    source_branch: branch,
+    target_branch: "main",
+    state,
+    updated_at: "2026-02-0" + number + "T10:00:00.123Z",
+    source_project_id: 1,
+    target_project_id: 1,
+    ...more,
+  });
+
+  await answer("glab.list", [
+    merge(3, "on-gitlab", "merged"),
+    merge(2, "on-gitlab", "opened", { draft: true }),
+  ]);
+  await check("gitlab", "on-gitlab", "origin", "https://gitlab.com/group/sub/project.git");
+
+  await answer("glab.api", { path_with_namespace: "me/project" });
+  await answer("glab.list", [
+    merge(4, "from-fork", "opened", { source_project_id: 2 }),
+    merge(5, "from-fork", "opened"),
+  ]);
+  await check("gitlab fork", "from-fork", "fork", "https://gitlab.com/me/project.git");
+  git(project, "remote", "remove", "fork");
+
+  await answer("az.list", [
+    {
+      pullRequestId: 9,
+      title: "request 9",
+      status: "active",
+      sourceRefName: "refs/heads/on/azure",
+      targetRefName: "refs/heads/main",
+      creationDate: "2026-02-09T10:00:00.1234567+00:00",
+      forkSource: null,
+      repository: { name: "app", project: { name: "proj" } },
+      url: "https://dev.azure.com/org/_apis/git/repositories/r/pullRequests/9",
+    },
+  ]);
+  await check("azure", "on/azure", "origin", "https://org@dev.azure.com/org/proj/_git/app");
+
+  // What each server asked, without order or repeats.
+  for (const name of ["glab", "az"]) {
+    const log = await NodeFSP.readFile(NodePath.join(fakes, name + ".log"), "utf8");
+    const asked = log
+      .split("\n")
+      .filter((line) => /^(mr\tlist|repos\tpr\tlist|api\tprojects)/.test(line))
+      .map((line) => line.split("\t").sort().join(" "));
+    answers.push({ step: name + " calls", asked: [...new Set(asked)].sort() });
+    await NodeFSP.rm(NodePath.join(fakes, name + ".log"));
+  }
+  return answers;
+}
+
+async function withServer(native, run, granted = scopes, faked = false) {
   const reservation = NodeNet.createServer().listen(0, "127.0.0.1");
   await NodeEvents.once(reservation, "listening");
   const { port } = reservation.address();
@@ -80,6 +208,10 @@ async function withServer(native, run, granted = scopes) {
     GH_ENTERPRISE_TOKEN: "parity-enterprise-token",
     ...(liveToken ? { GH_TOKEN: liveToken } : {}),
   });
+  if (faked) {
+    const key = Object.keys(env).find((name) => name.toUpperCase() === "PATH");
+    env[key] = await fakePath(env[key]);
+  }
   const argv = ["serve", "--host", "127.0.0.1", "--port", String(port), "--base-dir", home];
   argv.push("--no-browser", "--dev-url", "http://127.0.0.1:1");
   const child = NodeChildProcess.spawn(
@@ -480,12 +612,14 @@ for (const [label, native] of [
   ["rust", NodePath.resolve(binary)],
 ]) {
   if (selected && selected !== label) continue;
-  for (const [name, play, granted] of [
+  for (const [name, play, granted, faked] of [
     ["VCS status streams", scenario],
     ["vcs.refreshStatus", refreshScenario, [...scopes, "settings:write"]],
+    ["GitLab and Azure DevOps pull requests", forgeScenario, undefined, true],
   ]) {
     NodeTest.test(label + " " + name, { timeout: 600_000 }, async () => {
       await seed();
+      if (faked) await buildFakes();
       await withServer(
         native,
         async (context) => {
@@ -497,6 +631,7 @@ for (const [label, native] of [
           }
         },
         granted,
+        faked,
       );
       if (process.env.T3_PARITY_PRINT)
         console.log(label, NodeUtil.inspect(results[label][name], { depth: 8, breakLength: 100 }));

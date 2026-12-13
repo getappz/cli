@@ -56,7 +56,8 @@ fn environment_token(host: &str, configured: Option<&str>, token: Option<&str>) 
         Some(value) if value.contains("://") => Url::parse(value).ok()?,
         value => Url::parse(&format!("https://{}", value.unwrap_or("git.cafe"))).ok()?,
     };
-    (named.host_str() == Some(host))
+    // A port names another server, as Node's `URL.host` compares it.
+    (named.port().is_none() && named.host_str() == Some(host))
         .then(|| token.map(str::trim).filter(|s| !s.is_empty()))
         .flatten()
         .map(str::to_owned)
@@ -77,9 +78,17 @@ fn settings_token(dir: &Path, host: &str) -> Result<Option<String>, Failure> {
     }
 }
 
+/// Finds a `.cmd` shim as Node does; `Command` alone only finds `.exe` on Windows.
+pub(super) fn cli(program: &str) -> Command {
+    let found = crate::provider_status::antigravity_command_candidates(program);
+    found
+        .first()
+        .map_or_else(|| Command::new(program), Command::new)
+}
+
 /// cafe has no auth-token command; its credential helper keeps tokens out of argv and logs.
-fn cli_token(host: &str) -> Result<String, Failure> {
-    let mut command = Command::new("cafe");
+fn cli_token(program: &str, host: &str) -> Result<String, Failure> {
+    let mut command = cli(program);
     let api = format!("https://{host}/api");
     command
         .args(["auth", "http", "credential", "--host", &api, "get"])
@@ -121,10 +130,19 @@ fn password(output: &str) -> Option<String> {
 }
 
 fn token(dir: &Path, host: &str) -> Result<String, Failure> {
+    let env = |name: &str| std::env::var(name).ok();
+    token_from(dir, host, &env, &|| cli_token("cafe", host))
+}
+
+fn token_from(
+    dir: &Path,
+    host: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+    ask: &dyn Fn() -> Result<String, Failure>,
+) -> Result<String, Failure> {
     if let Some(saved) = settings_token(dir, host)? {
         return Ok(saved);
     }
-    let env = |name: &str| std::env::var(name).ok();
     if let Some(found) = environment_token(
         host,
         env("CAFE_HOST").as_deref(),
@@ -137,7 +155,7 @@ fn token(dir: &Path, host: &str) -> Result<String, Failure> {
     {
         return Ok(found.clone());
     }
-    let found = cli_token(host)?;
+    let found = ask()?;
     tokens().insert(host.to_owned(), (found.clone(), Instant::now()));
     Ok(found)
 }
@@ -553,4 +571,4 @@ pub(crate) fn run(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

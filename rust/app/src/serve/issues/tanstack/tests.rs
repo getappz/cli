@@ -1,3 +1,4 @@
+use super::super::gitcafe::tests::{fake_cli, reply, server};
 use super::*;
 use std::sync::{Arc, Mutex};
 
@@ -101,4 +102,113 @@ fn an_issue_url_is_sources_own_and_the_token_stays_there() {
     assert_eq!(parse_url("https://evil.test/@a/b/issues/3"), None);
     let refused = api(Path::new("."), "evil.test")("/user", json!({}));
     assert_eq!(refused.unwrap_err().reason, "failed");
+}
+
+#[test]
+fn a_write_keeps_its_method_and_body_only_where_the_redirect_does() {
+    let options = json!({"method":"POST","body":{"title":"T"}});
+    let (origin, served) = server(vec![
+        reply(307, "Location: /api/v1/repos/a/c/issues\r\n", ""),
+        reply(200, "", "{}"),
+    ]);
+    let answer = send(&origin, "t", "/repos/a/b/issues", &options);
+    assert_eq!(answer.unwrap(), "{}");
+    let asked = served.join().unwrap();
+    assert!(asked[1].starts_with("post /api/v1/repos/a/c/issues http/1.1\n"));
+    assert!(asked[1].contains("content-type: application/json\n"));
+    assert!(asked[1].contains("authorization: bearer t\n"));
+    assert!(asked[1].ends_with(r#"{"title":"T"}"#));
+    let moved = reply(303, "Location: /api/v1/repos/a/c/issues\r\n", "");
+    let (origin, served) = server(vec![moved]);
+    let refused = send(&origin, "t", "/repos/a/b/issues", &options).unwrap_err();
+    assert_eq!(refused.detail, "TanStack Source answered HTTP 303.");
+    served.join().unwrap();
+}
+
+#[test]
+fn a_refused_call_says_why_and_when_to_retry() {
+    for (status, body, reason, detail) in [
+        (
+            401,
+            r#"{"message":"Sign in"}"#,
+            "unauthenticated",
+            "Sign in",
+        ),
+        (
+            403,
+            r#"{"error":"Read only","message":"x"}"#,
+            "failed",
+            "Read only",
+        ),
+        (404, "", "not-found", "TanStack Source answered HTTP 404."),
+        (
+            429,
+            "",
+            "rate-limited",
+            "TanStack Source answered HTTP 429.",
+        ),
+    ] {
+        let (origin, served) = server(vec![reply(status, "Retry-After: 60\r\n", body)]);
+        let refused = send(&origin, "t", "/user", &json!({})).unwrap_err();
+        assert_eq!((refused.reason, refused.detail.as_str()), (reason, detail));
+        assert_eq!(refused.retry_at.is_some(), status == 429);
+        served.join().unwrap();
+    }
+}
+
+#[test]
+fn the_saved_token_then_src_token_then_the_chosen_login_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let save = |settings: Value| {
+        let settings = json!({"sourceControlHosts":{TRACKER:settings}});
+        std::fs::write(dir.path().join("settings.json"), settings.to_string()).unwrap();
+    };
+    let asked = std::cell::RefCell::new(Vec::new());
+    let ask = |account: Option<&str>| {
+        asked.borrow_mut().push(account.map(str::to_owned));
+        match account {
+            Some(_) => Err(failure("unauthenticated", "gone")),
+            None => Ok("cli".to_owned()),
+        }
+    };
+    let env = |name: &str| (name == "SRC_TOKEN").then(|| " env ".to_owned());
+    let elsewhere = |name: &str| Some(format!("{name}.test"));
+    let read = |env: &dyn Fn(&str) -> Option<String>| token_from(dir.path(), env, &ask);
+    save(json!({"tokens":{HOST:" saved "}}));
+    assert_eq!(read(&env).unwrap(), "saved");
+    save(json!({"tokens":{HOST:"saved"},"hosts":{HOST:{"enabled":false}}}));
+    assert_eq!(read(&env).unwrap_err().reason, "unauthenticated");
+    save(json!({"tokens":{HOST:{"provider":"gone"}}}));
+    assert_eq!(read(&env).unwrap_err().reason, "unauthenticated");
+    save(json!({"hosts":{HOST:{"account":" gone-account "}}}));
+    assert_eq!(read(&env).unwrap(), "env");
+    assert!(asked.borrow().is_empty());
+    // Another host's SRC_TOKEN stays there, and a lost account falls back to src's own.
+    assert_eq!(read(&elsewhere).unwrap(), "cli");
+    assert_eq!(read(&elsewhere).unwrap(), "cli");
+    assert_eq!(*asked.borrow(), [Some("gone-account".to_owned()), None]);
+}
+
+#[test]
+fn src_is_asked_for_the_chosen_accounts_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let cli = |name: &str, sh: &str, cmd: &str| fake_cli(dir.path(), name, sh, cmd);
+    let good = cli(
+        "src",
+        "echo \"$SRC_NO_TELEMETRY $*\"",
+        "echo %SRC_NO_TELEMETRY% %*",
+    );
+    assert_eq!(
+        cli_token(&good, Some("ann")).unwrap(),
+        "1 auth token --hostname source.tanstack.com --user ann"
+    );
+    for (name, sh, cmd) in [
+        ("signed-out", "exit 1", "exit /b 1"),
+        ("silent", "true", "rem"),
+    ] {
+        let refused = cli_token(&cli(name, sh, cmd), None).unwrap_err();
+        assert_eq!(refused.reason, "unauthenticated", "{name}");
+    }
+    let absent = dir.path().join("absent").display().to_string();
+    assert_eq!(cli_token(&absent, None).unwrap_err().reason, "missing-tool");
 }

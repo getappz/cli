@@ -1,13 +1,12 @@
 //! TanStack Source issues over its REST API, as `packages/source-control-tanstack-source`'s
 //! `TanStackSourceIssueTracker`, `TanStackSourceApi` and `TanStackSourceCredentials` do it.
-use super::gitcafe::{exchange, problem_text};
+use super::gitcafe::{cli, exchange, problem_text};
 use super::gitlab::{encode, spawn};
 use super::linear::{Api as Call, Failure};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
-use std::process::Command;
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -88,8 +87,8 @@ fn tokens() -> std::sync::MutexGuard<'static, HashMap<String, (String, Instant)>
     TOKENS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn cli_token(account: Option<&str>) -> Result<String, Failure> {
-    let mut command = Command::new("src");
+fn cli_token(program: &str, account: Option<&str>) -> Result<String, Failure> {
+    let mut command = cli(program);
     command
         .args(["auth", "token", "--hostname", HOST])
         // An inherited SRC_TOKEN would answer in place of the login asked for; it is read apart.
@@ -127,6 +126,15 @@ fn cli_token(account: Option<&str>) -> Result<String, Failure> {
 
 /// The saved token, else `SRC_TOKEN` for `SRC_HOST`, else the `src` login chosen in Settings.
 fn token(dir: &Path) -> Result<String, Failure> {
+    let env = |name: &str| std::env::var(name).ok();
+    token_from(dir, &env, &|account| cli_token("src", account))
+}
+
+fn token_from(
+    dir: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+    ask: &dyn Fn(Option<&str>) -> Result<String, Failure>,
+) -> Result<String, Failure> {
     let hosts = crate::serve::desktop_providers::host_settings(dir);
     let settings = &hosts[TRACKER];
     let choice = &settings["hosts"][HOST];
@@ -152,8 +160,7 @@ fn token(dir: &Path) -> Result<String, Failure> {
         }
     }
     let env = |name: &str| {
-        std::env::var(name)
-            .ok()
+        env(name)
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
     };
@@ -163,16 +170,19 @@ fn token(dir: &Path) -> Result<String, Failure> {
     {
         return Ok(found);
     }
-    let account = choice["account"].as_str();
+    let account = choice["account"]
+        .as_str()
+        .map(str::trim)
+        .filter(|account| !account.is_empty());
     let key = account.unwrap_or_default().to_owned();
     if let Some((found, at)) = tokens().get(&key)
         && at.elapsed() < TOKEN_TTL
     {
         return Ok(found.clone());
     }
-    let found = match cli_token(account) {
+    let found = match ask(account) {
         // The chosen account may be gone; the CLI's own choice still answers.
-        Err(error) if account.is_some() && error.reason == "unauthenticated" => cli_token(None),
+        Err(error) if account.is_some() && error.reason == "unauthenticated" => ask(None),
         found => found,
     }?;
     tokens().insert(key, (found.clone(), Instant::now()));

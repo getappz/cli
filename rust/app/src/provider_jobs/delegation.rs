@@ -1412,7 +1412,7 @@ fn latest_run(db: &Connection, thread: &str) -> Result<Option<String>> {
 }
 
 /// Stops the child's runs, then its own tasks' children.
-fn stop_child(
+pub(super) fn stop_child(
     tx: &Transaction,
     child: &str,
     depth: u8,
@@ -1423,6 +1423,16 @@ fn stop_child(
     let runs = tx.prepare(&format!("SELECT run_id,status FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND status IN {LIVE} ORDER BY ordinal DESC"))?
         .query_map([child], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    // A child whose turn has ended still records the Stop, read before its tasks are ended.
+    if runs.iter().all(|(_, status)| status == "queued") {
+        match control::delegating_run(tx, child)? {
+            Some(run) => {
+                projection::status(tx, &run, "interrupted", at)?;
+                control::request_interrupt(tx, child, &run, Some(reason), at)?;
+            }
+            None => control::mark_stopped(tx, child, Some(reason), at)?,
+        }
+    }
     for (run, status) in runs {
         if status == "queued" {
             tx.execute("UPDATE native_provider_jobs SET state='cancelled' WHERE run_id=?1 AND state='queued'", [&run])?;

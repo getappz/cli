@@ -601,7 +601,7 @@ pub(crate) fn stop_thread(
     }
     let at = now();
     let mut stopped = Vec::new();
-    let run = stop_tree(&tx, thread_id, Some(reason), &at, &mut stopped)?;
+    let run = stop_tree(&tx, thread_id, Some(reason), &at, true, &mut stopped)?;
     save_receipt(&tx, &key, &input, &json!({"runId": run}))?;
     tx.commit()?;
     for thread in &stopped {
@@ -616,6 +616,7 @@ fn stop_tree(
     thread_id: &str,
     reason: Option<&str>,
     at: &str,
+    mark: bool,
     stopped: &mut Vec<String>,
 ) -> Result<Option<String>> {
     if stopped.iter().any(|seen| seen == thread_id) {
@@ -646,8 +647,10 @@ fn stop_tree(
             run
         }
     };
-    if let Some(run) = &run {
-        request_interrupt(tx, thread_id, run, reason, at)?;
+    match &run {
+        Some(run) => request_interrupt(tx, thread_id, run, reason, at)?,
+        None if mark => mark_stopped(tx, thread_id, reason, at)?,
+        None => {}
     }
     hold_stopped_thread(tx, thread_id, reason, at, stopped)?;
     Ok(run)
@@ -669,6 +672,82 @@ pub(super) fn request_interrupt(
     run_id: &str,
     reason: Option<&str>,
     at: &str,
+) -> Result<()> {
+    stop_item(tx, thread_id, run_id, reason, at, true)
+}
+
+/// Node's `markStoppedRun`: a Stop with nothing to interrupt is still recorded on the last run
+/// the thread executed, with no provider turn and no change to the run.
+pub(super) fn mark_stopped(
+    tx: &Transaction,
+    thread_id: &str,
+    reason: Option<&str>,
+    at: &str,
+) -> Result<()> {
+    let run: Option<String> = tx
+        .query_row(
+            "SELECT run_id FROM (SELECT run_id,ordinal,status,
+                     json_extract(payload_json,'$.startedAt') AS started,
+                     json_extract(payload_json,'$.completedAt') AS completed,
+                     json_extract(payload_json,'$.providerThreadId') AS provider_thread,
+                     json_extract(payload_json,'$.rootNodeId') AS root
+                 FROM orchestration_v2_projection_runs
+                 WHERE thread_id=?1 AND status<>'queued'
+                   AND NOT (status='cancelled' AND json_extract(payload_json,'$.startedAt') IS NULL)
+                 ORDER BY completed IS NULL DESC,completed DESC,ordinal DESC LIMIT 1)
+             WHERE provider_thread IS NOT NULL AND root IS NOT NULL",
+            [thread_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match run {
+        Some(run) => stop_item(tx, thread_id, &run, reason, at, false),
+        None => Ok(()),
+    }
+}
+
+/// Node's `childNeedsStop`: whether a parent's Stop reaches this child at all.
+fn child_needs_stop(tx: &Transaction, parent: &str, child: &str) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_subagents
+                WHERE thread_id=?1 AND child_thread_id=?2 AND origin='app_owned'
+                  AND status IN ('idle','pending','running','waiting'))
+            OR EXISTS(SELECT 1 FROM orchestration_v2_projection_runs
+                WHERE thread_id=?2 AND (status IN ('queued','preparing','starting','running')
+                  OR json_extract(payload_json,'$.delegatedCompletion.delivery') IS NOT NULL))
+            OR EXISTS(SELECT 1 FROM (SELECT run_id,status FROM orchestration_v2_projection_runs
+                    WHERE thread_id=?2 AND status<>'queued' ORDER BY ordinal DESC LIMIT 1) AS latest
+                WHERE latest.status='cancelled' OR (latest.status='failed' AND NOT EXISTS(
+                    SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id=?2
+                      AND json_extract(payload_json,'$.limitRecovery.runId')=latest.run_id
+                      AND json_extract(payload_json,'$.limitRecovery.autoResume')=0)))
+            OR EXISTS(SELECT 1 FROM orchestration_v2_projection_threads AS thread
+                WHERE thread.thread_id=?2
+                  AND (json_extract(payload_json,'$.limitRecovery.autoResume')=1
+                    OR EXISTS(SELECT 1 FROM json_each(thread.payload_json,'$.pullRequests')
+                        WHERE json_extract(value,'$.watch') IS NOT NULL)))
+            OR EXISTS(SELECT 1 FROM orchestration_v2_projection_turn_items
+                WHERE thread_id=?2 AND status IN ('pending','running','waiting')
+                  AND type IN ('command_execution','dynamic_tool','subagent','link_request'))
+            OR EXISTS(SELECT 1 FROM orchestration_v2_projection_subagents WHERE thread_id=?2
+                AND ((origin='app_owned' AND (status IN ('idle','pending','running','waiting')
+                      OR (json_extract(payload_json,'$.runId') IS NOT NULL
+                        AND coalesce(json_extract(payload_json,'$.completionDelivery.state'),'')
+                          NOT IN ('acknowledged','delivered','disposed'))))
+                  OR (origin='provider_native' AND json_extract(payload_json,'$.runId') IS NOT NULL
+                      AND status IN ('idle','pending','running','waiting'))))",
+        [parent, child],
+        |row| row.get(0),
+    )?)
+}
+
+fn stop_item(
+    tx: &Transaction,
+    thread_id: &str,
+    run_id: &str,
+    reason: Option<&str>,
+    at: &str,
+    with_turn: bool,
 ) -> Result<()> {
     use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
     // `encodeURIComponent`, as Node's `IdAllocator` joins id parts.
@@ -693,7 +772,7 @@ pub(super) fn request_interrupt(
     let run: Value = serde_json::from_str(&run)?;
     let node = run["rootNodeId"].as_str().map_or_else(|| format!("node:{run_id}"), str::to_owned);
     let payload = json!({"id":item,"threadId":thread_id,"runId":run_id,"nodeId":node,
-        "providerThreadId":run["providerThreadId"],"providerTurnId":turn,"nativeItemRef":null,
+        "providerThreadId":run["providerThreadId"],"providerTurnId":turn.filter(|_| with_turn),"nativeItemRef":null,
         "parentItemId":null,"ordinal":ordinal,"status":"completed","title":"Interrupt requested",
         "startedAt":at,"completedAt":at,"updatedAt":at,"type":"run_interrupt_request",
         "message":reason.unwrap_or("Stopped by user")});
@@ -710,7 +789,7 @@ pub(super) fn request_interrupt(
 
 /// The completed latest turn of a thread whose delegated tasks still run. Node's Stop reaches it
 /// and ends it as interrupted.
-fn delegating_run(tx: &Transaction, thread_id: &str) -> Result<Option<String>> {
+pub(super) fn delegating_run(tx: &Transaction, thread_id: &str) -> Result<Option<String>> {
     Ok(tx
         .query_row(
             "SELECT run_id FROM (SELECT run_id,status FROM orchestration_v2_projection_runs
@@ -762,7 +841,8 @@ fn hold_stopped_thread(
         .query_map([thread_id], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     for child in children {
-        stop_tree(tx, &child, reason, at, stopped)?;
+        let mark = child_needs_stop(tx, thread_id, &child)?;
+        stop_tree(tx, &child, reason, at, mark, stopped)?;
     }
     Ok(())
 }
@@ -872,6 +952,80 @@ pub(super) fn reorder(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stop_with_nothing_to_interrupt_is_still_recorded() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        crate::migrations::startup::standalone(&dir.join("statev2.sqlite"), |_| Ok(())).unwrap();
+        let _workers = worker::prepare(dir, None).unwrap();
+        let mut db = open(dir).unwrap();
+        let at = now();
+        let tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at,tracked_folders_json)
+            VALUES('project','Project',?1,'[]',?2,?2,'[]')", params![dir.to_str(), at]).unwrap();
+        let selection = json!({"instanceId":"codex","model":"gpt-5","options":[]});
+        // `idle` has a delegate that finished and was delivered; `busy` finished its turn
+        // while its own delegate still runs.
+        for thread in ["idle", "done", "busy"] {
+            projection::create_thread(
+                &tx, thread, "project", "Thread", &selection, "codex", "approval-required",
+                "default", "web", None, None, None, None, &at,
+            )
+            .unwrap();
+            let run = format!("{thread}-run");
+            projection::create_run(
+                &tx, thread, &run, &format!("{thread}-message"), &selection, "codex", "completed",
+                false, None, &at,
+            )
+            .unwrap();
+            tx.execute(
+                "UPDATE orchestration_v2_projection_runs
+                 SET payload_json=json_set(payload_json,'$.providerThreadId','provider','$.completedAt',?2)
+                 WHERE run_id=?1",
+                params![run, at],
+            )
+            .unwrap();
+        }
+        for (task, parent, child, status) in
+            [("a", "idle", "done", "completed"), ("b", "busy", "grandchild", "running")]
+        {
+            tx.execute(
+                "INSERT INTO orchestration_v2_projection_subagents(subagent_id,thread_id,parent_node_id,provider,
+                   child_thread_id,origin,status,updated_at,payload_json)
+                 VALUES(?1,?2,'node','codex',?3,'app_owned',?4,?5,?6)",
+                params![task, parent, child, status, at,
+                    json!({"id":task,"threadId":parent,"parentNodeId":"node","childThreadId":child,
+                        "status":status}).to_string()],
+            )
+            .unwrap();
+        }
+        delegation::stop_child(&tx, "busy", 16, "Stopped by an agent", &at, &mut Vec::new())
+            .unwrap();
+        tx.commit().unwrap();
+
+        assert_eq!(stop_thread(dir, "stop-1", "idle", "Stopped by an agent", || true).unwrap(), None);
+
+        let stops: Vec<(String, bool, String)> = db
+            .prepare(
+                "SELECT item.run_id,json_extract(item.payload_json,'$.providerTurnId') IS NULL,run.status
+                 FROM orchestration_v2_projection_turn_items AS item
+                 JOIN orchestration_v2_projection_runs AS run USING(run_id)
+                 WHERE item.type='run_interrupt_request' ORDER BY item.run_id",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            stops,
+            [
+                ("busy-run".into(), true, "interrupted".into()),
+                ("idle-run".into(), true, "completed".into()),
+            ]
+        );
+    }
 
     #[test]
     fn credential_change_interrupts_only_the_changed_instance() {

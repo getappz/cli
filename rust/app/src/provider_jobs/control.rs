@@ -663,7 +663,7 @@ pub(crate) fn agent_stop_reason(reason: Option<&str>) -> String {
 
 /// Node's `run_interrupt_request` item: the transcript's record of a Stop and why. A run keeps
 /// the first one, as Node's `markStoppedRun` does.
-fn request_interrupt(
+pub(super) fn request_interrupt(
     tx: &Transaction,
     thread_id: &str,
     run_id: &str,

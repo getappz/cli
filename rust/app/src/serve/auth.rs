@@ -721,6 +721,20 @@ impl Authority {
             )
         })
     }
+    /// Whether `cwd` is a project's folder that pulls its default branch by itself.
+    pub(super) fn auto_pull(&self, cwd: &str, settings: &serde_json::Value) -> bool {
+        let Ok(db) = db(&self.path) else {
+            return false;
+        };
+        db.query_row(
+            "SELECT project_id, auto_pull FROM projection_projects WHERE workspace_root=?1 AND deleted_at IS NULL",
+            [cwd],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)),
+        )
+        .is_ok_and(|(project, stored)| {
+            crate::project_scripts::auto_pull(settings, &project, stored == Some(1))
+        })
+    }
     /// The thread's `enableAgentBrowserAccess`; its project's override wins.
     pub(crate) fn agent_browser_access(&self, thread: &str) -> std::result::Result<bool, String> {
         let settings = super::rpc_config::effective_saved_settings(self.dir());

@@ -132,6 +132,7 @@ fn history_page(dir: &Path, id: &str, query: &str) -> std::result::Result<Value,
         _ => None,
     };
     let is_detached = around.is_some();
+    let lineage = history::lineage(&tx, id).map_err(|_| internal)?;
     let (entries, items, cursor, window_start) = if let Some(around) = around {
         around
     } else {
@@ -145,8 +146,15 @@ fn history_page(dir: &Path, id: &str, query: &str) -> std::result::Result<Value,
         let window = if work {
             None
         } else {
-            windowed(&tx, id, &cursor, deferred.then_some(inline_limit), target)
-                .map_err(|_| internal)?
+            windowed(
+                &tx,
+                &lineage,
+                id,
+                &cursor,
+                deferred.then_some(inline_limit),
+                target,
+            )
+            .map_err(|_| internal)?
         };
         // A window already ends at the cursor, and is folded if the page folds.
         let folded = window.is_some();
@@ -209,8 +217,17 @@ fn history_page(dir: &Path, id: &str, query: &str) -> std::result::Result<Value,
         } else {
             entries.truncate(end);
         }
-        let (items, cursor) = page(&tx, &entries, sequence, None, target, false, earlier_turns)
-            .map_err(|_| internal)?;
+        let (items, cursor) = page(
+            &tx,
+            &entries,
+            sequence,
+            None,
+            target,
+            false,
+            earlier_turns,
+            folded.then_some(&lineage),
+        )
+        .map_err(|_| internal)?;
         (entries, items, cursor, window_start)
     };
     let mut page_items = if work {
@@ -219,12 +236,9 @@ fn history_page(dir: &Path, id: &str, query: &str) -> std::result::Result<Value,
         let before = entries
             .first()
             .filter(|_| window_start)
-            .map(|first| history::Bound {
-                ordinal: first.ordinal,
-                id: &first.id,
-                inclusive: false,
-            });
-        required_interrupts(&tx, id, &entries, &items, before.as_ref()).map_err(|_| internal)?
+            .map(|first| first.bound(false));
+        required_interrupts(&tx, &lineage, &entries, &items, before.as_ref())
+            .map_err(|_| internal)?
     };
     page_items.extend(items);
     let items: Vec<_> = page_items
@@ -275,13 +289,13 @@ fn detached_page(
     sequence: u64,
     conversation: bool,
 ) -> Result<Option<Paged>> {
+    let lineage = history::lineage(db, id)?;
     for boundary in detached_boundaries(db, id, cursor, target)? {
         let before = history::Bound {
             ordinal: boundary,
-            id: "",
-            inclusive: false,
+            ..lineage.newest()
         };
-        let window = grown_window(db, id, &before, Some(150), Some(target), false)?;
+        let window = grown_window(db, &lineage, &before, Some(150), Some(target), false)?;
         let (items, next) = page(
             db,
             &window.entries,
@@ -290,6 +304,7 @@ fn detached_page(
             None,
             true,
             window.earlier_turns,
+            Some(&lineage),
         )?;
         if items.iter().any(|row| {
             (!conversation || conversation_item(&row["item"]))
@@ -441,38 +456,36 @@ const WINDOW: usize = 501;
 // A bounded open reads at most 502 rows, so it needs one more than that.
 const OPEN_WINDOW: usize = 503;
 
-/// Reads a history page's rows for a thread with no inherited history; anything else
-/// (forks, unresolvable cursors) goes through the whole index. `inline_limit` is set when the
-/// page folds work, and `target` when it must reach back to an entry.
+/// Reads a history page's rows around its cursor. A cursor that names no visible row goes through
+/// the whole index. `inline_limit` is set when the page folds work, and `target` when it must reach
+/// back to an entry.
 fn windowed(
     db: &Connection,
+    lineage: &history::Lineage,
     id: &str,
     cursor: &Cursor,
     inline_limit: Option<usize>,
     target: Option<&str>,
 ) -> Result<Option<Window>> {
-    if cursor.st != id || !history::is_standalone(db, id)? {
-        return Ok(None);
-    }
-    let bound = if let Some(ordinal) = history::find(db, id, &cursor.si)? {
+    let bound = if let Some(found) =
+        history::find(db, lineage, &cursor.st, &cursor.si, cursor.inclusive)?
+    {
+        found
+    } else if cursor.st == id
+        && let Some(ordinal) = cursor.o.and_then(|value| i64::try_from(value).ok())
+    {
         history::Bound {
             ordinal,
             id: &cursor.si,
-            inclusive: cursor.inclusive,
-        }
-    } else if let Some(ordinal) = cursor.o.and_then(|value| i64::try_from(value).ok()) {
-        history::Bound {
-            ordinal,
-            id: &cursor.si,
-            inclusive: false,
+            ..lineage.newest()
         }
     } else {
         return Ok(None);
     };
     if inline_limit.is_some() || target.is_some() {
-        grown_window(db, id, &bound, inline_limit, target, target.is_some()).map(Some)
+        grown_window(db, lineage, &bound, inline_limit, target, target.is_some()).map(Some)
     } else {
-        tail_window(db, id, &bound, WINDOW).map(Some)
+        tail_window(db, lineage, &bound, WINDOW).map(Some)
     }
 }
 
@@ -481,7 +494,7 @@ fn windowed(
 /// page can reach the start, or with `reach` until the page can reach `target`.
 fn grown_window(
     db: &Connection,
-    id: &str,
+    lineage: &history::Lineage,
     bound: &history::Bound<'_>,
     inline_limit: Option<usize>,
     target: Option<&str>,
@@ -489,29 +502,26 @@ fn grown_window(
 ) -> Result<Window> {
     let mut rows = OPEN_WINDOW;
     loop {
-        let mut entries = history::tail(db, id, bound, rows)?;
+        let mut entries = history::tail(db, lineage, bound, rows)?;
         let more = entries.len() == rows;
-        let start = entries
-            .first()
-            .filter(|_| more)
-            .map(|first| (first.ordinal, first.id.clone()));
-        if inline_limit.is_some()
-            && let Some((low, high)) = history::work_run_extent(db, &entries)?
-            && let (Some(first), Some(last)) = (entries.first(), entries.last())
-        {
-            entries = history::between(db, id, low.min(first.ordinal), high.max(last.ordinal))?;
-        }
-        let end = entries.partition_point(|entry| {
-            (entry.ordinal, entry.id.as_str()) < (bound.ordinal, bound.id)
-                || (bound.inclusive && entry.ordinal == bound.ordinal && entry.id == bound.id)
+        let start = entries.first().filter(|_| more).map(|first| {
+            let (segment, ordinal, id) = first.key();
+            (segment, ordinal, id.to_owned())
         });
+        if inline_limit.is_some()
+            && let Some((low, high)) = run_extent(db, &entries)?
+        {
+            entries = history::between(db, lineage, low, high)?;
+        }
+        let at = (bound.segment, bound.ordinal, bound.id);
+        let end = entries
+            .partition_point(|entry| entry.key() < at || (bound.inclusive && entry.key() == at));
         match inline_limit {
             Some(limit) => entries = fold_history(db, entries, end, limit, target)?,
             None => entries.truncate(end),
         }
-        if let Some((ordinal, first)) = &start {
-            entries
-                .retain(|entry| (entry.ordinal, entry.id.as_str()) >= (*ordinal, first.as_str()));
+        if let Some((segment, ordinal, first)) = &start {
+            entries.retain(|entry| entry.key() >= (*segment, *ordinal, first.as_str()));
         }
         // A page holds at most 500 rows and 20 turns, and the open path reads at most 502. A page
         // with a target instead ends at the turn holding it, and its cursor needs a row before that.
@@ -532,7 +542,7 @@ fn grown_window(
             }
         };
         if !more || enough {
-            let earlier_turns = earlier_turns(db, id, &entries, more)?;
+            let earlier_turns = earlier_turns(db, lineage, &entries, more)?;
             return Ok(Window {
                 entries,
                 earlier_turns,
@@ -543,10 +553,31 @@ fn grown_window(
     }
 }
 
+/// The range that holds `entries` and every row of their runs with work rows, as
+/// `(segment, ordinal)` ends. Only the first and last threads of a window can hold part of a run.
+fn run_extent(
+    db: &Connection,
+    entries: &[history::Entry],
+) -> Result<Option<((usize, i64), (usize, i64))>> {
+    let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
+        return Ok(None);
+    };
+    let (mut low, mut high) = ((first.key().0, first.key().1), (last.key().0, last.key().1));
+    let head = entries.partition_point(|entry| entry.key().0 == low.0);
+    if let Some((from, _)) = history::work_run_extent(db, &entries[..head])? {
+        low.1 = low.1.min(from);
+    }
+    let tail = entries.partition_point(|entry| entry.key().0 < high.0);
+    if let Some((_, to)) = history::work_run_extent(db, &entries[tail..])? {
+        high.1 = high.1.max(to);
+    }
+    Ok(Some((low, high)))
+}
+
 /// Whether rows before a window start a turn, when the window itself starts none.
 fn earlier_turns(
     db: &Connection,
-    id: &str,
+    lineage: &history::Lineage,
     entries: &[history::Entry],
     more: bool,
 ) -> Result<bool> {
@@ -554,27 +585,19 @@ fn earlier_turns(
         return Ok(false);
     };
     Ok(!entries.iter().any(|entry| entry.starts_turn)
-        && history::has_turn_before(
-            db,
-            id,
-            &history::Bound {
-                ordinal: first.ordinal,
-                id: &first.id,
-                inclusive: false,
-            },
-        )?)
+        && history::has_turn_before(db, lineage, &first.bound(false))?)
 }
 
 /// The last `rows` rows before `bound`, and whether anything precedes them.
 fn tail_window(
     db: &Connection,
-    id: &str,
+    lineage: &history::Lineage,
     bound: &history::Bound<'_>,
     rows: usize,
 ) -> Result<Window> {
-    let entries = history::tail(db, id, bound, rows)?;
+    let entries = history::tail(db, lineage, bound, rows)?;
     let more = entries.len() == rows;
-    let earlier_turns = earlier_turns(db, id, &entries, more)?;
+    let earlier_turns = earlier_turns(db, lineage, &entries, more)?;
     Ok(Window {
         entries,
         earlier_turns,
@@ -584,7 +607,7 @@ fn tail_window(
 
 fn required_interrupts(
     db: &Connection,
-    thread: &str,
+    lineage: &history::Lineage,
     entries: &[history::Entry],
     items: &[Value],
     earlier: Option<&history::Bound<'_>>,
@@ -610,17 +633,21 @@ fn required_interrupts(
             pending.remove(&(source, run));
         }
     }
-    let before = match earlier {
-        Some(bound) if !pending.is_empty() => {
+    let mut before = Vec::new();
+    if let Some(bound) = earlier {
+        let sources: BTreeSet<_> = pending.iter().map(|(source, _)| *source).collect();
+        for source in sources {
             let runs: Vec<_> = pending
                 .iter()
-                .filter(|(source, _)| *source == thread)
+                .filter(|(thread, _)| *thread == source)
                 .map(|(_, run)| *run)
                 .collect();
-            history::interrupt_requests(db, thread, &runs, bound)?
+            before.extend(history::interrupt_requests(
+                db, lineage, source, &runs, bound,
+            )?);
         }
-        _ => Vec::new(),
-    };
+        before.sort_by(|a, b| a.key().cmp(&b.key()));
+    }
     before
         .iter()
         .chain(entries)
@@ -648,6 +675,8 @@ fn page(
     target: Option<&str>,
     detached: bool,
     earlier_turns: bool,
+    // Set when `entries` is not the whole index, to number an inherited cursor row.
+    lineage: Option<&history::Lineage>,
 ) -> Result<(Vec<Value>, Option<String>)> {
     let turn_aware = earlier_turns || entries.iter().any(|entry| entry.starts_turn);
     let target_index = target.and_then(|target| {
@@ -700,25 +729,33 @@ fn page(
         rows.truncate(PAGE_ITEMS);
     }
     let start = entries.len() - rows.len();
-    let cursor = (start > 0).then(|| {
+    let cursor = if start > 0 {
         let anchor = &entries[start];
+        let position = match lineage {
+            Some(lineage) if anchor.visibility != "local" => {
+                history::position(db, lineage, anchor)?
+            }
+            _ => start,
+        };
         let cursor = Cursor {
             v: 1,
             seq: sequence,
             st: anchor.source.clone(),
             si: anchor.id.clone(),
             p: if anchor.visibility == "local" {
-                usize::try_from(anchor.ordinal).unwrap_or(start)
+                usize::try_from(anchor.ordinal).unwrap_or(position)
             } else {
-                start
+                position
             },
             o: (anchor.visibility == "local")
                 .then(|| u64::try_from(anchor.ordinal).ok())
                 .flatten(),
             inclusive: false,
         };
-        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&cursor).unwrap())
-    });
+        Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&cursor)?))
+    } else {
+        None
+    };
     rows.reverse();
     for (position, row) in rows.iter_mut().enumerate() {
         row["position"] = json!(position);
@@ -950,32 +987,24 @@ fn read(db: &Connection, id: &str, bounded: bool, deferred: bool) -> Result<Opti
     }
 
     let sequence = sequence(db, id)?;
+    let lineage = history::lineage(db, id)?;
     // A bounded open shows the newest rows, and the cohort reads at most 502 of them.
-    let latest = if bounded && history::is_standalone(db, id)? {
-        let newest = history::Bound {
-            ordinal: i64::MAX,
-            id: "",
-            inclusive: false,
-        };
+    let latest = if bounded {
+        let newest = lineage.newest();
         // Work folds only in a thread with a user turn.
-        Some(if deferred && history::has_turn_before(db, id, &newest)? {
-            grown_window(db, id, &newest, Some(150), None, false)?
-        } else {
-            tail_window(db, id, &newest, OPEN_WINDOW)?
-        })
+        Some(
+            if deferred && history::has_turn_before(db, &lineage, &newest)? {
+                grown_window(db, &lineage, &newest, Some(150), None, false)?
+            } else {
+                tail_window(db, &lineage, &newest, OPEN_WINDOW)?
+            },
+        )
     } else {
         None
     };
     let (entries, earlier_turns) = match latest {
         Some(window) => (window.entries, window.earlier_turns),
-        None => {
-            let mut entries = history::visible(db, id)?;
-            if bounded && deferred && entries.iter().any(|entry| entry.starts_turn) {
-                let end = entries.len();
-                entries = fold_history(db, entries, end, 150, None)?;
-            }
-            (entries, false)
-        }
+        None => (history::visible(db, id)?, false),
     };
     let cohort = bounded
         .then(|| cohort::Cohort::load(db, id, &entries))
@@ -1077,6 +1106,7 @@ fn read(db: &Connection, id: &str, bounded: bool, deferred: bool) -> Result<Opti
             None,
             false,
             earlier_turns,
+            Some(&lineage),
         )?;
         let mut items: Vec<_> = window
             .iter()

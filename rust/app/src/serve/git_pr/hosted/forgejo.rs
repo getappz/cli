@@ -91,6 +91,13 @@ fn listed(get: &Get, path: &str) -> Result<Vec<Value>, String> {
     }
 }
 
+/// Whether `items` repeats the page before it: a server that ignores `page=` answers every page
+/// alike, so this ends its list.
+fn repeats(items: &[Value], last: &mut Vec<Option<u64>>) -> bool {
+    let numbers = items.iter().map(|pr| pr["number"].as_u64()).collect();
+    !items.is_empty() && std::mem::replace(last, numbers) == *last
+}
+
 /// The list is sorted newest update first, so after one full read everything that changed since
 /// sits ahead of the first pull request older than `newest`.
 fn read_all(
@@ -113,6 +120,7 @@ fn read_all(
         &mut anew
     };
     let mut newest = since;
+    let mut last = Vec::new();
     for page in 1.. {
         let items = match first.take() {
             Some(items) => items,
@@ -124,6 +132,9 @@ fn read_all(
                 ),
             )?,
         };
+        if repeats(&items, &mut last) {
+            break;
+        }
         let times: Vec<i64> = items.iter().filter_map(updated).collect();
         // Later pages can hold newer updates than a first page read before them, and a mark past
         // the first page's would skip the updates that pushed them down.
@@ -165,6 +176,7 @@ pub(super) fn pulls(
         let wanted = if open { "open" } else { "all" };
         let mut found = Vec::new();
         let mut page = 1;
+        let mut last = Vec::new();
         while found.len() < PAGE {
             let items = listed(
                 get,
@@ -184,7 +196,7 @@ pub(super) fn pulls(
                 }
                 break;
             }
-            if items.is_empty() {
+            if items.is_empty() || repeats(&items, &mut last) {
                 break;
             }
             found.extend(items.iter().filter_map(|pr| row(pr, branch, open)));
@@ -265,6 +277,25 @@ mod tests {
         assert_eq!(found[1]["isDraft"], true);
         assert_eq!(found[1]["isCrossRepository"], false);
         assert_eq!(asked.borrow().len(), 3);
+    }
+
+    #[test]
+    fn a_server_that_ignores_page_is_not_asked_forever() {
+        // Filtering on `head=`, then not.
+        for (other, requests, matches) in [("topic", 2, 2), ("other", 3, 1)] {
+            let asked = RefCell::new(0);
+            let get = |path: &str| {
+                *asked.borrow_mut() += 1;
+                assert!(*asked.borrow() < 10, "still paging at {path}");
+                Ok(Some(if path.ends_with("/pulls/1") {
+                    pull(1, "topic")
+                } else {
+                    json!([pull(1, "topic"), pull(2, other)])
+                }))
+            };
+            let found = pulls(&get, &Cache::default(), "h", "o/r", "topic", false).unwrap();
+            assert_eq!((*asked.borrow(), found.len()), (requests, matches));
+        }
     }
 
     #[test]

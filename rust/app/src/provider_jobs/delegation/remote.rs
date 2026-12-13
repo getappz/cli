@@ -1,0 +1,616 @@
+//! Node's `RemoteDelegation`: a task whose child runs as a thread in a linked environment. The
+//! parent keeps the task row, and a follower waits there and records the result here.
+
+use super::super::thread_handoff;
+use super::*;
+use std::collections::HashSet;
+use std::sync::{LazyLock, Mutex};
+
+/// Remote tasks with a follower (`wait:`) or a stopper (`stop:`) running.
+static FOLLOWING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+const WAIT_MS: u64 = 20_000;
+const NO_REPLY: &str = "(The thread in the linked environment ended without a reply.)";
+
+/// What `delegate_task` was asked for, already checked by the caller.
+pub(super) struct Request<'a> {
+    pub(super) target: &'a Value,
+    pub(super) task_id: &'a str,
+    pub(super) suffix: &'a str,
+    pub(super) key: &'a str,
+    pub(super) task: &'a str,
+    pub(super) title: Option<&'a str>,
+    pub(super) waiting: bool,
+    pub(super) runtime: Option<&'a str>,
+    pub(super) interaction: Option<&'a str>,
+}
+
+fn local_id(dir: &Path) -> Outcome<String> {
+    Ok(fs::read_to_string(dir.join("environment-id"))
+        .map_err(broken)?
+        .trim()
+        .to_owned())
+}
+
+/// A forwarded call's refusal, with the code the linked environment gave it.
+fn refusal(error: String) -> Failure {
+    let value: Value = serde_json::from_str(&error).unwrap_or(Value::Null);
+    let code = crate::mcp_server::forward::code(value["code"].as_str().unwrap_or_default());
+    (code, value["message"].as_str().map_or(error, str::to_owned))
+}
+
+/// Starts the task's thread in the linked environment and records the task here.
+pub(super) fn delegate(
+    dir: &Path,
+    principal: &McpPrincipal,
+    thread: &str,
+    environment: &str,
+    request: Request,
+) -> Outcome<()> {
+    let db = open(dir).map_err(broken)?;
+    let Caller {
+        record,
+        run,
+        run_record,
+        ..
+    } = caller(&db, &principal.session_id, thread).map_err(|(code, message)| match code {
+        "parent_not_active" => (
+            code,
+            "Delegated tasks require an active run owned by this MCP provider session.".into(),
+        ),
+        _ => (code, message),
+    })?;
+    let target = request.target;
+    let inherited = &record["modelSelection"];
+    let forward = |tool: &str, args: &Value| {
+        crate::mcp_server::forward::call(dir, principal, tool, environment, args).map_err(refusal)
+    };
+    let instance = match target["driverKind"].as_str() {
+        None => target["providerInstanceId"]
+            .as_str()
+            .unwrap_or_else(|| text_of(inherited, "instanceId"))
+            .to_owned(),
+        Some(driver) => {
+            let there = forward("orchestrator_capabilities", &json!({}))?;
+            let providers = there["providers"].as_array().cloned().unwrap_or_default();
+            if let Some(named) = target["providerInstanceId"].as_str() {
+                if let Some(other) = providers
+                    .iter()
+                    .find(|p| p["providerInstanceId"] == named && p["driverKind"] != driver)
+                {
+                    return Err(invalid(format!(
+                        "Provider instance {named} there uses driver {}, not {driver}.",
+                        text_of(other, "driverKind")
+                    )));
+                }
+                named.to_owned()
+            } else {
+                let able = |p: &&Value| p["driverKind"] == driver && p["canRunChildTask"] == true;
+                providers
+                    .iter()
+                    .filter(able)
+                    .find(|p| p["providerInstanceId"] == inherited["instanceId"])
+                    .or_else(|| providers.iter().find(able))
+                    .map(|p| text_of(p, "providerInstanceId").to_owned())
+                    .ok_or_else(|| {
+                        ("provider_unavailable", format!("No instance of driver {driver} there can run a child task. orchestrator_capabilities with this environmentId lists its providers."))
+                    })?
+            }
+        }
+    };
+    let same_instance = inherited["instanceId"] == instance.as_str();
+    let model = target["model"]
+        .as_str()
+        .or_else(|| inherited["model"].as_str().filter(|_| same_instance))
+        .ok_or_else(|| {
+            (
+                "target_required",
+                "Pass target.model from orchestrator_capabilities with this environmentId.".into(),
+            )
+        })?;
+    let mut selection = json!({"instanceId":instance,"model":model});
+    if !target["options"].is_null() {
+        selection["options"] = target["options"].clone();
+    } else if same_instance && inherited["model"] == model && !inherited["options"].is_null() {
+        // Only full access may pick an agent's own mode there.
+        let full = record["runtimeMode"] == "full-access"
+            && db
+                .query_row(
+                    "SELECT access='full-access' FROM peer_environment_links WHERE environment_id=?1",
+                    [environment],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap_or(false);
+        selection["options"] = if full {
+            inherited["options"].clone()
+        } else {
+            let provider = create_threads::snapshot(dir)
+                .into_iter()
+                .find(|p| p["instanceId"] == instance.as_str())
+                .unwrap_or(Value::Null);
+            create_threads::without_agent_mode_picks(&provider, &inherited["options"])
+        };
+    }
+    let project = match target["projectId"].as_str() {
+        Some(project) => project.to_owned(),
+        None => remote_project(dir, &db, &record, environment)?,
+    };
+    let title = request.title.unwrap_or_else(|| text_of(&record, "title"));
+    let mut args = json!({"projectId":project,"title":title,"modelSelection":selection,
+        "message":request.task,"clientRequestId":format!("delegate:{thread}:{}", request.key),
+        "delegatedFrom":{"environmentId":local_id(dir)?,"threadId":thread,"title":record["title"]}});
+    if let Some(runtime) = request.runtime {
+        args["runtimeMode"] = runtime.into();
+    }
+    if let Some(interaction) = request.interaction {
+        args["interactionMode"] = interaction.into();
+    }
+    let launched = forward("t3_thread_launch", &args)?;
+    let label: String = db
+        .query_row(
+            "SELECT label FROM peer_environment_links WHERE environment_id=?1",
+            [environment],
+            |row| row.get(0),
+        )
+        .unwrap_or_else(|_| environment.to_owned());
+    let mut remote = json!({"environmentId":environment,"threadId":launched["threadId"],"label":label,"title":title});
+    if launched["runId"].is_string() {
+        remote["runId"] = launched["runId"].clone();
+    }
+    drop(db);
+    let recorded = record_task(
+        dir,
+        thread,
+        &record,
+        &run,
+        &run_record,
+        &request,
+        &launched["modelSelection"],
+        &remote,
+    );
+    if let Err(error) = recorded {
+        // Nothing here follows a thread no task was recorded for, so stop it there.
+        let _ = stop_there(dir, &record, &remote, "stop", None);
+        eprintln!("remote delegation was not recorded: {error}");
+        return Err((
+            "orchestration_error",
+            "Unable to record the delegated task.".into(),
+        ));
+    }
+    publish_projection(thread);
+    follow_open(dir).map_err(broken)
+}
+
+/// The project there with this thread's repository.
+fn remote_project(
+    dir: &Path,
+    db: &Connection,
+    record: &Value,
+    environment: &str,
+) -> Outcome<String> {
+    let key = thread_handoff::repository(db, record).ok_or((
+        "target_required",
+        "Pass target.projectId: this thread's project has no repository to match there.".to_owned(),
+    ))?;
+    let found = thread_handoff::inspect(dir, record, Some(&key), environment)?;
+    if let Some(project) = found["projectId"].as_str() {
+        return Ok(project.to_owned());
+    }
+    Err(invalid(match found["projectChoices"].as_array() {
+        Some(several) => format!(
+            "Several projects there have this repository: {}. Pass target.projectId.",
+            several
+                .iter()
+                .map(|p| format!("{} ({})", text_of(p, "title"), text_of(p, "id")))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        None => format!(
+            "No project there has this repository ({key}). Pass target.projectId; t3_project_list with this environmentId lists them. To bring the repository there, use t3_project_clone and then t3_project_create with this environmentId."
+        ),
+    }))
+}
+
+/// Node's `delegated_task.remote.request`: the task's rows on the parent.
+#[allow(clippy::too_many_arguments)]
+fn record_task(
+    dir: &Path,
+    thread: &str,
+    record: &Value,
+    run: &str,
+    run_record: &Value,
+    request: &Request,
+    selection: &Value,
+    remote: &Value,
+) -> Result<()> {
+    let at = now();
+    let task_id = request.task_id;
+    let mut db = open(dir)?;
+    transact(&mut db, |tx| {
+        let root = &run_record["rootNodeId"];
+        save_node(
+            tx,
+            &json!({"id":task_id,"threadId":thread,"runId":run,"parentNodeId":root,"rootNodeId":root,
+            "kind":"subagent","status":"running","countsForRun":false,"providerThreadId":null,"providerTurnId":null,
+            "nativeItemRef":null,"runtimeRequestId":null,"checkpointScopeId":null,"startedAt":at,"completedAt":null}),
+            &at,
+        )?;
+        save_task(
+            tx,
+            &json!({"id":task_id,"threadId":thread,"runId":run,"parentNodeId":root,"origin":"app_owned",
+            "createdBy":"agent","driver":"remote","providerInstanceId":selection["instanceId"],"providerThreadId":null,
+            "childThreadId":null,"remoteChild":remote,"nativeTaskRef":null,"prompt":request.task,"title":request.title,
+            "model":selection["model"],"modelSelection":selection,
+            "completionWake":if request.waiting { "settled_only" } else { "always" },
+            "status":"running","result":null,"startedAt":at,"completedAt":null,"updatedAt":at}),
+            &at,
+        )?;
+        let ordinal: i64 = tx.query_row(
+            "SELECT count(*) FROM orchestration_v2_projection_subagents WHERE thread_id=?1",
+            [thread],
+            |row| row.get(0),
+        )?;
+        let item_ordinal: i64 = tx.query_row(
+            "SELECT coalesce(max(ordinal),0)+1 FROM orchestration_v2_projection_turn_items WHERE thread_id=?1",
+            [thread],
+            |row| row.get(0),
+        )?;
+        let title = child_title(
+            text_of(record, "title"),
+            request.title,
+            request.task,
+            ordinal,
+        );
+        save_item(
+            tx,
+            &json!({"id":format!("turn-item:delegated-task:{}", request.suffix),"threadId":thread,"runId":run,
+            "nodeId":task_id,"providerThreadId":run_record["providerThreadId"],"providerTurnId":null,
+            "nativeItemRef":null,"parentItemId":null,"ordinal":item_ordinal,"status":"running",
+            "title":request.title.unwrap_or(&title),"startedAt":at,"completedAt":null,"updatedAt":at,
+            "type":"subagent","subagentId":task_id,"origin":"app_owned","driver":"remote",
+            "providerInstanceId":selection["instanceId"],"childThreadId":null,"remoteChild":remote,
+            "prompt":request.task,"result":null}),
+            &at,
+        )
+    })
+}
+
+/// Starts a follower for each open remote task, and a stopper for each one ended here first.
+pub(super) fn follow_open(dir: &Path) -> Result<()> {
+    let db = open(dir)?;
+    for task in rows(
+        &db,
+        "SELECT payload_json FROM orchestration_v2_projection_subagents WHERE rowid IN (
+             SELECT rowid FROM orchestration_v2_projection_subagents
+             WHERE status IN ('idle','pending','running','waiting'))
+           AND origin='app_owned' AND child_thread_id IS NULL
+           AND json_type(payload_json,'$.remoteChild')='object'",
+        [],
+    )? {
+        let parent = text_of(&task, "threadId").to_owned();
+        let id = text_of(&task, "id").to_owned();
+        let stopping = task["pendingStop"].is_object();
+        let key = format!("{}:{id}", if stopping { "stop" } else { "wait" });
+        if !FOLLOWING.lock().unwrap().insert(key.clone()) {
+            continue;
+        }
+        let dir = dir.to_owned();
+        std::thread::spawn(move || {
+            let mut wait = Duration::from_secs(1);
+            // Anything but a final answer is retried: the other machine asleep, a dropped route.
+            loop {
+                let step = if stopping {
+                    stop_pending(&dir, &parent, &id)
+                } else {
+                    follow_once(&dir, &parent, &id)
+                };
+                match step {
+                    Ok(true) => break,
+                    Ok(false) => wait = Duration::from_secs(1),
+                    Err(error) => {
+                        eprintln!("following delegated task {id}: {error}");
+                        std::thread::sleep(wait);
+                        wait = (wait * 2).min(Duration::from_secs(60));
+                    }
+                }
+            }
+            FOLLOWING.lock().unwrap().remove(&key);
+        });
+    }
+    Ok(())
+}
+
+/// The parent's record and the task, while the task is still open.
+fn open_task(dir: &Path, parent: &str, id: &str) -> Result<Option<(Value, Value)>> {
+    let db = open(dir)?;
+    let task = task_record(&db, parent, id)?.filter(|task| !terminal(text_of(task, "status")));
+    Ok(match (thread_record(&db, parent)?, task) {
+        (Some(thread), Some(task)) => Some((thread, task)),
+        _ => None,
+    })
+}
+
+/// Refusals that following again cannot change.
+fn is_final(dir: &Path, code: &str, environment: &str) -> Result<bool> {
+    if matches!(
+        code,
+        "capability_denied" | "thread_not_found" | "run_not_found"
+    ) {
+        return Ok(true);
+    }
+    Ok(code == "invalid_request"
+        && !open(dir)?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM peer_environment_links WHERE environment_id=?1)",
+            [environment],
+            |row| row.get::<_, bool>(0),
+        )?)
+}
+
+/// One wait on the task's thread there; true once there is nothing left to follow.
+fn follow_once(dir: &Path, parent: &str, id: &str) -> Result<bool> {
+    let Some((thread, task)) = open_task(dir, parent, id)? else {
+        return Ok(true);
+    };
+    if task["pendingStop"].is_object() {
+        return Ok(true);
+    }
+    let remote = &task["remoteChild"];
+    let environment = text_of(remote, "environmentId");
+    let waited = (|| {
+        let mut args = json!({"threadId":remote["threadId"],"timeoutMs":WAIT_MS,
+            "untilDelegatedWorkSettled":true});
+        if remote["runId"].is_string() {
+            args["runId"] = remote["runId"].clone();
+        }
+        let waited = thread_handoff::ask(dir, &thread, environment, "t3_thread_wait", args)?;
+        if waited["timedOut"] == true {
+            return Ok(None);
+        }
+        let result = if waited["resultRun"].is_object() {
+            &waited["resultRun"]
+        } else {
+            &waited
+        };
+        let run = result["runId"].as_str().map(str::to_owned);
+        let status = result["status"].as_str().unwrap_or_default().to_owned();
+        if run.is_some() && !terminal(&status) {
+            std::thread::sleep(Duration::from_secs(1));
+            return Ok(None);
+        }
+        let reply = last_reply(dir, &thread, remote, run.as_deref(), status == "failed")?;
+        let (status, text) = match (run, reply) {
+            (None, None) => (
+                "failed",
+                "The thread in the linked environment has no run to follow.".to_owned(),
+            ),
+            (None, Some(text)) => ("completed", text),
+            (Some(_), reply) => (
+                match status.as_str() {
+                    "completed" => "completed",
+                    "failed" => "failed",
+                    "interrupted" => "interrupted",
+                    _ => "cancelled",
+                },
+                reply.unwrap_or_else(|| NO_REPLY.to_owned()),
+            ),
+        };
+        Ok(Some((status, text)))
+    })();
+    match waited {
+        Ok(None) => Ok(false),
+        Ok(Some((status, text))) => {
+            complete(dir, parent, id, status, &text, false)?;
+            Ok(true)
+        }
+        Err((code, message)) if is_final(dir, code, environment)? => {
+            complete(dir, parent, id, "failed", &message, false)?;
+            Ok(true)
+        }
+        Err((_, message)) => Err(message.into()),
+    }
+}
+
+/// The last reply `run` gave there, read whole however long it is. A failed run prefers its error.
+fn last_reply(
+    dir: &Path,
+    thread: &Value,
+    remote: &Value,
+    run: Option<&str>,
+    failed: bool,
+) -> std::result::Result<Option<String>, Failure> {
+    let environment = text_of(remote, "environmentId");
+    let read = |mut args: Value| {
+        args["threadId"] = remote["threadId"].clone();
+        args["maxCharsPerItem"] = 20_000.into();
+        thread_handoff::ask(dir, thread, environment, "t3_thread_read", args)
+    };
+    let (mut reply, mut error) = (None, None);
+    let mut after = 0;
+    loop {
+        let page = read(json!({"view":if failed { "activity" } else { "messages" },
+            "limit":100,"afterPosition":after}))?;
+        for item in page["items"].as_array().into_iter().flatten() {
+            if run.is_some_and(|run| item["runId"] != run) {
+                continue;
+            }
+            match item["type"].as_str() {
+                Some("assistant_message") => reply = Some(item.clone()),
+                Some("error") if failed => error = Some(item.clone()),
+                _ => {}
+            }
+        }
+        match page["nextPosition"].as_u64() {
+            Some(next) if page["hasMore"] == true && next > after => after = next,
+            _ => break,
+        }
+    }
+    let Some(item) = error.or(reply) else {
+        return Ok(None);
+    };
+    let mut text = text_of(&item, "text").to_owned();
+    let mut offset = item["nextTextOffset"]
+        .as_u64()
+        .filter(|_| item["textTruncated"] == true);
+    while let Some(at) = offset {
+        let page = read(json!({"itemId":item["itemId"],"textOffset":at}))?;
+        let part = &page["items"][0];
+        text.push_str(text_of(part, "text"));
+        offset = part["nextTextOffset"]
+            .as_u64()
+            .filter(|next| part["textTruncated"] == true && *next > at);
+    }
+    Ok(Some(text))
+}
+
+fn stop_there(
+    dir: &Path,
+    thread: &Value,
+    remote: &Value,
+    key: &str,
+    reason: Option<&str>,
+) -> std::result::Result<Value, Failure> {
+    let mut args = json!({"threadId":remote["threadId"],"stop":true,
+        "clientRequestId":format!("{key}:{}", text_of(remote, "threadId"))});
+    if let Some(reason) = reason {
+        args["reason"] = reason.into();
+    }
+    thread_handoff::ask(
+        dir,
+        thread,
+        text_of(remote, "environmentId"),
+        "t3_thread_interrupt",
+        args,
+    )
+}
+
+/// Stops the thread there of a task ended here, then records how it ended. A link that cannot be
+/// used again ends it too, saying it may still run there.
+pub(super) fn stop_pending(dir: &Path, parent: &str, id: &str) -> Result<bool> {
+    let Some((thread, task)) = open_task(dir, parent, id)? else {
+        return Ok(true);
+    };
+    let pending = &task["pendingStop"];
+    if !pending.is_object() {
+        return Ok(true);
+    }
+    let remote = &task["remoteChild"];
+    let status = pending["status"].as_str().unwrap_or("cancelled");
+    let result = text_of(pending, "result");
+    let key = format!("stop:{id}");
+    match stop_there(dir, &thread, remote, &key, pending["reason"].as_str()) {
+        Ok(_) => complete(dir, parent, id, status, result, true)?,
+        Err((code, message)) if is_final(dir, code, text_of(remote, "environmentId"))? => {
+            let label = text_of(remote, "label");
+            let result = format!(
+                "{result} It could not be stopped in {label} and may still run there: {message}"
+            );
+            complete(dir, parent, id, status, &result, false)?;
+        }
+        Err((_, message)) => return Err(message.into()),
+    }
+    Ok(true)
+}
+
+/// Completes the task here with how its thread there ended. The first result stands.
+fn complete(
+    dir: &Path,
+    parent: &str,
+    id: &str,
+    status: &str,
+    result: &str,
+    stopped: bool,
+) -> Result<()> {
+    let at = now();
+    let mut db = open(dir)?;
+    transact(&mut db, |tx| {
+        let Some(mut task) =
+            task_record(tx, parent, id)?.filter(|task| !terminal(text_of(task, "status")))
+        else {
+            return Ok(());
+        };
+        let record = thread_record(tx, parent)?.ok_or("The parent thread is gone")?;
+        task["status"] = status.into();
+        task["result"] = result.into();
+        task["completedAt"] = at.clone().into();
+        task["updatedAt"] = at.clone().into();
+        task["remoteChild"]["stoppedThere"] = stopped.into();
+        if let Some(fields) = task.as_object_mut() {
+            fields.remove("pendingStop");
+        }
+        let delivered = matches!(
+            task["completionDelivery"]["state"].as_str(),
+            Some("acknowledged" | "delivered" | "disposed")
+        );
+        if !delivered {
+            let gone = !record["archivedAt"].is_null() || !record["deletedAt"].is_null();
+            let state = if gone { "disposed" } else { "pending" };
+            task["completionDelivery"] = json!({"state":state,"observedByRunId":null});
+        }
+        save_task(tx, &task, &at)?;
+        finish_rows(tx, &task, &at)
+    })?;
+    publish_projection(parent);
+    worker::notify();
+    worker::notify_settled();
+    Ok(())
+}
+
+/// Marks a task ended here before its thread there; its stopper sends the stop.
+pub(super) fn end_here(
+    tx: &Transaction,
+    task: &mut Value,
+    status: &str,
+    reason: Option<&str>,
+    at: &str,
+) -> Result<()> {
+    let result = match (status, reason) {
+        ("cancelled", Some(reason)) => format!("Cancelled: {reason}"),
+        _ => "Cancelled.".to_owned(),
+    };
+    task["pendingStop"] = json!({"status":status,"result":result,"reason":reason});
+    task["updatedAt"] = at.into();
+    save_task(tx, task, at)
+}
+
+/// A Stop on `thread` also stops the tasks it has running in linked environments.
+pub(in crate::provider_jobs) fn stop_all(tx: &Transaction, thread: &str, at: &str) -> Result<()> {
+    for mut task in rows(
+        tx,
+        "SELECT payload_json FROM orchestration_v2_projection_subagents WHERE thread_id=?1
+         AND origin='app_owned' AND child_thread_id IS NULL
+         AND status IN ('idle','pending','running','waiting')
+         AND json_type(payload_json,'$.remoteChild')='object'",
+        [thread],
+    )? {
+        end_here(tx, &mut task, "interrupted", None, at)?;
+    }
+    Ok(())
+}
+
+/// Node's `readRemoteTask`, from the row here: the follower records the result.
+pub(super) fn read(task: &Value, timed_out: bool) -> Value {
+    let remote = &task["remoteChild"];
+    let done = terminal(text_of(task, "status"));
+    let status = if done {
+        text_of(task, "status")
+    } else {
+        "running"
+    };
+    let title = text_of(remote, "title").replace(['[', ']', '\\', '\r', '\n'], " ");
+    let mut result = json!({"taskId":task["id"],"childThreadId":null,"remoteChild":remote,
+        "link":format!("[{}](t3-thread://v2/{}/{})", title.split_whitespace().collect::<Vec<_>>().join(" "),
+            text_of(remote, "environmentId"), text_of(remote, "threadId")),
+        "childRunId":null,"childNodeId":task["id"],"status":status,
+        "workState":if done { "result_available" } else { "working" },"hasPendingChildRuns":false,
+        "providerInstanceId":task["providerInstanceId"],"model":task["model"],"executedModel":null,
+        "options":task["modelSelection"].get("options").cloned().unwrap_or_else(|| json!([])),
+        "summary":task["result"],"resultContextTransferId":null,"latestTerminalRunId":null,
+        "latestTerminalStatus":if done { Value::from(status) } else { Value::Null },
+        "latestTerminalSummary":if done { task["result"].clone() } else { Value::Null },
+        "latestTerminalResultContextTransferId":null,"hasPendingQuestion":false,"pendingApproval":null,
+        "waitTimedOut":timed_out});
+    if !done && task["completionDelivery"]["state"] != "disposed" {
+        result["next"] = NEXT.into();
+    }
+    result
+}

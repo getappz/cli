@@ -218,6 +218,19 @@ async function cases({ agent, db, state }) {
     .all(row(taskId(held)).childThreadId)
     .map((item) => ({ ...item }));
   seen.cancelFinished = outcome(await agent.call("task_cancel", { taskId: taskId(started) }));
+  // A Stop on a thread with nothing running is still recorded, on its last run.
+  const idle = row(taskId(started)).childThreadId;
+  seen.idleStop = outcome(await agent.call("t3_thread_interrupt", { threadId: idle, stop: true }));
+  seen.idleStopRecords = db
+    .prepare(
+      `SELECT run.status AS run,json_extract(item.payload_json,'$.message') AS message,
+              json_extract(item.payload_json,'$.providerTurnId') AS turn
+         FROM orchestration_v2_projection_turn_items AS item
+         JOIN orchestration_v2_projection_runs AS run USING(run_id)
+        WHERE item.thread_id=? AND item.type='run_interrupt_request'`,
+    )
+    .all(idle)
+    .map((item) => ({ ...item }));
   seen.unknown = Boolean((await agent.call("task_status", { taskId: "node:absent" })).isError);
   seen.broader = outcome(
     await agent.call("delegate_task", { task: "x", runtimeMode: "full-access" }),

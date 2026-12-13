@@ -11,6 +11,8 @@ use std::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(600);
+/// How every error from a command that started begins.
+pub(crate) const FAILED: &str = "The project's worktree layout command failed";
 const OUTPUT_LIMIT: u64 = 1_000_000;
 // One at a time per project: the commands share the project folder, and its workspace files.
 static TURNS: Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
@@ -122,7 +124,7 @@ pub(crate) fn run(
         .env("T3_WORKTREE_BRANCH", folder.branch)
         .env("T3_WORKTREE_BASE", folder.base_branch)
         .env("T3_WORKTREE_REPOSITORIES", repositories.join("\n"));
-    let failed = |why: String| format!("The project's worktree layout command failed: {why}");
+    let failed = |why: String| format!("{FAILED}: {why}");
     let output = crate::serve::desktop_providers::capture(&mut command, TIMEOUT, OUTPUT_LIMIT)
         .map_err(|error| failed(error.to_string()))?;
     if !output.ok {

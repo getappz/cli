@@ -1,4 +1,4 @@
-//! Node's `issue/IssueService.ts` for GitHub, GitLab, Azure DevOps, Linear and Jira: which repositories and
+//! Node's `issue/IssueService.ts` for GitHub, GitLab, Azure DevOps, Forgejo, GitCafe, TanStack Source, Linear and Jira: which repositories and
 //! teams a project's issues come from, which project reads a given issue, and the reads on it.
 use crate::forge_urls::{self, Forge};
 use rusqlite::{Connection, OptionalExtension};
@@ -7,8 +7,10 @@ use standalone::Standalone;
 use std::collections::HashMap;
 use std::path::Path;
 
-mod details;
 pub(crate) mod azure;
+mod details;
+pub(crate) mod forgejo;
+pub(crate) mod gitcafe;
 pub(crate) mod gitlab;
 pub(crate) mod jira;
 pub(crate) mod linear;
@@ -16,6 +18,7 @@ mod list;
 pub(crate) mod mcp;
 pub(crate) mod rpc;
 pub(crate) mod standalone;
+pub(crate) mod tanstack;
 mod templates;
 pub(crate) mod trackers;
 
@@ -78,6 +81,7 @@ fn valid_number(key: &str) -> Option<u64> {
 
 fn binding(remote: &str) -> Option<Binding> {
     let parsed = forge_urls::parse_remote(remote)?;
+    let mut host = parsed.host.clone();
     let (tracker, scope) = match parsed.forge? {
         Forge::GitHub => {
             let (_, repository) = super::pull_requests::parse_github_remote(remote)?;
@@ -86,11 +90,20 @@ fn binding(remote: &str) -> Option<Binding> {
         // GitLab nests projects in groups, so the whole path names one.
         Forge::GitLab if parsed.path.contains('/') => (gitlab::TRACKER, parsed.path),
         Forge::Azure => (azure::TRACKER, azure::scope_of(&parsed.path)?),
+        // The server's HTTP port is part of which instance it is.
+        Forge::Forgejo if parsed.path.contains('/') => {
+            host = parsed.change_request_host();
+            (forgejo::TRACKER, parsed.path)
+        }
+        Forge::GitCafe if parsed.path.contains('/') => (gitcafe::TRACKER, parsed.path),
+        Forge::TanStack if crate::serve::desktop_providers::tanstack_source_enabled() => {
+            (tanstack::TRACKER, tanstack::repository_path(&parsed.path)?)
+        }
         _ => return None,
     };
     Some(Binding {
         tracker,
-        host: parsed.host,
+        host,
         scope,
         account: None,
     })
@@ -178,6 +191,9 @@ fn parse_issue_url(value: &str) -> Option<(&'static str, String, String, u64)> {
     if let Some((host, scope, number)) = azure::parse_url(value) {
         return Some((azure::TRACKER, host, scope, number));
     }
+    if let Some((host, scope, number)) = tanstack::parse_url(value) {
+        return Some((tanstack::TRACKER, host, scope, number));
+    }
     let url = url::Url::parse(value.trim()).ok()?;
     if !matches!(url.scheme(), "http" | "https") {
         return None;
@@ -201,8 +217,10 @@ fn resolve_url(
     projects: &[(String, Vec<Binding>)],
     preferred: &str,
 ) -> Result<Target, Refusal> {
-    let (tracker, host, scope, number) =
-        parse_issue_url(url).ok_or_else(|| operation("This is not a recognised issue URL."))?;
+    let (tracker, host, scope, number) = forgejo::claim(url, projects)
+        .map(|(host, scope, number)| (forgejo::TRACKER, host, scope, number))
+        .or_else(|| parse_issue_url(url))
+        .ok_or_else(|| operation("This is not a recognised issue URL."))?;
     let pick = |matches: &dyn Fn(&Binding) -> bool| {
         let found = |(_, bindings): &&(String, Vec<Binding>)| {
             bindings.iter().any(|b| b.tracker == tracker && matches(b))
@@ -263,6 +281,39 @@ fn workspace_root(dir: &Path, project: &str) -> std::path::PathBuf {
         .ok()
     });
     root.map_or_else(|| dir.to_path_buf(), Into::into)
+}
+
+/// An issue as a trigger or a listing gave it, read through the project binding it came from.
+pub(crate) fn target_of(db: &Connection, issue: &Value) -> Result<Target, Refusal> {
+    let text = |key: &str| issue[key].as_str().map(str::trim).unwrap_or_default();
+    let project = text("projectId");
+    let bindings = bindings_of(db, project)
+        .map_err(|_| operation("Could not read this environment's projects."))?;
+    let binding = given(bindings, issue).ok_or_else(|| {
+        (
+            "IssueProjectNotFoundError",
+            format!("Project {project} was not found or has no issue tracker."),
+        )
+    })?;
+    Ok(Target {
+        tracker: binding.tracker,
+        project_id: project.to_owned(),
+        host: binding.host,
+        scope: binding.scope,
+        key: text("key").to_owned(),
+        url: None,
+        account: binding.account,
+    })
+}
+
+/// The binding a trigger's or listing's issue was read through, which may not be the default.
+fn given(bindings: Vec<Binding>, issue: &Value) -> Option<Binding> {
+    let text = |key: &str| issue[key].as_str().map(str::trim).unwrap_or_default();
+    bindings.into_iter().find(|b| {
+        b.tracker == text("tracker")
+            && b.host.eq_ignore_ascii_case(text("host"))
+            && b.scope.eq_ignore_ascii_case(text("scope"))
+    })
 }
 
 /// The one a key's team prefix names, else the project's default.
@@ -343,7 +394,28 @@ pub(crate) fn read_metadata(dir: &Path, target: &Target) -> Result<Metadata, Ref
     } else if target.tracker == azure::TRACKER {
         let api = azure::api(&workspace_root(dir, &target.project_id));
         let input = serde_json::json!({"key":target.key});
-        Some(azure::run("detail", &target.host, &target.scope, &input, &api))
+        Some(azure::run(
+            "detail",
+            &target.host,
+            &target.scope,
+            &input,
+            &api,
+        ))
+    } else if target.tracker == forgejo::TRACKER {
+        let cwd = workspace_root(dir, &target.project_id);
+        let api = forgejo::api(&target.host, &target.scope, &cwd);
+        Some(forgejo::detail(&api, &target.scope, &target.key))
+    } else if target.tracker == gitcafe::TRACKER {
+        let api = gitcafe::api(dir, &target.host);
+        Some(gitcafe::detail(
+            &api,
+            &target.host,
+            &target.scope,
+            &target.key,
+        ))
+    } else if target.tracker == tanstack::TRACKER {
+        let api = tanstack::api(dir, &target.host);
+        Some(tanstack::detail(&api, &target.scope, &target.key))
     } else {
         None
     };
@@ -447,6 +519,15 @@ mod tests {
     }
 
     #[test]
+    fn a_listed_issue_is_read_through_the_binding_it_came_from() {
+        let fork = || vec![at("github.com", "org/repo"), at("github.com", "me/repo")];
+        let issue = serde_json::json!({"tracker":TRACKER,"host":"GitHub.com","scope":"Me/Repo"});
+        assert_eq!(given(fork(), &issue), Some(at("github.com", "me/repo")));
+        let elsewhere = serde_json::json!({"tracker":TRACKER,"host":"github.com","scope":"x/y"});
+        assert_eq!(given(fork(), &elsewhere), None);
+    }
+
+    #[test]
     fn an_azure_checkout_is_bound_to_its_project() {
         for remote in [
             "git@ssh.dev.azure.com:v3/Acme/Web/api",
@@ -454,7 +535,11 @@ mod tests {
         ] {
             let found = bindings(Some(remote), None);
             assert_eq!(
-                (found[0].tracker, found[0].host.as_str(), found[0].scope.as_str()),
+                (
+                    found[0].tracker,
+                    found[0].host.as_str(),
+                    found[0].scope.as_str()
+                ),
                 (azure::TRACKER, "dev.azure.com", "acme/web")
             );
         }

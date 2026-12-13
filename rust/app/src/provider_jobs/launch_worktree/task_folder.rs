@@ -171,6 +171,111 @@ impl Plan {
         Ok(())
     }
 
+    /// A project that tracks no other repositories.
+    pub(super) fn bare(root: &Path) -> Self {
+        Self {
+            root: root.to_owned(),
+            anchor: root.to_owned(),
+            project_is_repository: checkpoint::root(root).is_ok_and(|root| root.is_some()),
+            tracked: Vec::new(),
+            selected: Vec::new(),
+        }
+    }
+
+    /// Node's creation by the project's own `worktreeLayout.create`: its command makes the
+    /// checkouts, and only worktrees on the thread's branch are adopted.
+    pub(super) fn lay_out(
+        &self,
+        tx: &Transaction,
+        project: &str,
+        strategy: &Value,
+        cleared: crate::serve::layout_commands::run::Cleared,
+        asked: Asked,
+        authorized: &dyn Fn() -> bool,
+        checkout: &mut Checkout,
+    ) -> Result<()> {
+        use crate::serve::layout_commands::create::{Layout, create};
+        if !authorized() {
+            return Err("Missing orchestration permission".into());
+        }
+        let folder = checkout.path.clone();
+        let project_path = folder.join(self.root.strip_prefix(&self.anchor)?);
+        let tracked: Vec<_> = self
+            .tracked
+            .iter()
+            .filter_map(|repository| {
+                let offset = repository.path.strip_prefix(&self.anchor).ok()?;
+                Some((repository.path.clone(), folder.join(offset)))
+            })
+            .collect();
+        let selected: Vec<_> = self
+            .selected
+            .iter()
+            .map(|&index| self.tracked[index].path.clone())
+            .collect();
+        worktree_setup::stage(&checkout.thread, "checkout", "running", None);
+        let layout = Layout {
+            project,
+            root: &folder,
+            project_root: &self.root,
+            project_path: &project_path,
+            project_is_repository: self.project_is_repository,
+            tracked: &tracked,
+            selected: &selected,
+            branch: &checkout.branch,
+            base_branch: strategy["baseRef"].as_str().unwrap_or_default(),
+        };
+        let laid_out = create(tx, cleared, &layout, || asked, authorized)?;
+        let branch = checkout.branch.clone();
+        let mut adopt = |root: &Path, path: &Path| {
+            // A branch the command found already there is not this thread's to delete.
+            let commit = if laid_out.branch_made_in.iter().any(|made| made == root) {
+                revision(root, &format!("refs/heads/{branch}")).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            checkout.worktrees.push(Worktree {
+                root: root.to_owned(),
+                path: path.to_owned(),
+                branch: branch.clone(),
+                commit,
+                added: true,
+            });
+        };
+        if laid_out.project_is_worktree {
+            adopt(&self.root, &project_path);
+        }
+        for (repository, worktree) in &laid_out.repositories {
+            adopt(repository, worktree);
+        }
+        checkout.path = project_path;
+        worktree_setup::settle(&checkout.thread, "checkout");
+        let repositories: Vec<_> = laid_out
+            .repositories
+            .iter()
+            .map(|(repository, worktree)| {
+                let name = self
+                    .tracked
+                    .iter()
+                    .find(|tracked| tracked.path == *repository);
+                json!({
+                    "repositoryPath": repository,
+                    "worktreePath": worktree,
+                    "name": name.map_or_else(String::new, |tracked| tracked.name.clone()),
+                })
+            })
+            .collect();
+        tx.execute(
+            "INSERT INTO task_folders(root,real_root,project_id,project_root,anchor,project_path,project_is_worktree,repositories_json,created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                folder.to_str(), fs::canonicalize(&folder)?.to_str(), project, self.root.to_str(), self.anchor.to_str(),
+                checkout.path.to_str(), laid_out.project_is_worktree, json!(repositories).to_string(), now(),
+            ],
+        )?;
+        Ok(())
+    }
+
     fn link_project(&self, source: &Path, target: &Path) -> Result<()> {
         fs::create_dir_all(target)?;
         for entry in fs::read_dir(source)? {
@@ -199,11 +304,8 @@ pub(super) fn relink(
 ) -> Result<()> {
     let root = fs::canonicalize(root)?;
     let mut plan = Plan::read(tx, project, &root, &json!({}))?.unwrap_or_else(|| Plan {
-        root: root.clone(),
-        anchor: root.clone(),
         project_is_repository: false,
-        tracked: Vec::new(),
-        selected: Vec::new(),
+        ..Plan::bare(&root)
     });
     // A recorded repository the project no longer tracks still gets its worktree, never a link.
     plan.tracked.extend(

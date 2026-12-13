@@ -3,8 +3,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path, time::Duration};
 
-// Nothing runs a command until worktree removal and layout launches are wired.
-#[allow(dead_code)]
+pub(crate) mod create;
 pub(crate) mod run;
 
 const COMMAND_MAX_LENGTH: usize = 4096;
@@ -119,24 +118,17 @@ fn refusal(
     None
 }
 
-/// Ok when the project declares no `create` command. Otherwise the launch is refused, with
-/// Node's reasons for a command that may not run; a cleared one is refused as not yet run here.
+/// `None` when the project declares no `create` command, the command when it may run, and
+/// Node's reason for refusing the launch when it may not.
 pub(crate) fn guard_create(
     db: &Connection,
     project: &str,
     root: &Path,
     asked: Asked,
-) -> Result<(), String> {
-    let Some((_, text)) = declared(root).into_iter().find(|(kind, _)| *kind == "create") else {
-        return Ok(());
-    };
-    let refusal = refusal(db, project, "create", &text, asked, &organization_policy())
-        .unwrap_or_else(|| {
-            "which this server cannot run yet, even though it is approved. Start the thread in the project folder instead.".into()
-        });
-    Err(format!(
-        "This project lays out its worktrees with its own command (worktreeLayout in t3.json), {refusal}"
-    ))
+) -> Result<Option<run::Cleared>, String> {
+    run::clear(db, project, root, "create", asked).transpose().map_err(|refusal| {
+        format!("This project lays out its worktrees with its own command (worktreeLayout in t3.json), {refusal}")
+    })
 }
 
 /// The administrator's policy; one that cannot be read forbids the commands.
@@ -289,13 +281,13 @@ mod tests {
     fn launches_with_a_create_command_are_refused_with_the_reason() {
         let (dir, root) = state(&layout(SHOWN));
         let db = Connection::open(dir.path().join("statev2.sqlite")).unwrap();
-        let refusal = |asked| guard_create(&db, "p1", root.path(), asked).unwrap_err();
+        let refusal = |asked| guard_create(&db, "p1", root.path(), asked).err().unwrap();
         assert!(refusal(Asked::Permitted).ends_with("which nobody has approved as it is written now. Review and approve it in the web or desktop app, under Worktree layout in the project's settings or when starting a worktree thread there."));
         assert!(refusal(Asked::RequestNotPermitted).ends_with("which this request is not permitted to run."));
         approve(dir.path(), &json!({"projectId":"p1","approvals":[{"kind":"create","command":SHOWN}]})).unwrap();
-        assert!(refusal(Asked::Permitted).contains("which this server cannot run yet"));
+        assert!(guard_create(&db, "p1", root.path(), Asked::Permitted).unwrap().is_some());
         fs::write(root.path().join("t3.json"), "{}").unwrap();
-        assert!(guard_create(&db, "p1", root.path(), Asked::AgentBelowFullAccess).is_ok());
+        assert!(guard_create(&db, "p1", root.path(), Asked::AgentBelowFullAccess).unwrap().is_none());
     }
 
     #[test]

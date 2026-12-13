@@ -1,5 +1,7 @@
-//! The `pr` half of VCS status for GitHub: which head `GitManager` looks up for a branch, and
-//! which pull request on it the status reports. Other forges report none.
+//! The `pr` half of VCS status: which head `GitManager` looks up for a branch, and which pull
+//! request on it the status reports. GitHub, GitLab and Azure DevOps; other forges report none.
+
+mod forges;
 
 use super::git_vcs::{git_cmd, remote_url};
 use super::pull_requests::{github_graphql, github_rest, github_token};
@@ -327,7 +329,8 @@ impl Head {
 struct Checkout<'a> {
     cwd: &'a Path,
     remotes: Vec<(String, String)>,
-    target: Repository,
+    /// The repository a GitHub checkout's pull requests go to.
+    target: Option<Repository>,
 }
 
 impl Checkout<'_> {
@@ -356,12 +359,15 @@ impl Checkout<'_> {
             .unwrap_or(branch);
         let repository = remote.as_deref().and_then(|name| self.path_of(name));
         let origin = self.path_of("origin");
-        let target = format!("{}/{}", self.target.owner, self.target.name).to_ascii_lowercase();
-        let targets = remote
-            .as_deref()
-            .and_then(|name| remote_url(self.cwd, name))
-            .filter(|url| api_host(url).is_some())
-            .is_none_or(|_| repository.as_deref() == Some(target.as_str()));
+        // Only GitHub can open a pull request somewhere else than the remote a branch is on.
+        let targets = self.target.as_ref().is_none_or(|target| {
+            let target = format!("{}/{}", target.owner, target.name).to_ascii_lowercase();
+            remote
+                .as_deref()
+                .and_then(|name| remote_url(self.cwd, name))
+                .filter(|url| api_host(url).is_some())
+                .is_none_or(|_| repository.as_deref() == Some(target.as_str()))
+        });
         let other = remote.as_deref().is_some_and(|name| name != "origin");
         // With one remote and no origin, a branch on it is not a fork.
         let only = other && origin.is_none() && self.remotes.len() == 1 && targets;
@@ -495,7 +501,7 @@ struct Candidate {
     owner: Option<String>,
     cross: Option<bool>,
     state: &'static str,
-    updated: DateTime<Utc>,
+    updated: Option<DateTime<Utc>>,
     pr: Value,
     head_sha: Option<String>,
 }
@@ -511,9 +517,10 @@ fn candidate(node: &Value) -> Option<Candidate> {
     };
     let number = node["number"].as_u64().filter(|number| *number > 0)?;
     let head = text(&node["headRefName"])?;
-    let updated = DateTime::parse_from_rfc3339(node["updatedAt"].as_str()?)
-        .ok()?
-        .with_timezone(&Utc);
+    let updated = node["updatedAt"]
+        .as_str()
+        .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+        .map(|at| at.with_timezone(&Utc));
     let state = match node["state"].as_str()? {
         _ if text(&node["mergedAt"]).is_some() => "merged",
         "OPEN" => "open",
@@ -528,7 +535,7 @@ fn candidate(node: &Value) -> Option<Candidate> {
         "baseRef": text(&node["baseRefName"])?,
         "headRef": head,
         "state": state,
-        "updatedAt": updated.to_rfc3339_opts(SecondsFormat::Millis, true),
+        "updatedAt": updated.map(|at| at.to_rfc3339_opts(SecondsFormat::Millis, true)),
     });
     if node["isDraft"] == true {
         pr["isDraft"] = true.into();
@@ -598,9 +605,8 @@ fn from_rest(entry: &Value) -> Value {
     })
 }
 
-/// The checkout's remotes and the GitHub repository its pull requests go to.
-fn checkout(cwd: &Path) -> Option<Checkout<'_>> {
-    let remotes: Vec<(String, String)> = output(cwd, &["remote", "-v"])
+fn fetch_remotes(cwd: &Path) -> Vec<(String, String)> {
+    output(cwd, &["remote", "-v"])
         .unwrap_or_default()
         .lines()
         .filter_map(|line| {
@@ -608,13 +614,39 @@ fn checkout(cwd: &Path) -> Option<Checkout<'_>> {
             let (name, url) = (parts.next()?, parts.next()?);
             (parts.next()? == "(fetch)").then(|| (name.to_owned(), url.to_owned()))
         })
+        .collect()
+}
+
+/// Node's `selectProviderContext`: the forge of `origin`, else of the first remote whose forge is
+/// known, with that remote's URL.
+fn selected(remotes: &[(String, String)]) -> Option<(String, &str)> {
+    let named: Vec<(&str, String, &str)> = remotes
+        .iter()
+        .filter_map(|(name, url)| {
+            let kind = match api_host(url) {
+                Some(_) => "github".to_owned(),
+                None => super::forge_probe::known(url)?["kind"].as_str()?.to_owned(),
+            };
+            Some((name.as_str(), kind, url.as_str()))
+        })
         .collect();
+    named
+        .iter()
+        .find(|(name, _, _)| *name == "origin")
+        .or_else(|| named.iter().find(|(_, kind, _)| kind != "unknown"))
+        .or_else(|| named.first())
+        .map(|(_, kind, url)| (kind.clone(), *url))
+}
+
+/// The checkout's remotes and the GitHub repository its pull requests go to.
+fn checkout(cwd: &Path) -> Option<Checkout<'_>> {
+    let remotes = fetch_remotes(cwd);
     let resolved = output(cwd, &["config", "--get-regexp", r"^remote\..*\.gh-resolved$"]);
     let target = base_repository(&remotes, resolved.as_deref().unwrap_or(""))?;
     Some(Checkout {
         cwd,
         remotes,
-        target,
+        target: Some(target),
     })
 }
 
@@ -643,7 +675,7 @@ pub(super) fn target(
         .and_then(|name| remote_url(cwd, name))
         .and_then(|url| split_remote(&url))
         .and_then(|(_, path, _)| path.split_once('/').map(|(owner, _)| owner.to_owned()));
-    let Repository { host, owner, name } = checkout.target;
+    let Repository { host, owner, name } = checkout.target?;
     Some(Target {
         host,
         owner,
@@ -689,7 +721,20 @@ impl Target {
 }
 
 fn find(cwd: &Path, lookup: &Lookup) -> Result<Found, String> {
-    let Some(checkout) = checkout(cwd) else {
+    let remotes = fetch_remotes(cwd);
+    let Some((forge, url)) = selected(&remotes) else {
+        return Ok(Found::default());
+    };
+    let checkout = match forge.as_str() {
+        "github" => checkout(cwd),
+        "gitlab" | "azure-devops" => Some(Checkout {
+            cwd,
+            remotes: remotes.clone(),
+            target: None,
+        }),
+        _ => None,
+    };
+    let Some(checkout) = checkout else {
         return Ok(Found::default());
     };
     let Some(head) = checkout.lookup_head(lookup) else {
@@ -700,7 +745,82 @@ fn find(cwd: &Path, lookup: &Lookup) -> Result<Found, String> {
     {
         return Ok(Found::default());
     }
-    let Repository { host, owner, name } = &checkout.target;
+    let found = match &checkout.target {
+        Some(target) => find_github(cwd, lookup, &head, target)?,
+        None if forge == "gitlab" => {
+            let run = gitlab_cli(cwd, url, &remotes);
+            pick(&head, |open| forges::gitlab(&run, &head.branch, open, head.cross))?
+        }
+        None => {
+            let run = azure_cli(cwd);
+            pick(&head, |open| forges::azure(&run, url, &head.branch, open))?
+        }
+    };
+    let on_default = lookup.default.as_deref() == Some(lookup.branch.as_str());
+    Ok(found
+        // Merged or closed matches on the default branch are reverse-merge history.
+        .filter(|found| !on_default || found.state == "open")
+        .map_or_else(Found::default, |found| Found {
+            pr: found.pr,
+            head_sha: found.head_sha,
+        }))
+}
+
+/// The match among a head's pull requests in every state, `list(true)` asking for open ones only.
+fn pick(
+    head: &Head,
+    list: impl Fn(bool) -> Result<Vec<Value>, String>,
+) -> Result<Option<Candidate>, String> {
+    let nodes = list(false)?;
+    let full = nodes.len() >= PAGE;
+    let mut found = latest(nodes.iter().filter_map(candidate).collect(), head);
+    // Forks reusing the head name can fill the page before the branch's own open one.
+    if full && found.as_ref().is_none_or(|found| found.state != "open") {
+        let open = list(true)?;
+        found = latest(open.iter().filter_map(candidate).collect(), head).or(found);
+    }
+    Ok(found)
+}
+
+/// `glab` in the checkout. The environment's tokens are the login for glab's default host, so a
+/// checkout with a remote on another host runs without them.
+fn gitlab_cli<'a>(
+    cwd: &'a Path,
+    url: &str,
+    remotes: &[(String, String)],
+) -> impl Fn(Vec<String>) -> Result<String, String> + use<'a> {
+    let default = std::env::var("GITLAB_HOST")
+        .ok()
+        .filter(|host| !host.trim().is_empty())
+        .unwrap_or_else(|| "gitlab.com".into());
+    let default = default.trim().to_ascii_lowercase();
+    let default = default.split_once("://").map_or(default.as_str(), |(_, rest)| rest);
+    let default = default.split(['/', ':']).next().unwrap_or_default().to_owned();
+    let elsewhere = remotes
+        .iter()
+        .map(|(_, url)| url.as_str())
+        .chain([url])
+        .filter_map(split_remote)
+        .any(|(host, _, _)| host.split(':').next() != Some(default.as_str()));
+    move |args| crate::serve::issues::gitlab::cli(cwd, &args, elsewhere)
+}
+
+fn azure_cli(cwd: &Path) -> impl Fn(Vec<String>) -> Result<String, String> + use<> {
+    let api = crate::serve::issues::azure::api(cwd);
+    move |args| {
+        api("az", json!({ "args": args }))
+            .map(|out| out.as_str().unwrap_or_default().to_owned())
+            .map_err(|failure| failure.detail)
+    }
+}
+
+fn find_github(
+    cwd: &Path,
+    lookup: &Lookup,
+    head: &Head,
+    target: &Repository,
+) -> Result<Option<Candidate>, String> {
+    let Repository { host, owner, name } = target;
     let detail = |error: Value| {
         error["detail"]
             .as_str()
@@ -731,22 +851,7 @@ fn find(cwd: &Path, lookup: &Lookup) -> Result<Found, String> {
         let nodes = data["repository"]["pullRequests"]["nodes"].as_array();
         Ok(nodes.ok_or("The repository could not be read.")?.clone())
     };
-    let nodes = list(false)?;
-    let full = nodes.len() >= PAGE;
-    let mut found = latest(nodes.iter().filter_map(candidate).collect(), &head);
-    // Forks reusing the head name can fill the page before the branch's own open one.
-    if full && found.as_ref().is_none_or(|found| found.state != "open") {
-        let open = list(true)?;
-        found = latest(open.iter().filter_map(candidate).collect(), &head).or(found);
-    }
-    let on_default = lookup.default.as_deref() == Some(lookup.branch.as_str());
-    Ok(found
-        // Merged or closed matches on the default branch are reverse-merge history.
-        .filter(|found| !on_default || found.state == "open")
-        .map_or_else(Found::default, |found| Found {
-            pr: found.pr,
-            head_sha: found.head_sha,
-        }))
+    pick(head, list)
 }
 
 #[cfg(test)]

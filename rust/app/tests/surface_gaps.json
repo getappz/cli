@@ -209,7 +209,7 @@
     "nodeDispatch": "tool_search and tool_call for clients that defer or proxy MCP tools",
     "rustSource": "rust/app/src/mcp_server/tool_search.rs",
     "rustDispatch": "mcp_server::handle -> tool_search::unwrap/search",
-    "evidence": "tool_search_parity.mjs pairs a caller outside a thread; thread cases run on Rust only because Node keeps thread credentials in memory. A deferred search sends no tools/list_changed notification."
+    "evidence": "tool_search_parity.mjs pairs a caller outside a thread; thread cases run on Rust only because Node keeps thread credentials in memory. Only a local Antigravity CLI ACP agent is launched with t3-tool-exposure (deferred-proxy). Node also sends it for Copilot (deferred, over HTTP MCP, which Rust sessions do not use) and the built-in Antigravity provider (whose Rust sessions get no T3 tools)."
   },
   {
     "surface": "rpc",
@@ -219,7 +219,7 @@
     "nodeDispatch": "CommandOutputHub.subscribe",
     "rustSource": "rust/app/src/serve/socket/subscriptions/command_output.rs",
     "rustDispatch": "socket subscriptions -> command_output::update",
-    "evidence": "tool_search_parity.mjs pairs plain settled output, a long tail and a missing item. Rust sends only replace frames of stored output: no live appends and no terminal control sequence normalisation."
+    "evidence": "tool_search_parity.mjs pairs plain settled output, a long tail and a missing item. Rust appends what each stored snapshot adds while a command runs (unit tested, not paired). Output reaches a viewer only as often as the provider run stores it, and terminal control sequences are left for the client to apply."
   },
   {
     "surface": "rpc",

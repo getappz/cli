@@ -1,5 +1,5 @@
-//! `orchestration.subscribeCommandOutput`: one command's stored output until it settles,
-//! as Node serves a provider that only records snapshots.
+//! `orchestration.subscribeCommandOutput`: one command's stored output until it settles. A running
+//! command sends what each stored snapshot adds as an `append`, as Node sends a provider's chunks.
 
 use super::super::{
     Arc, READ_SCOPE, RpcId, Value, WebSocket, auth, failure, json, reply_frame, scope_denied,
@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 
 /// The longest tail sent, in UTF-16 code units, as Node's.
 const TAIL: usize = 64 * 1024;
+/// More than this is sent as the whole tail again, as Node does for a viewer that fell behind.
+const APPEND: usize = 16 * 1024;
 
 pub(super) struct Watch {
     thread: String,
@@ -46,6 +48,26 @@ fn frame(item: &Value) -> Option<Value> {
     );
     let (text, truncated) = tail(item["output"].as_str().unwrap_or_default());
     Some(json!({"kind":"replace","text":text,"truncated":truncated,"running":running}))
+}
+
+/// What `next` adds to `sent`, when `sent` from one of its line starts still begins it: a full
+/// tail drops its oldest lines as new ones arrive.
+fn added<'a>(sent: &str, next: &'a str) -> Option<&'a str> {
+    std::iter::once(0)
+        .chain(sent.match_indices('\n').map(|(at, _)| at + 1))
+        .filter(|at| *at < sent.len())
+        .find_map(|at| next.strip_prefix(&sent[at..]))
+}
+
+/// The frame that takes a viewer holding `sent` to `next`. The final output always replaces.
+fn advance(sent: Option<&Value>, next: &Value) -> Value {
+    sent.filter(|_| next["running"] == true)
+        .and_then(|sent| added(sent["text"].as_str()?, next["text"].as_str()?))
+        .filter(|text| text.len() <= APPEND)
+        .map_or_else(
+            || next.clone(),
+            |text| json!({"kind":"append","text":text,"truncated":next["truncated"],"running":true}),
+        )
 }
 
 fn error(thread: &str, message: &str) -> Value {
@@ -128,7 +150,8 @@ pub(super) async fn update(
                     continue;
                 }
                 let running = next["running"] == true;
-                frames.push(json!({"_tag":"Chunk","requestId":id,"values":[next]}));
+                let value = advance(watch.sent.as_ref(), &next);
+                frames.push(json!({"_tag":"Chunk","requestId":id,"values":[value]}));
                 if running {
                     watch.sent = Some(next);
                     watch.waiting_for_ack = true;
@@ -161,6 +184,32 @@ mod tests {
         );
         assert_eq!(frame(&item("completed")).unwrap()["running"], false);
         assert_eq!(frame(&json!({"type":"reasoning","status":"running"})), None);
+    }
+
+    #[test]
+    fn a_running_command_appends_what_is_new() {
+        let at = |text: &str, running: bool| json!({"kind":"replace","text":text,"truncated":false,"running":running});
+        let append =
+            |text: &str| json!({"kind":"append","text":text,"truncated":false,"running":true});
+        assert_eq!(advance(None, &at("a\n", true)), at("a\n", true));
+        assert_eq!(
+            advance(Some(&at("a\n", true)), &at("a\nb\n", true)),
+            append("b\n")
+        );
+        // A full tail dropped its first line.
+        assert_eq!(
+            advance(Some(&at("a\nb\n", true)), &at("b\nc\n", true)),
+            append("c\n")
+        );
+        // Nothing of what was sent is left, and the final output.
+        assert_eq!(
+            advance(Some(&at("a\n", true)), &at("z\n", true)),
+            at("z\n", true)
+        );
+        assert_eq!(
+            advance(Some(&at("a\n", true)), &at("a\nb\n", false)),
+            at("a\nb\n", false)
+        );
     }
 
     #[test]

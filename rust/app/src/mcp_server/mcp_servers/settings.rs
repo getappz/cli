@@ -51,9 +51,14 @@ fn transport(value: &Value) -> Option<Value> {
     match value["type"].as_str()? {
         "stdio" => {
             let args = value.get("args").cloned().unwrap_or(json!([]));
-            args.as_array()?.iter().all(Value::is_string).then_some(())?;
-            Some(json!({"type":"stdio","command":text(&value["command"])?,"args":args,
-                "env":variables(value, "env")?}))
+            args.as_array()?
+                .iter()
+                .all(Value::is_string)
+                .then_some(())?;
+            Some(
+                json!({"type":"stdio","command":text(&value["command"])?,"args":args,
+                "env":variables(value, "env")?}),
+            )
         }
         "http" => {
             let mut decoded = json!({"type":"http","url":text(&value["url"])?,
@@ -174,7 +179,9 @@ pub(crate) fn expose(saved: &Value, settings: &mut Value) {
             return;
         }
         let stored = variable.get("valueRedacted") == Some(&Value::Bool(true))
-            || variable["value"].as_str().is_some_and(|value| !value.is_empty());
+            || variable["value"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty());
         variable.insert("value".into(), "".into());
         if stored {
             variable.insert("valueRedacted".into(), true.into());
@@ -191,11 +198,14 @@ pub(crate) fn plan(
     next: &mut Value,
 ) -> io::Result<Vec<(String, Option<String>)>> {
     let mut stored = BTreeMap::new();
-    each(&mut current.clone(), &mut |project, server, kind, name, variable| {
-        if variable["sensitive"] == true {
-            stored.insert(secret_name(project, server, kind, name), variable.clone());
-        }
-    });
+    each(
+        &mut current.clone(),
+        &mut |project, server, kind, name, variable| {
+            if variable["sensitive"] == true {
+                stored.insert(secret_name(project, server, kind, name), variable.clone());
+            }
+        },
+    );
     let mut writes = BTreeMap::new();
     let mut kept = BTreeSet::new();
     let mut failed = None;
@@ -209,7 +219,10 @@ pub(crate) fn plan(
         if variable.get("sensitive") != Some(&Value::Bool(true)) {
             return;
         }
-        let typed = variable.get("value").and_then(Value::as_str).unwrap_or_default();
+        let typed = variable
+            .get("value")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         if !typed.is_empty() {
             writes.insert(secret.clone(), typed.to_owned());
             kept.insert(secret);
@@ -218,7 +231,12 @@ pub(crate) fn plan(
                 || secret.clone(),
                 |old| {
                     let variable = old["variable"].as_str().unwrap_or("clientSecret");
-                    secret_name(project, old["server"].as_str().unwrap_or_default(), kind, variable)
+                    secret_name(
+                        project,
+                        old["server"].as_str().unwrap_or_default(),
+                        kind,
+                        variable,
+                    )
                 },
             );
             let Some(previous) = stored.get(&from) else {
@@ -248,6 +266,10 @@ pub(crate) fn plan(
         .into_keys()
         .filter(|secret| !kept.contains(secret))
         .map(|secret| (secret, None))
-        .chain(writes.into_iter().map(|(secret, value)| (secret, Some(value))))
+        .chain(
+            writes
+                .into_iter()
+                .map(|(secret, value)| (secret, Some(value))),
+        )
         .collect())
 }

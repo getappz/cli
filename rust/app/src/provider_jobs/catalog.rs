@@ -562,21 +562,24 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            ["claudeAgent", "claudeOff", "codex", "codexMissing", "custom", "withEnv"]
+            [
+                "codex", "codexMissing", "withEnv", "custom", "claudeAgent", "claudeOff", "cursor",
+                "opencode", "antigravity", "fx", "kiro", "muse", "pi"
+            ]
         );
-        assert_eq!(providers[5]["continuation"]["groupKey"], "codex:instance:withEnv");
+        assert_eq!(providers[2]["continuation"]["groupKey"], "codex:instance:withEnv");
         // Claude says the same, and a missing binary is the probe's to report.
-        assert_eq!(providers[1]["status"], "disabled");
+        assert_eq!(providers[5]["status"], "disabled");
         assert_eq!(
-            providers[1]["message"],
+            providers[5]["message"],
             "Claude is disabled in Appz Studio settings."
         );
-        assert_eq!(providers[0]["status"], "warning");
+        assert_eq!(providers[4]["status"], "warning");
         assert_eq!(
-            providers[0]["message"],
+            providers[4]["message"],
             "Claude provider status has not been checked in this session yet."
         );
-        let disabled = &providers[2];
+        let disabled = &providers[0];
         assert_eq!(disabled["instanceId"], "codex");
         assert_eq!(disabled["enabled"], false);
         assert_eq!(disabled["status"], "disabled");
@@ -585,7 +588,7 @@ mod tests {
             disabled["message"],
             "Codex is disabled in Appz Studio settings."
         );
-        let provider = &providers[4];
+        let provider = &providers[3];
         assert_eq!(provider["enabled"], true);
         assert_eq!(provider["status"], "warning");
         assert_eq!(provider["installed"], false);
@@ -634,8 +637,8 @@ mod tests {
         let providers = from_settings(Path::new("catalog-test"), &settings, &[], "2026-12-08T00:00:00.000Z");
         let ids: Vec<_> = providers.iter().map(|p| p["instanceId"].as_str().unwrap()).collect();
         // Provider-specific options Rust cannot run keep an instance out of the list.
-        assert_eq!(ids, ["claudeAgent", "codex", "fx", "fxOff"]);
-        let fx = &providers[2];
+        assert_eq!(ids, ["codex", "claudeAgent", "cursor", "opencode", "antigravity", "fx", "fxOff", "kiro", "muse", "pi"]);
+        let fx = &providers[5];
         assert_eq!(fx["driver"], "fx");
         assert_eq!(fx["displayName"], "fx");
         assert_eq!(fx["status"], "warning");
@@ -648,8 +651,8 @@ mod tests {
         let slugs: Vec<_> = fx["models"].as_array().unwrap().iter().map(|m| m["slug"].as_str().unwrap()).collect();
         assert_eq!(slugs, ["default", "mine"]);
         // fx is off unless enabled.
-        assert_eq!(providers[3]["status"], "disabled");
-        assert_eq!(providers[3]["message"], "fx is disabled in Appz Studio settings.");
+        assert_eq!(providers[6]["status"], "disabled");
+        assert_eq!(providers[6]["message"], "fx is disabled in Appz Studio settings.");
     }
 
     #[test]
@@ -667,8 +670,8 @@ mod tests {
         let providers = from_settings(Path::new("catalog-test"), &settings, &[], "2026-12-08T00:00:00.000Z");
         let ids: Vec<_> = providers.iter().map(|p| p["instanceId"].as_str().unwrap()).collect();
         // A key in the secret store, and options Rust cannot run, keep an instance out.
-        assert_eq!(ids, ["ag", "agKey", "agOff", "claudeAgent", "codex"]);
-        let ag = &providers[0];
+        assert_eq!(ids, ["codex", "claudeAgent", "cursor", "opencode", "ag", "agKey", "agOff", "antigravity", "fx", "kiro", "muse", "pi"]);
+        let ag = &providers[4];
         assert_eq!(ag["driver"], "antigravity");
         assert_eq!(ag["displayName"], "Antigravity");
         assert_eq!(ag["status"], "warning");
@@ -677,8 +680,8 @@ mod tests {
         assert_eq!(ag["supportedRuntimeModes"], json!(["approval-required", "auto-accept-edits", "full-access"]));
         assert_eq!(ag["models"], json!([]));
         assert_eq!(ag["continuation"]["groupKey"], "antigravity:instance:ag");
-        assert_eq!(providers[2]["status"], "disabled");
-        assert_eq!(providers[2]["message"], "Antigravity is disabled in Appz Studio settings.");
+        assert_eq!(providers[6]["status"], "disabled");
+        assert_eq!(providers[6]["message"], "Antigravity is disabled in Appz Studio settings.");
     }
 
     #[test]

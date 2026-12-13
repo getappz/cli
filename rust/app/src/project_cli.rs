@@ -741,6 +741,18 @@ pub(crate) fn mutate_request(dir: &Path, request: &Value) -> std::result::Result
     mutate_request_releasing(dir, request, |_| {})
 }
 
+/// What a client is told when `mutate_request` fails: Node words a project that is missing or
+/// already registered no further than this.
+pub(crate) fn client_message(error: String) -> String {
+    if error.starts_with("No active project found for")
+        || error.starts_with("An active project already exists for")
+    {
+        "Failed to mutate project.".into()
+    } else {
+        error
+    }
+}
+
 /// `mutate_request` where a server runs: `release` closes what it holds for each deleted thread.
 pub(crate) fn mutate_request_releasing(
     dir: &Path,

@@ -44,6 +44,8 @@ struct Editor {
     label: String,
     /// `None` is the file manager, which has no command.
     commands: Option<Vec<String>>,
+    base_args: Vec<String>,
+    launch_style: String,
     jetbrains: bool,
 }
 
@@ -59,6 +61,11 @@ static EDITORS: LazyLock<Vec<Editor>> = LazyLock::new(|| {
             commands: editor["commands"]
                 .as_array()
                 .map(|commands| commands.iter().map(text).collect()),
+            base_args: editor["baseArgs"]
+                .as_array()
+                .map(|args| args.iter().map(text).collect())
+                .unwrap_or_default(),
+            launch_style: text(&editor["launchStyle"]),
             jetbrains: editor["launchStyle"] == "line-column",
         })
         .collect()
@@ -184,6 +191,18 @@ fn extension(name: &str) -> &str {
         Some(0) | None => "",
         Some(dot) => &file[dot..],
     }
+}
+
+/// The nearest Zed folder names the channel, even below a user named zedpreview.
+fn prerelease_zed(path: &str) -> bool {
+    let mut folders: Vec<&str> = path.split(['/', '\\']).collect();
+    folders.pop();
+    folders
+        .iter()
+        .rev()
+        .map(|folder| folder.to_lowercase())
+        .find(|folder| folder.contains("zed"))
+        .is_some_and(|folder| folder.contains("nightly") || folder.contains("preview"))
 }
 
 /// A path under `root` standing in for the absolute `path`, drive letter and backslashes dropped.
@@ -343,18 +362,49 @@ impl Host<'_> {
         self.which(command).is_some()
     }
 
-    /// `resolveEditorCommand` reduced to whether it finds anything.
     fn has_editor(&self, editor: &Editor, commands: &[String]) -> bool {
+        self.editor_command(editor, commands).is_some()
+    }
+
+    /// `resolveEditorCommand`: what to run for this editor.
+    fn editor_command(&self, editor: &Editor, commands: &[String]) -> Option<String> {
         let platform = self.platform;
         let zed = editor.id == "zed";
         let prefer_bundle = platform == Platform::Darwin && zed;
         let prefer_zeditor = platform == Platform::Linux && zed;
         let probe_cursor = editor.id == "cursor" && platform != Platform::Win32;
         let probe_zed = zed && platform != Platform::Win32;
-        if !(prefer_bundle || prefer_zeditor || probe_cursor)
-            && commands.iter().any(|command| self.available(command))
-        {
-            return true;
+        if platform == Platform::Win32 && zed {
+            // A stable install wins over a prerelease one that is earlier on PATH.
+            let mut first = None;
+            for command in commands {
+                let matches = self.search(command, true);
+                if let Some(stable) = matches.iter().find(|path| !prerelease_zed(path)) {
+                    let leads = first.is_none() && matches.first() == Some(stable);
+                    return Some(if leads {
+                        command.clone()
+                    } else {
+                        stable.clone()
+                    });
+                }
+                if first.is_none() && !matches.is_empty() {
+                    first = Some(command.clone());
+                }
+            }
+            if first.is_some() {
+                return first;
+            }
+        } else if !(prefer_bundle || prefer_zeditor || probe_cursor) {
+            for command in commands {
+                if let Some(found) = self.which(command) {
+                    // Kiro runs the very file that is classified below.
+                    return Some(if editor.id == "kiro" {
+                        found
+                    } else {
+                        command.clone()
+                    });
+                }
+            }
         }
 
         let home = self.nonempty("HOME");
@@ -534,20 +584,24 @@ impl Host<'_> {
             } else {
                 self.which(candidate).into_iter().collect()
             };
-            for resolved in matches {
-                if rejected.contains(&resolved) {
+            for resolved in &matches {
+                if rejected.contains(resolved) {
                     continue;
                 }
                 let probed = probe_cursor
                     || (probe_zed && candidate.rsplit(['/', '\\']).next() == Some("zed"));
-                if probed && !self.probes.runs_as_editor(&resolved, probe_zed) {
-                    rejected.insert(resolved);
+                if probed && !self.probes.runs_as_editor(resolved, probe_zed) {
+                    rejected.insert(resolved.clone());
                     continue;
                 }
-                return true;
+                return Some(if matches.first() == Some(resolved) {
+                    candidate.clone()
+                } else {
+                    resolved.clone()
+                });
             }
         }
-        false
+        None
     }
 
     fn windows_host_from_wsl(&self) -> bool {
@@ -844,6 +898,9 @@ pub(super) fn config() -> Value {
     CACHE.get(Duration::from_secs(60), Duration::from_secs(5), scan)
 }
 
+mod launch;
+pub(super) use launch::launch;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -869,14 +926,14 @@ mod tests {
         }
     }
 
-    struct Machine {
+    pub(super) struct Machine {
         root: tempfile::TempDir,
         platform: Platform,
         env: Env,
         probes: Stub,
     }
 
-    fn machine(platform: Platform, env: &[(&str, &str)]) -> Machine {
+    pub(super) fn machine(platform: Platform, env: &[(&str, &str)]) -> Machine {
         Machine {
             root: tempfile::tempdir().unwrap(),
             platform,
@@ -893,7 +950,7 @@ mod tests {
 
     impl Machine {
         /// An (executable) file at an absolute path of the described machine.
-        fn put(&self, path: &str) {
+        pub(super) fn put(&self, path: &str) {
             let real = mapped(self.root.path(), path);
             fs::create_dir_all(real.parent().unwrap()).unwrap();
             fs::write(&real, "#!/bin/sh\n").unwrap();
@@ -904,7 +961,7 @@ mod tests {
             }
         }
 
-        fn host(&self) -> Host<'_> {
+        pub(super) fn host(&self) -> Host<'_> {
             Host {
                 platform: self.platform,
                 env: &self.env,

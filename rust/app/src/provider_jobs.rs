@@ -77,6 +77,9 @@ pub(crate) use catalog::{
     instance_config, instances, valid_instance_id, with_custom_models,
 };
 mod launch_worktree;
+mod workspace_move;
+pub(crate) use launch_worktree::add_repository;
+pub(crate) use workspace_move::{WorkspaceMove, checkpoint_pending, move_workspace};
 pub(crate) mod link_request;
 pub(crate) mod secret_request;
 mod worktree_freshness;
@@ -1526,7 +1529,7 @@ fn submit_tx(
         }
     }
     if let Some(launch) = workspace {
-        launch.setup = setup;
+        launch.ready(setup)?;
     }
     if title.is_some() {
         out["projectId"] = project.into();

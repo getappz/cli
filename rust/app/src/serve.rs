@@ -79,6 +79,7 @@ pub(crate) use pull_requests::handle as pull_request_handle;
 pub(crate) use pull_requests::create as pull_request_create;
 pub(crate) use pull_requests::{snapshots as pull_request_snapshots, stack::stack as pull_request_stack};
 pub(crate) mod managed_projects;
+mod thread_workspace;
 mod mcp_apps;
 pub(crate) mod project_clones;
 mod source_control;

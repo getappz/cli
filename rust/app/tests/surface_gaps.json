@@ -333,17 +333,13 @@
       "server.setAcpRegistryProvider",
       "server.uninstallAcpRegistryManagedBinary",
       "server.updateProvider",
-      "shell.openInEditor",
       "subscribeHtmlPreviewTheme",
-      "threads.moveWorkspace",
       "tools.list",
       "workflows.answer",
       "workflows.deleteDefinition",
       "workflows.getDefinition",
       "workflows.resume",
-      "workflows.saveDefinition",
-      "workspace.addTaskFolderRepository",
-      "worktreeSetup.cancel"
+      "workflows.saveDefinition"
     ]
   },
   {

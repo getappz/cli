@@ -152,6 +152,14 @@ impl Client {
                             if socket.send(Frame::Text(response.to_string().into())).await.is_err() { break; }
                             continue;
                         }
+                        if wire["method"] == "Page.javascriptDialogOpening" && state.borrow().1["type"] == "auth" {
+                            sequence += 1;
+                            let mut response = json!({"id":sequence,"method":"Fetch.continueWithAuth",
+                                "params":{"requestId":state.borrow().1["requestId"],
+                                    "authChallengeResponse":{"response":"CancelAuth"}}});
+                            if let Some(session) = &target_session { response["sessionId"] = json!(session); }
+                            if socket.send(Frame::Text(response.to_string().into())).await.is_err() { break; }
+                        }
                         let mut opened = false;
                         state.send_if_modified(|state| {
                             match wire["method"].as_str() {
@@ -410,5 +418,84 @@ impl Client {
             "consoleEntries":[],"networkEntries":[],"actionTimeline":[],
             "screenshot":{"mimeType":"image/png","width":width,"height":height}}),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn javascript_dialog_cancels_the_replaced_auth_challenge() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        let (open, opened) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            socket.send(Message::Text(json!({"method":"Fetch.authRequired","params":{
+                "requestId":"protected","authChallenge":{"origin":"https://example.test","realm":"","source":"Server"}
+            }}).to_string().into())).await.unwrap();
+            opened.await.unwrap();
+            socket
+                .send(Message::Text(
+                    json!({"method":"Page.javascriptDialogOpening",
+                        "params":{"type":"alert","message":"Hello","url":"https://example.test"}
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            let cancelled = tokio::time::timeout(BUDGET, socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let cancelled: Value = serde_json::from_str(cancelled.to_text().unwrap()).unwrap();
+            assert_eq!(cancelled["method"], "Fetch.continueWithAuth");
+            assert_eq!(
+                cancelled["params"],
+                json!({"requestId":"protected","authChallengeResponse":{"response":"CancelAuth"}})
+            );
+            let reply = socket.next().await.unwrap().unwrap();
+            let reply: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+            assert_eq!(reply["method"], "Page.handleJavaScriptDialog");
+            for wire in [
+                json!({"id":cancelled["id"],"result":{}}),
+                json!({"method":"Page.javascriptDialogClosed","params":{}}),
+                json!({"id":reply["id"],"result":{}}),
+            ] {
+                socket
+                    .send(Message::Text(wire.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        });
+        let mut client = Client::test_connection(endpoint).await.unwrap();
+        tokio::time::timeout(BUDGET, client.wait_for_dialog())
+            .await
+            .unwrap();
+        assert_eq!(client.dialog().1["type"], "auth");
+        open.send(()).unwrap();
+        tokio::time::timeout(
+            BUDGET,
+            client
+                .dialog
+                .subscribe()
+                .wait_for(|state| state.1["type"] == "alert"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(client.dialog().1["type"], "alert");
+        client
+            .command("Page.handleJavaScriptDialog", json!({"accept":true}))
+            .await
+            .unwrap();
+        assert!(client.dialog().1.is_null());
+        peer.await.unwrap();
     }
 }

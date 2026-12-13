@@ -242,7 +242,7 @@ fn conversation(db: &Connection, thread: &str) -> Result<Vec<Value>> {
             continue;
         }
         let imported = json!({"role":message["role"],
-            "text":text.chars().take(200_000).collect::<String>(),
+            "text":&text[..crate::mcp_server::text_boundary(text, 200_000, false).0],
             "createdAt":message["createdAt"]});
         bytes += imported.to_string().len() + 1;
         if bytes > 4 * 1024 * 1024 {
@@ -726,6 +726,27 @@ pub(crate) async fn run(dir: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The thread there counts text in UTF-16 units, as Node does.
+    #[test]
+    fn a_long_message_is_cut_to_the_units_the_import_accepts() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT,role TEXT,payload_json TEXT)",
+        )
+        .unwrap();
+        // The odd first unit puts the limit inside a two-unit character.
+        let text = format!("a{}", "😀".repeat(100_000));
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES('t','assistant',?1)",
+            [json!({"role":"assistant","text":text,"createdAt":"2026-01-01T00:00:00Z"}).to_string()],
+        )
+        .unwrap();
+        let sent = conversation(&db, "t").unwrap();
+        let sent = sent[0]["text"].as_str().unwrap();
+        assert_eq!(sent.encode_utf16().count(), 199_999);
+        assert!(text.starts_with(sent));
+    }
 
     fn git(dir: &Path, args: &[&str]) -> String {
         step(dir, None, args).unwrap()

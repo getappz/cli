@@ -406,7 +406,7 @@ impl Restore<'_> {
         };
         let project_root = path(&record["projectRoot"])?;
         let project_path = path(&record["projectPath"])?;
-        let mut repositories = record["repositories"]
+        let repositories = record["repositories"]
             .as_array()
             .ok_or("Invalid task folder")?
             .iter()
@@ -422,13 +422,17 @@ impl Restore<'_> {
         // by hand.
         let ignored = ignored_repositories(&project_root);
         let by_hand = self.tracked_by_hand(record)?;
-        repositories.retain(|(repository, worktree)| {
-            !(worktree.join(".git").is_dir()
-                && ignored.iter().any(|root| repository.starts_with(root))
-                && repository.starts_with(&project_root)
-                && worktree.starts_with(&project_path)
-                && !by_hand.contains(repository))
-        });
+        let (stale, mut repositories): (Vec<_>, Vec<_>) =
+            repositories.into_iter().partition(|(repository, worktree)| {
+                fs::symlink_metadata(worktree.join(".git")).is_ok_and(|git| git.is_dir())
+                    && ignored.iter().any(|root| repository.starts_with(root))
+                    && repository.starts_with(&project_root)
+                    && worktree.starts_with(&project_path)
+                    && !by_hand.contains(repository)
+            });
+        if !stale.is_empty() {
+            self.forget(record, &stale)?;
+        }
         if !project_path.exists() || repositories.iter().any(|(_, worktree)| !worktree.exists()) {
             self.lay_out(
                 &path(&record["root"])?,
@@ -490,6 +494,25 @@ impl Restore<'_> {
         if let Err(error) = run::run(self.db, cleared, &folder, asked, self.authorized) {
             eprintln!("{error}");
         }
+        Ok(())
+    }
+
+    /// Drops checkouts that are no longer this task folder's from its record.
+    fn forget(&self, record: &Value, stale: &[(PathBuf, PathBuf)]) -> Result<()> {
+        let kept: Vec<&Value> = record["repositories"]
+            .as_array()
+            .ok_or("Invalid task folder")?
+            .iter()
+            .filter(|entry| {
+                !stale.iter().any(|(_, worktree)| {
+                    entry["worktreePath"].as_str().map(Path::new) == Some(worktree)
+                })
+            })
+            .collect();
+        self.db.execute(
+            "UPDATE task_folders SET repositories_json=?2 WHERE root=?1",
+            rusqlite::params![record["root"].as_str(), json!(kept).to_string()],
+        )?;
         Ok(())
     }
 
@@ -779,6 +802,10 @@ pub(crate) mod tests {
         )
         .unwrap();
         f.restore().unwrap();
+        let record: String =
+            f.db.query_row("SELECT repositories_json FROM task_folders", [], |r| r.get(0))
+                .unwrap();
+        assert_eq!(record, "[]");
     }
 
     #[test]

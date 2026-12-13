@@ -15,7 +15,74 @@ const CONTENT: &[&str] = &[
     "projection_thread_messages",
 ];
 
+/// Node's content purge for deleted threads. The server runs no effect worker: it does a deleted
+/// thread's other effects as it deletes it, so their rows must not hold the content back.
+pub(crate) fn purge(db: &mut Connection) -> Result<()> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    purge_deleted(&tx)?;
+    tx.commit()
+}
+
+/// Node's `attachment.cleanup` for deleted threads. A row is settled only once its files are
+/// gone; one that cannot remove them keeps its thread's content for a later pass.
+fn remove_attachments(db: &Connection) -> Result<()> {
+    let Some(dir) = db
+        .path()
+        .and_then(|path| std::path::Path::new(path).parent())
+    else {
+        return Ok(());
+    };
+    // `skipReferenced` rows are Node's queued edits, whose files a live fork may still show.
+    let rows = db
+        .prepare(
+            "SELECT rowid,payload_json FROM orchestration_v2_effect_outbox
+             WHERE status='pending' AND effect_type='attachment.cleanup'
+               AND json_extract(payload_json,'$.skipReferenced') IS NOT 1
+               AND thread_id IN(SELECT thread_id FROM orchestration_v2_projection_threads
+                 WHERE deleted_at IS NOT NULL)",
+        )?
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<Result<Vec<_>>>()?;
+    for (row, payload) in rows {
+        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap_or_default();
+        let Some(ids) = payload["attachmentIds"].as_array() else {
+            continue;
+        };
+        let mut removed = true;
+        for id in ids.iter().filter_map(|id| id.as_str()) {
+            if let Err(error) = crate::serve::attachments::delete_stored(dir, id) {
+                eprintln!("Could not remove attachment {id}: {error}");
+                removed = false;
+            }
+        }
+        if removed {
+            db.execute(
+                "UPDATE orchestration_v2_effect_outbox SET status='succeeded' WHERE rowid=?1",
+                [row],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn purge_deleted(db: &Connection) -> Result<()> {
+    remove_attachments(db)?;
+    db.execute(
+        "UPDATE orchestration_v2_effect_outbox SET status='succeeded'
+         WHERE status='pending' AND effect_type IN('provider-session.detach','scheduled-tasks.cleanup',
+             'terminal.cleanup','preview.cleanup')
+           AND thread_id IN(SELECT thread_id FROM orchestration_v2_projection_threads
+             WHERE deleted_at IS NOT NULL)",
+        [],
+    )?;
+    db.execute(
+        "UPDATE orchestration_v2_effect_outbox SET status='succeeded'
+         WHERE status='pending' AND effect_type='attachment.cleanup'
+           AND json_extract(payload_json,'$.skipReferenced') IS 1
+           AND thread_id IN(SELECT thread_id FROM orchestration_v2_projection_threads
+             WHERE deleted_at IS NOT NULL)",
+        [],
+    )?;
     // A live run fork inherits history recursively. Pending merge-backs, delegates
     // and outstanding effects still need their source even when it was deleted.
     let predicate = CONTENT
@@ -46,6 +113,7 @@ fn purge_deleted(db: &Connection) -> Result<()> {
         }
         db.execute(&format!("DELETE FROM orchestration_events WHERE application_event_version=2 AND aggregate_kind='thread' AND stream_id=?1 AND {eligible} AND sequence<({head_sql})"),[&id])?;
         for sql in [
+            "UPDATE orchestration_v2_effect_outbox SET status='succeeded' WHERE thread_id=?1 AND effect_type='thread-content.purge' AND status='pending'",
             "DELETE FROM orchestration_v2_effect_outbox WHERE thread_id=?1 AND status IN('succeeded','cancelled')",
             "UPDATE orchestration_v2_effect_outbox SET payload_json=CASE WHEN json_type(payload_json,'$.title')='text' THEN json_set(payload_json,'$.title','Deleted thread') ELSE json_remove(payload_json,'$.feedback','$.answers') END,last_error=NULL WHERE thread_id=?1 AND status='failed'",
             "UPDATE orchestration_v2_legacy_imports SET transcript_imported_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE thread_id=?1 AND transcript_imported_at IS NULL",

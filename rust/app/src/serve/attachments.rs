@@ -216,7 +216,7 @@ pub(super) fn delete(authority: &auth::Authority, input: &Value) {
 
 pub(crate) fn delete_pending(dir: &Path, id: &str) {
     if attachment_segment(id) == Some("pending") {
-        delete_stored(dir, id);
+        let _ = delete_stored(dir, id);
     }
 }
 
@@ -226,9 +226,9 @@ pub(crate) fn attachment_segment(id: &str) -> Option<&str> {
 }
 
 /// Removes an attachment's stored file and its extracted text.
-pub(crate) fn delete_stored(dir: &Path, id: &str) {
+pub(crate) fn delete_stored(dir: &Path, id: &str) -> std::io::Result<()> {
     let Some((_, suffix)) = attachment_id(id) else {
-        return;
+        return Ok(());
     };
     let dir = dir.join("attachments");
     // An image id carries no extension, so each stored image type is tried.
@@ -236,10 +236,17 @@ pub(crate) fn delete_stored(dir: &Path, id: &str) {
         Some(ext) => vec![ext],
         None => IMAGE_TYPES.iter().map(|(_, ext)| *ext).collect(),
     };
+    let mut result = Ok(());
     for ext in extensions {
-        let _ = fs::remove_file(dir.join(format!("{id}.{ext}")));
-        let _ = fs::remove_file(dir.join(format!("{id}.{ext}.txt")));
+        for name in [format!("{id}.{ext}"), format!("{id}.{ext}.txt")] {
+            if let Err(error) = fs::remove_file(dir.join(name))
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                result = Err(error);
+            }
+        }
     }
+    result
 }
 
 #[derive(PartialEq, Eq)]

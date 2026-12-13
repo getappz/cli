@@ -92,6 +92,38 @@ async function cases({ db, server, cookie }) {
         attachments: [],
       },
     });
+    // The folder is not a checkout, and a second turn runs in it all the same.
+    const runsOf = () =>
+      db
+        .prepare(
+          "SELECT status FROM orchestration_v2_projection_runs WHERE thread_id=? ORDER BY ordinal",
+        )
+        .all("prompted-thread")
+        .map(({ status }) => status);
+    const settled = (count) =>
+      waitFor(
+        () => {
+          const runs = runsOf();
+          return runs.length === count &&
+            !runs.some((status) => /queued|preparing|starting|running/.test(status))
+            ? runs
+            : undefined;
+        },
+        () => "prompted-thread did not settle: " + JSON.stringify(runsOf()),
+      );
+    await settled(1);
+    seen.again = await answer("orchestration.dispatchCommand", {
+      type: "message.dispatch",
+      commandId: "message-again",
+      threadId: "prompted-thread",
+      messageId: "message-again",
+      text: "Go [answer]",
+      attachments: [],
+      createdBy: "user",
+      creationSource: "web",
+      dispatchMode: { type: "start_immediately" },
+    });
+    seen.runs = await settled(2);
     seen.titled = await launch("titled-thread", { title: "Ünïcode Títle" });
     seen.wordless = await launch("wordless-thread", { title: "!!!" });
     seen.clashFirst = await launch("one-same-suffix", { title: "Clash" });

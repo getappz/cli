@@ -1,4 +1,5 @@
 use super::{Result, str_field};
+use crate::provider_jobs::delete::Deleted;
 use rusqlite::{Transaction, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
@@ -9,7 +10,7 @@ pub(super) fn children(
     command: &str,
     now: &str,
     force: bool,
-) -> Result<()> {
+) -> Result<Deleted> {
     let mut stmt=tx.prepare("SELECT thread_id,payload_json FROM orchestration_v2_projection_threads WHERE project_id=? AND deleted_at IS NULL ORDER BY created_at DESC,thread_id")?;
     let rows = stmt
         .query_map([project], |r| {
@@ -19,17 +20,21 @@ pub(super) fn children(
     if !rows.is_empty() && !force {
         return Err(format!("Project {project} is not empty.").into());
     }
+    let mut deleted = Deleted::default();
     for (thread, raw) in rows {
         let cmd = format!("{command}:delete-thread:{thread}");
-        Delete {
-            tx,
-            thread: &thread,
-            cmd: &cmd,
-            now,
-        }
-        .apply(serde_json::from_str(&raw)?)?;
+        deleted.files.extend(
+            Delete {
+                tx,
+                thread: &thread,
+                cmd: &cmd,
+                now,
+            }
+            .apply(serde_json::from_str(&raw)?)?,
+        );
+        deleted.threads.push(thread);
     }
-    Ok(())
+    Ok(deleted)
 }
 /// One thread's deletion, recorded under `cmd`. Returns the attachments nothing else shows.
 pub(crate) fn thread(

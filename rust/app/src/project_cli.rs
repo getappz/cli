@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 mod deletion;
 pub(crate) use deletion::thread as delete_thread;
+use crate::provider_jobs::delete::Deleted;
 mod fields;
 mod folders;
 mod migration_log;
@@ -477,7 +478,10 @@ fn validate_folders(root: &Path, raw: &Value, kept: &[Value]) -> Result<Vec<Valu
     }
     Ok(folders::merge(root, out))
 }
-pub(crate) fn apply(tx: &Transaction<'_>, req: &Value) -> Result<(Value, Option<ProjectDefaults>)> {
+pub(crate) fn apply(
+    tx: &Transaction<'_>,
+    req: &Value,
+) -> Result<(Value, Option<ProjectDefaults>, Deleted)> {
     let id = str_field(req, "projectId")?;
     let cmd = str_field(req, "commandId")?;
     let kind = str_field(req, "type")?;
@@ -525,7 +529,7 @@ pub(crate) fn apply(tx: &Transaction<'_>, req: &Value) -> Result<(Value, Option<
     let receipt=tx.query_row("SELECT aggregate_id,command_type,status FROM orchestration_command_receipts WHERE command_id=?",[cmd],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional()?;
     if let Some((owner, cmd_type, status)) = receipt {
         if owner == id && cmd_type == command && status == "accepted" {
-            return Ok((snapshot(tx, id)?, None));
+            return Ok((snapshot(tx, id)?, None, Deleted::default()));
         }
         return Err("Command id is already in use.".into());
     }
@@ -544,6 +548,7 @@ pub(crate) fn apply(tx: &Transaction<'_>, req: &Value) -> Result<(Value, Option<
         }
     }
     let mut settings = fields::settings(&given);
+    let mut deleted = Deleted::default();
     // Settings writes are refused under a managed policy, so nothing is committed first.
     if settings.is_some() && !matches!(crate::policy_cli::installed_policy(), Ok(None)) {
         return Err("Project settings are managed by policy on this machine.".into());
@@ -587,7 +592,7 @@ pub(crate) fn apply(tx: &Transaction<'_>, req: &Value) -> Result<(Value, Option<
         if kind == "project.update" {
             update(tx, req, &given, &project, &now, &mut payload)?;
         } else {
-            deletion::children(
+            deleted = deletion::children(
                 tx,
                 id,
                 cmd,
@@ -605,7 +610,7 @@ pub(crate) fn apply(tx: &Transaction<'_>, req: &Value) -> Result<(Value, Option<
     let event = format!("event:command:{cmd}:{}", Uuid::new_v4());
     tx.execute("INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,command_id,correlation_id,actor_kind,payload_json,metadata_json,application_event_version) SELECT ?1,'project',?2,COALESCE(MAX(stream_version)+1,0),?3,?4,?5,?5,'client',?6,'{}',2 FROM orchestration_events WHERE aggregate_kind='project' AND stream_id=?2",params![event,id,kind_event,now,cmd,payload.to_string()])?;
     tx.execute("INSERT INTO orchestration_command_receipts(command_id,aggregate_kind,aggregate_id,accepted_at,result_sequence,status,command_type) VALUES (?1,'project',?2,?3,?4,'accepted',?5)",params![cmd,id,now,tx.last_insert_rowid(),command])?;
-    Ok((snapshot(tx, id)?, settings))
+    Ok((snapshot(tx, id)?, settings, deleted))
 }
 /// Fills the `project.meta-updated` payload and brings the project row in step with it.
 fn update(
@@ -733,6 +738,15 @@ fn update(
     Ok(())
 }
 pub(crate) fn mutate_request(dir: &Path, request: &Value) -> std::result::Result<Value, String> {
+    mutate_request_releasing(dir, request, |_| {})
+}
+
+/// `mutate_request` where a server runs: `release` closes what it holds for each deleted thread.
+pub(crate) fn mutate_request_releasing(
+    dir: &Path,
+    request: &Value,
+    release: impl FnMut(&str),
+) -> std::result::Result<Value, String> {
     let run = || -> Result<Value> {
         let mut db = Connection::open_with_flags(
             dir.join("statev2.sqlite"),
@@ -740,8 +754,9 @@ pub(crate) fn mutate_request(dir: &Path, request: &Value) -> std::result::Result
         )?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (project, settings) = apply(&tx, request)?;
+        let (project, settings, deleted) = apply(&tx, request)?;
         tx.commit()?;
+        deleted.clear(dir, release);
         let id = str_field(request, "projectId")?;
         crate::serve::save_project_settings(dir, id, settings)?;
         if request["type"] == "project.delete" {

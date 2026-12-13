@@ -6,6 +6,7 @@ use axum::extract::{
 mod guest_share;
 mod provider_auth;
 mod provider_install;
+mod provider_session;
 mod subscriptions;
 pub(super) use subscriptions::repository_changed;
 mod update;
@@ -277,10 +278,7 @@ fn dispatch_command(
         })
     } else if command_type == "thread.delete" {
         crate::provider_jobs::delete::dispatch(authority.dir(), payload, authorized, |thread| {
-            let _ = authority
-                .terminals
-                .rpc("terminal.close", &json!({"threadId":thread,"deleteHistory":true}));
-            authority.previews.close(thread, None);
+            authority.release_deleted_thread(thread)
         })
     } else {
         crate::provider_jobs::dispatch_browser_command(authority.dir(), payload, authorized)
@@ -1562,6 +1560,37 @@ async fn process(
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))
+                } else if let Some(method @ ("provider.mcpSignIn.start" | "provider.mcpSignIn.complete" | "provider.uploadFeedback")) = input["tag"].as_str() {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let payload = input["payload"].clone();
+                    let method = method.to_owned();
+                    tokio::task::spawn_blocking(move || {
+                        let method = method.as_str();
+                        let scope = if method == "provider.uploadFeedback" { "orchestration:operate" } else { "providers:manage" };
+                        if !a.has_scope(&session, scope) {
+                            return scope_denied(&request_id, scope);
+                        }
+                        let Ok(db) = shell::open(a.dir()) else { return exit(&request_id, None) };
+                        failure(&request_id, match method {
+                            "provider.uploadFeedback" => provider_session::upload_feedback(&db, &payload),
+                            _ => provider_session::mcp_sign_in(&db, &payload, method == "provider.mcpSignIn.complete"),
+                        })
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "orchestration.subscribePromptSuggestion" {
+                    // Rust produces no prompt suggestions, so the stream holds Node's `null` and stays open.
+                    if thread_id(&input).is_none() {
+                        exit(id, None)
+                    } else if !authority.has_scope(&sid, READ_SCOPE) {
+                        read_denied(id)
+                    } else if streams.start(id, &input) {
+                        json!({"_tag":"Chunk","requestId":id,"values":[null]})
+                    } else {
+                        exit(id, None)
+                    }
                 } else if input["tag"] == "provider.consumeResetCredit"
                     && input["payload"].get("sourceId").is_some()
                 {
@@ -2306,7 +2335,8 @@ async fn process(
                         if !a.has_scope(&session, OPERATE_SCOPE) {
                             return scope_denied(&request_id, OPERATE_SCOPE);
                         }
-                        match crate::project_cli::mutate_request(a.dir(), &payload) {
+                        let released = |thread: &str| a.release_deleted_thread(thread);
+                        match crate::project_cli::mutate_request_releasing(a.dir(), &payload, released) {
                             Ok(value) => exit(&request_id, Some(value)),
                             Err(message) => failure(
                                 &request_id,

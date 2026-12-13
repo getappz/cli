@@ -66,6 +66,11 @@ async function cases({ db, server }) {
     NodeAssert.deepEqual(value, expected);
     return value;
   };
+  const overrides = async () =>
+    JSON.parse(await NodeFSP.readFile(NodePath.join(server.state, "settings.json"), "utf8"))
+      .projectSettingsOverrides ?? {};
+  // The settings it started with override a project that does not exist.
+  seen.swept = await succeeds(overrides(), {});
   const other = NodePath.join(home, "other");
   const tree = NodePath.join(home, "trees", "other", "three");
   await NodeFSP.mkdir(other);
@@ -213,9 +218,6 @@ async function cases({ db, server }) {
     (await storedFiles()).filter((name) => name.startsWith(thread + "-")).length;
   const tabs = (thread) =>
     answer("preview.list", { threadId: thread }, (value) => value.sessions.length);
-  const overrides = async () =>
-    JSON.parse(await NodeFSP.readFile(NodePath.join(server.state, "settings.json"), "utf8"))
-      .projectSettingsOverrides ?? {};
   const deleted = (thread) =>
     db
       .prepare("SELECT deleted_at FROM orchestration_v2_projection_threads WHERE thread_id=?")
@@ -293,6 +295,7 @@ for (const [label, native] of [
   NodeTest.test(label + " project delete", { timeout: 600_000 }, async () => {
     const settings = (home) => ({
       worktreesDirectory: NodePath.join(home, "trees"),
+      projectSettingsOverrides: { forgotten: { defaultAutoPull: true } },
       providerInstances: {
         codex: { driver: "codex", enabled: true, config: { binaryPath: codex } },
       },

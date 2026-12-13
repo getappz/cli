@@ -724,7 +724,7 @@ fn execute(
         let policy = ExecutionPolicy::read(dir)?;
         policy.check_mode(&mode)?;
         let (provider, executable, item) = policy.driver(instance)?;
-        if plan && !matches!(provider, Provider::Codex | Provider::Claude) {
+        if plan && !matches!(provider, Provider::Codex | Provider::Claude | Provider::Cursor) {
             return Err("The selected provider does not support plan mode in the native server".into());
         }
         let environment = provider_configuration::environment(dir, instance, &item)?;

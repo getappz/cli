@@ -519,6 +519,9 @@ pub(crate) fn dispatch_browser_command(
         delivery_intent: Option<String>,
         dispatch_mode: Value,
         manual_continuation_of_run_id: Option<String>,
+        // Read from the raw input in `submit_tx`, which completes that plan.
+        #[serde(rename = "sourcePlanRef")]
+        _source_plan_ref: Option<Value>,
         // Read from the raw input in `submit_tx`, which stores it on the message.
         #[serde(rename = "context")]
         _context: Option<Value>,
@@ -1200,7 +1203,7 @@ fn prepare_submission(
             sel = fallback;
             provider = fallback_provider;
         }
-        if interaction == "plan" && !matches!(provider, Provider::Codex | Provider::Claude) {
+        if interaction == "plan" && !matches!(provider, Provider::Codex | Provider::Claude | Provider::Cursor) {
             return Err("The selected provider does not support plan mode in the native server".into());
         }
         (tid, target.to_owned(), Some(title.to_owned()), sel, mode.to_owned(), provider.driver())
@@ -1393,6 +1396,41 @@ fn records(context: Option<&Value>) -> &[Value] {
     context.and_then(|context| context["records"].as_array()).map_or(&[], Vec::as_slice)
 }
 
+/// Node's `completeSourcePlan`: the message that implements a proposed plan settles it.
+fn implement_plan(tx: &Transaction, source: &Value, project: &str, run: Option<&str>, at: &str) -> Result<()> {
+    let (Some(thread), Some(plan)) = (source["threadId"].as_str(), source["planId"].as_str()) else {
+        return Err("Invalid sourcePlanRef".into());
+    };
+    let (raw, source_project): (String, String) = tx.query_row(
+        "SELECT p.payload_json,t.project_id FROM orchestration_v2_projection_plans p
+         JOIN orchestration_v2_projection_threads t ON t.thread_id=p.thread_id
+         WHERE p.thread_id=?1 AND p.plan_id=?2 AND p.kind='proposed_plan'",
+        [thread, plan], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?.ok_or_else(|| format!("Proposed plan {plan} does not exist on thread {thread}."))?;
+    if source_project != project {
+        return Err(format!("Proposed plan {plan} belongs to a different project.").into());
+    }
+    let mut artifact: Value = serde_json::from_str(&raw)?;
+    if artifact["status"] != "active" {
+        return Err(format!("Proposed plan {plan} is not active.").into());
+    }
+    artifact["status"] = "completed".into();
+    tx.execute("UPDATE orchestration_v2_projection_plans SET status='completed',payload_json=?2 WHERE plan_id=?1",
+        params![plan, artifact.to_string()])?;
+    projection::event(tx, thread, artifact["runId"].as_str(), "plan.updated", &artifact, at)?;
+    if let Some(rid) = run {
+        let (tid, raw): (String, String) = tx.query_row(
+            "SELECT thread_id,payload_json FROM orchestration_v2_projection_runs WHERE run_id=?1",
+            [rid], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut payload: Value = serde_json::from_str(&raw)?;
+        payload["sourcePlanRef"] = source.clone();
+        tx.execute("UPDATE orchestration_v2_projection_runs SET payload_json=?2 WHERE run_id=?1",
+            params![rid, payload.to_string()])?;
+        projection::event(tx, &tid, Some(rid), "run.updated", &payload, at)?;
+    }
+    Ok(())
+}
+
 fn submit_tx(
     tx: &Transaction, dir: &Path, tool: &str, args: &Value, scopes: &[String], ceiling: &str,
     plan_only: bool, browser: Option<&BrowserIds>, claimed: &mut ClaimedAttachments,
@@ -1567,6 +1605,9 @@ fn submit_tx(
                 out["delivery"] = if status == "queued" { "queued" } else { "started" }.into();
             }
         }
+    }
+    if let Some(source) = browser.map(|browser| &browser.input["sourcePlanRef"]).filter(|source| !source.is_null()) {
+        implement_plan(tx, source, &project, out["runId"].as_str(), &at)?;
     }
     if let Some(launch) = workspace {
         launch.ready(setup)?;

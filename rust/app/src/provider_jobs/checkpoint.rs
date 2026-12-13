@@ -466,7 +466,12 @@ pub(super) fn rollback(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(query);
     let codex_rewound = !newer.is_empty()
-        && rewind_conversation(&tx, dir, thread, Path::new(&workspace), run_id.as_deref())?;
+        && match cursor_session(&tx, thread)? {
+            Some((session, instance)) => {
+                rewind_cursor(&tx, dir, thread, Path::new(&workspace), ordinal, &session, &instance)?
+            }
+            None => rewind_conversation(&tx, dir, thread, Path::new(&workspace), run_id.as_deref())?,
+        };
     let mut restore_error = None;
     if let Some((root, patch)) = files {
         if let Err(error) = run(
@@ -559,6 +564,65 @@ fn rewind_conversation(
         tx.execute("UPDATE native_provider_threads SET native_session=NULL WHERE thread_id=?1", [thread])?;
     }
     Ok(false)
+}
+
+/// The Grok Build agent the thread talks to, with its instance.
+fn cursor_session(tx: &Transaction, thread: &str) -> Result<Option<(String, String)>> {
+    Ok(tx.query_row(
+        "SELECT n.native_session,owner.instance FROM native_provider_threads n
+         JOIN native_provider_owner owner ON owner.thread_id=n.thread_id
+         JOIN orchestration_v2_projection_provider_threads p ON p.thread_id=n.thread_id
+           AND p.provider_thread_id='provider-thread:provider:cursor:native-thread:'||n.native_session
+         WHERE n.thread_id=?1",
+        [thread], |row| Ok((row.get(0)?, row.get(1)?))).optional()?)
+}
+
+/// Node's Grok Build rollback: the agent keeps everything through the last kept turn, and a
+/// rollback past its first turn starts a new agent.
+fn rewind_cursor(
+    tx: &Transaction,
+    dir: &Path,
+    thread: &str,
+    workspace: &Path,
+    ordinal: i64,
+    session: &str,
+    instance: &str,
+) -> Result<bool> {
+    let kept: Option<(String, String)> = tx.query_row(
+        "SELECT b.cursor,r.payload_json FROM orchestration_v2_projection_runs r
+         JOIN native_provider_boundaries b ON b.run_id=r.run_id AND b.session=?2
+         WHERE r.thread_id=?1 AND r.ordinal<=?3 AND r.status<>'rolled_back' AND r.provider_instance_id=?4
+         ORDER BY r.ordinal DESC LIMIT 1",
+        params![thread, session, ordinal, instance],
+        |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
+    let Some((run, payload)) = kept else {
+        // Turns from before boundaries were recorded: a new agent would silently forget them.
+        let unrecorded: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs
+             WHERE thread_id=?1 AND ordinal<=?2 AND status<>'rolled_back'
+               AND json_extract(payload_json,'$.providerThreadId')='provider-thread:provider:cursor:native-thread:'||?3)",
+            params![thread, ordinal, session], |row| row.get(0))?;
+        if unrecorded {
+            return Err("Grok Build did not record where this checkpoint ends in its conversation, so it cannot be rolled back.".into());
+        }
+        tx.execute("UPDATE native_provider_threads SET native_session=NULL WHERE thread_id=?1", [thread])?;
+        return Ok(false);
+    };
+    let selection = serde_json::from_str::<Value>(&payload)?["modelSelection"].clone();
+    let settings_lock = crate::serve::provider_configuration::lock_settings();
+    let policy = ExecutionPolicy::read(dir)?;
+    let mode: String = tx.query_row(
+        "SELECT runtime_mode FROM orchestration_v2_projection_threads WHERE thread_id=?1",
+        [thread], |row| row.get(0))?;
+    policy
+        .check_mode(&mode)
+        .map_err(|error| format!("{error} Switch this thread's mode to continue."))?;
+    let (_, _, item) = policy.driver(instance)?;
+    let environment = crate::serve::provider_configuration::environment(dir, instance, &item)?;
+    drop(settings_lock);
+    let launch = provider_run::cursor::Launch::new(dir, instance, thread, &selection, &environment)?;
+    provider_run::cursor::rewind(&launch, workspace, &mode, session, &run)?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -672,6 +736,97 @@ mod tests {
             .query_row("SELECT status FROM orchestration_v2_projection_runs WHERE run_id='second'", [], |row| row.get(0))
             .unwrap();
         assert_eq!(status, "completed");
+    }
+
+    /// A Grok Build plan turn offers "Implement plan", and a rollback rewinds its agent to the
+    /// kept turn, or starts a new agent when no turn is kept.
+    #[test]
+    fn grok_build_proposes_plans_and_rolls_its_conversation_back() {
+        crate::provider_run::cursor::signin::tests::fake_worker();
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        crate::migrations::startup::standalone(&dir.join("statev2.sqlite"), |_| Ok(())).unwrap();
+        let _workers = worker::prepare(dir, None).unwrap();
+        fs::write(dir.join("environment-id"), "environment").unwrap();
+        fs::write(dir.join("settings.json"), json!({"providerInstances":{
+            "grok":{"driver":"cursor","enabled":true,
+                "environment":[{"name":"CURSOR_API_KEY","value":"test-key","sensitive":false}]},
+            "codex":{"driver":"codex","enabled":true,"config":{"binaryPath":std::env::current_exe().unwrap()}}}})
+            .to_string()).unwrap();
+        let mut db = open(dir).unwrap();
+        let at = now();
+        let tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at,tracked_folders_json)
+            VALUES('project','Project',?1,'[]',?2,?2,'[]')", params![dir.to_str(), at]).unwrap();
+        let selection = json!({"instanceId":"grok","model":"auto","options":[]});
+        for thread in ["thread", "implementer"] {
+            let selection = if thread == "thread" { selection.clone() }
+                else { json!({"instanceId":"codex","model":"gpt-5","options":[]}) };
+            projection::create_thread(&tx, thread, "project", "Thread", &selection,
+                if thread == "thread" { "cursor" } else { "codex" }, "full-access",
+                "default", "web", None, None, None, None, &at).unwrap();
+        }
+        tx.execute("INSERT INTO native_provider_threads VALUES('thread','agent-1')", []).unwrap();
+        tx.execute("INSERT INTO native_provider_owner VALUES('thread','grok')", []).unwrap();
+        for (run, native_run) in [("first", "run-1"), ("second", "run-2")] {
+            projection::create_run(&tx, "thread", run, &format!("{run}-message"), &selection, "cursor",
+                "completed", false, None, &at).unwrap();
+            let native = provider_turn::start(&tx, run, Provider::Cursor, "grok", "agent-1", &at).unwrap();
+            provider_turn::item(&tx, run, &native,
+                &json!({"id":native_run,"type":"run_boundary","session":"agent-1"}), &at).unwrap();
+            if run == "first" {
+                for status in ["in_progress", "completed"] {
+                    provider_turn::item(&tx, run, &native,
+                        &json!({"id":"call-1","type":"proposed_plan","status":status,"text":"# Plan"}), &at).unwrap();
+                }
+            }
+        }
+        tx.execute("INSERT INTO orchestration_v2_projection_checkpoint_scopes
+            (scope_id,thread_id,node_id,kind,ordinal_within_parent,advances_app_run_count,created_at,payload_json)
+            VALUES('scope','thread','node:first','root_run',0,1,?1,json_object('cwd',?2))", params![at, dir.to_str()]).unwrap();
+        for (checkpoint, ordinal) in [("after-first", 1), ("start", 0)] {
+            tx.execute("INSERT INTO orchestration_v2_projection_checkpoints
+                (checkpoint_id,thread_id,scope_id,run_id,node_id,ordinal_within_scope,app_run_ordinal,status,captured_at,payload_json)
+                SELECT ?1,'thread','scope',(SELECT run_id FROM orchestration_v2_projection_runs WHERE ordinal=?2),
+                       'node:first',?2,?2,'ready',?3,json_object('ref','refs/t3/orchestration-v2/checkpoints/rust/test','cwd',?4)",
+                params![checkpoint, ordinal, at, dir.to_str()]).unwrap();
+        }
+        tx.commit().unwrap();
+        drop(db);
+
+        let plan = || -> (String, String) {
+            open(dir).unwrap().query_row(
+                "SELECT plan_id,status FROM orchestration_v2_projection_plans WHERE kind='proposed_plan'",
+                [], |row| Ok((row.get(0)?, row.get(1)?))).unwrap()
+        };
+        assert_eq!(plan(), ("plan:first:call-1".to_owned(), "active".to_owned()));
+        let send = |command: &str| super::super::dispatch_browser_command(dir, &json!({
+            "type":"message.dispatch","commandId":command,"threadId":"implementer","messageId":command,
+            "createdBy":"user","creationSource":"web","text":"Implement it","attachments":[],
+            "dispatchMode":{"type":"start_immediately"},
+            "sourcePlanRef":{"threadId":"thread","planId":"plan:first:call-1"}}), || true);
+        send("implement").unwrap();
+        assert_eq!(plan().1, "completed");
+        assert_eq!(send("again").unwrap_err().to_string(), "Proposed plan plan:first:call-1 is not active.");
+
+        // A rollback waits for the project's queued work.
+        open(dir).unwrap().execute("DELETE FROM native_provider_jobs", []).unwrap();
+        let restore = |checkpoint: &str| rollback(dir, &json!({"threadId":"thread","scopeId":"scope",
+            "checkpointId":checkpoint,"commandId":checkpoint,"restoreFiles":false}), || true).unwrap();
+        let requests = || fs::read_to_string(dir.join("requests.ndjson")).unwrap_or_default()
+            .lines().map(|line| serde_json::from_str::<Value>(line).unwrap()).collect::<Vec<_>>();
+        let session = || open(dir).unwrap().query_row(
+            "SELECT native_session FROM native_provider_threads WHERE thread_id='thread'", [],
+            |row| row.get::<_, Option<String>>(0)).unwrap();
+        restore("after-first");
+        let sent = requests();
+        assert_eq!(sent[0]["operation"], "resume");
+        assert_eq!(sent[0]["agentId"], "agent-1");
+        assert_eq!((&sent[1]["type"], &sent[1]["runId"]), (&json!("rewindAfterRun"), &json!("run-1")));
+        assert_eq!(session().as_deref(), Some("agent-1"));
+        restore("start");
+        assert_eq!(session(), None);
+        assert_eq!(requests().len(), sent.len());
     }
 
     #[test]

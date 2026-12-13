@@ -899,7 +899,7 @@ fn run_with_transport(
         Some((pool, instance, thread_id, ordinal)) if turn.provider == Provider::Codex => {
             codex_turn::run(pool, (instance, thread_id, ordinal), turn, active, force_stopped, response, steer, emit)
         }
-        _ if turn.plan && turn.provider != Provider::Claude => {
+        _ if turn.plan && !matches!(turn.provider, Provider::Claude | Provider::Cursor) => {
             Err("Plan mode requires a provider transport that supports it".into())
         }
         _ => run_turn(turn, active, emit),

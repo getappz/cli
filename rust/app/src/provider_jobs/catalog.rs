@@ -453,9 +453,9 @@ fn from_settings(dir: &Path, settings: &Value, claude: &[Value], checked_at: &st
             }
         };
         if matches!(provider, Provider::Kiro | Provider::Fx | Provider::Antigravity | Provider::LocalAcp | Provider::Cursor | Provider::OpenCode | Provider::Pi | Provider::Muse) {
-            // Neither has a plan mode or reports a context window; fx's status brings its runtime
-            // modes (`FX_SUPPORTED_RUNTIME_MODES`) and has no slash commands.
-            entry["showInteractionModeToggle"] = false.into();
+            // None reports a context window, and only Grok Build has a plan mode; fx's status brings
+            // its runtime modes (`FX_SUPPORTED_RUNTIME_MODES`) and has no slash commands.
+            entry["showInteractionModeToggle"] = (provider == Provider::Cursor).into();
             if matches!(provider, Provider::LocalAcp | Provider::Cursor | Provider::OpenCode | Provider::Pi | Provider::Muse) {
                 entry["supportedRuntimeModes"] = match provider {
                     Provider::Pi => json!(["approval-required", "auto-accept-edits", "full-access"]),
@@ -466,7 +466,7 @@ fn from_settings(dir: &Path, settings: &Value, claude: &[Value], checked_at: &st
                     Provider::OpenCode => json!(["approval-required", "auto-accept-edits", "full-access"]),
                     _ => json!(["approval-required"]),
                 };
-                entry["supportsConversationRollback"] = false.into();
+                entry["supportsConversationRollback"] = (provider == Provider::Cursor).into();
                 entry["supportsTextGeneration"] = false.into();
             }
             if provider == Provider::Kiro {
@@ -612,6 +612,16 @@ mod tests {
         // fx is off unless enabled.
         assert_eq!(providers[3]["status"], "disabled");
         assert_eq!(providers[3]["message"], "fx is disabled in Appz Studio settings.");
+    }
+
+    #[test]
+    fn grok_build_offers_plan_mode_and_rollback() {
+        let settings = json!({"providerInstances":{"grok":{"driver":"cursor","enabled":true}}});
+        let providers = from_settings(Path::new("catalog-test"), &settings, &[], "2026-12-08T00:00:00.000Z");
+        let grok = providers.iter().find(|p| p["instanceId"] == "grok").unwrap();
+        // Node's `CURSOR_PRESENTATION`.
+        assert_eq!(grok["showInteractionModeToggle"], true);
+        assert_eq!(grok["supportsConversationRollback"], true);
     }
 
     #[test]

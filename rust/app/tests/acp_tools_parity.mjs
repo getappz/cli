@@ -1,5 +1,6 @@
 // Runs one ACP turn full of tool calls on the Node server and on the Rust server, against the
-// same stand-in agent, and compares the work items each stored.
+// same stand-in agent, and compares the work items each stored and the saved MCP servers each
+// handed the agent.
 //   node rust/app/tests/acp_tools_parity.mjs rust/app/target/debug/appz-code[.exe]
 import * as NodeAssert from "node:assert/strict";
 import * as NodeChildProcess from "node:child_process";
@@ -17,6 +18,30 @@ NodeAssert.ok(build, "Pass the Rust server binary");
 const here = (path) => NodeURL.fileURLToPath(new URL(path, import.meta.url));
 const scratch = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-acp-tools-"));
 
+const variable = (name, value) => ({ name, value, sensitive: false });
+const stdio = (command, args = [], env = []) => ({
+  transport: { type: "stdio", command, args, env },
+});
+// A bare command on PATH and one that isn't, each reference form, a server naming an unset
+// variable, and a switched-off one.
+const savedServers = {
+  found: stdio(
+    "node",
+    ["--version", "${PARITY_MCP_ARG}"],
+    [variable("TOKEN", "${env:PARITY_MCP_TOKEN}"), variable("FALLBACK", "${PARITY_MCP_UNSET:-d}")],
+  ),
+  "not-found": stdio("t3-parity-no-such-command"),
+  unset: stdio("node", [], [variable("TOKEN", "${PARITY_MCP_UNSET}")]),
+  off: { enabled: false, ...stdio("node") },
+  web: {
+    transport: {
+      type: "http",
+      url: "https://example.invalid/${PARITY_MCP_ARG}",
+      headers: [variable("X-Token", "${PARITY_MCP_TOKEN}")],
+    },
+  },
+};
+
 async function run(executable, prefix, name) {
   const home = NodePath.join(scratch, name);
   const cwd = NodePath.join(home, "workspace");
@@ -25,6 +50,7 @@ async function run(executable, prefix, name) {
   NodeFS.writeFileSync(
     NodePath.join(home, "userdata", "settings.json"),
     JSON.stringify({
+      mcpServers: savedServers,
       // The native server runs local ACP agents only supervised.
       defaultRuntimeMode: "approval-required",
       providerInstances: {
@@ -52,6 +78,8 @@ async function run(executable, prefix, name) {
     NO_COLOR: "1",
     CI: "1",
     T3CODE_TELEMETRY_ENABLED: "false",
+    PARITY_MCP_ARG: "arg",
+    PARITY_MCP_TOKEN: "fixture-token",
   };
   const cli = (...args) =>
     NodeChildProcess.execFileSync(executable, [...prefix, ...args], {
@@ -159,7 +187,16 @@ async function run(executable, prefix, name) {
       };
     });
     // Node also shows its workspace preparation as a command with no native id.
-    return stored.filter((item) => item.type === "assistant_message" || item.nativeId);
+    const servers = JSON.parse(NodeFS.readFileSync(NodePath.join(cwd, "mcp-servers.json"), "utf8"));
+    // T3's own entries differ by server; only their presence is compared.
+    NodeAssert.ok(
+      servers.some((server) => server.name === "t3-code"),
+      `${name} passed no t3-code server`,
+    );
+    return {
+      items: stored.filter((item) => item.type === "assistant_message" || item.nativeId),
+      servers: servers.filter((server) => Object.hasOwn(savedServers, server.name)),
+    };
   } finally {
     child.kill();
     await closed;
@@ -168,15 +205,22 @@ async function run(executable, prefix, name) {
 
 try {
   const original = [here("../../../apps/server/src/bin.ts")];
-  const node = await run(process.execPath, original, "node");
-  const rust = await run(NodePath.resolve(build), [], "rust");
+  const { items: node, servers: nodeServers } = await run(process.execPath, original, "node");
+  const { items: rust, servers: rustServers } = await run(NodePath.resolve(build), [], "rust");
+  NodeAssert.deepEqual(nodeServers.map((server) => server.name).sort(), [
+    "found",
+    "not-found",
+    "web",
+  ]);
+  const byName = (servers) => servers.toSorted((a, b) => a.name.localeCompare(b.name));
+  NodeAssert.deepEqual(byName(rustServers), byName(nodeServers));
   const tools = (items) => items.filter((item) => item.nativeId);
   NodeAssert.equal(tools(node).length, 25, `Node stored ${tools(node).length} tool items`);
   NodeAssert.deepEqual(tools(rust), tools(node));
   // Replies and tool calls keep their order.
   const order = (items) => items.map((item) => item.nativeId ?? item.text);
   NodeAssert.deepEqual(order(rust), order(node));
-  console.log(`ok: ${tools(node).length} tool items match`);
+  console.log(`ok: ${tools(node).length} tool items and ${nodeServers.length} MCP servers match`);
 } finally {
   await NodeFS.promises
     .rm(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })

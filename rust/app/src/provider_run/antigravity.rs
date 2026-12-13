@@ -785,7 +785,7 @@ impl Session<'_> {
             .map_err(|error| setup_failure("authenticate", &error))?;
         let cwd = turn.cwd.display().to_string();
         // Antigravity takes http entries without advertising them (Node's `acceptsUnadvertisedHttpMcp`).
-        let mcp_servers = super::user_mcp::acp_session(&turn.user_mcp_servers, Vec::new(), &initialized, true);
+        let mcp_servers = super::local_acp::session_servers(turn, &initialized, true)?;
         let resumed = match &turn.resume {
             Some(session) => {
                 if initialized["agentCapabilities"]["sessionCapabilities"]["resume"].is_null() {

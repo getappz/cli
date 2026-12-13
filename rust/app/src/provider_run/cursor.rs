@@ -167,6 +167,17 @@ fn worker_command() -> Result<Command, String> {
     Ok(command)
 }
 
+pub(super) fn worker_servers(turn: &Turn) -> Result<serde_json::Map<String, Value>, String> {
+    let mut servers: serde_json::Map<_, _> = turn.user_mcp_servers.iter()
+        .map(|server| (server["name"].as_str().unwrap_or_default().to_owned(), super::user_mcp::claude(server, false)))
+        .collect();
+    for (name, mut server) in turn.mcp_servers()? {
+        server["type"] = json!("stdio");
+        servers.insert(name, server);
+    }
+    Ok(servers)
+}
+
 pub(crate) fn worker_available() -> bool {
     worker_command().is_ok()
 }
@@ -243,13 +254,7 @@ pub(super) fn run(
             .collect();
         json!({"text":turn.prompt,"images":images})
     };
-    let mut servers: serde_json::Map<_, _> = turn.user_mcp_servers.iter()
-        .map(|server| (server["name"].as_str().unwrap_or_default().to_owned(), super::user_mcp::claude(server, false)))
-        .collect();
-    for (name, mut server) in turn.mcp_servers()? {
-        server["type"] = json!("stdio");
-        servers.insert(name, server);
-    }
+    let servers = worker_servers(turn)?;
     let active = RefCell::new(active);
     let active = || (active.borrow_mut())();
     if !active() {

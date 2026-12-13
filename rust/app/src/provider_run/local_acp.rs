@@ -376,6 +376,13 @@ fn command_args(value: Option<&Value>) -> Result<Vec<String>, String> {
     }
 }
 
+/// The session's `mcpServers` for every ACP driver. `http` keeps unadvertised http entries.
+pub(super) fn session_servers(turn: &Turn, initialized: &Value, http: bool) -> Result<Vec<Value>, String> {
+    let proxy_tools = turn.local_acp.as_ref().is_some_and(|options| options.proxy_tools);
+    let own = acp_mcp_servers(turn.mcp_servers()?, proxy_tools);
+    Ok(super::user_mcp::acp_session(&turn.user_mcp_servers, own, initialized, http))
+}
+
 pub(super) fn run(
     turn: &Turn,
     active: impl FnMut() -> bool,
@@ -445,9 +452,7 @@ pub(super) fn run(
     {
         return Err("Local ACP agent does not support images".into());
     }
-    let proxy_tools = turn.local_acp.as_ref().is_some_and(|options| options.proxy_tools);
-    let own = acp_mcp_servers(turn.mcp_servers()?, proxy_tools);
-    let mcp_servers = super::user_mcp::acp_session(&turn.user_mcp_servers, own, &initialized, false);
+    let mcp_servers = session_servers(turn, &initialized, false)?;
     let capabilities = &initialized["agentCapabilities"];
     let (method, params) = if let Some(id) = &turn.resume {
         // Node's `setupSession`: load when advertised, else resume.

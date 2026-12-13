@@ -1124,6 +1124,43 @@ mod tests {
         assert!(codex.iter().any(|a| a.starts_with("mcp_servers.t3-code.command=")));
     }
 
+    #[test]
+    fn app_server_cursor_and_local_acp_launches_carry_saved_mcp_servers_under_t3s_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut user = user_mcp::launch_fixture();
+        user.push(serde_json::json!({"name":"t3-code","transport":{"type":"http","url":"https://user","headers":[]}}));
+        let turn = Turn {
+            environment: Vec::new(), launch_args: Vec::new(), local_acp: None, provider: Provider::Codex,
+            executable: std::env::current_exe().unwrap(), cwd: dir.path().to_owned(), model: None, effort: None,
+            service_tier: None, runtime_mode: "full-access".into(), plan: false, prompt: "hi".into(), resume: None,
+            fork_session: false, preview_thread_id: None, delivery_scope: Some((dir.path().to_owned(), "run".into())),
+            skill_state_dir: None, user_mcp_servers: user, antigravity: None, instance: None, cursor: None,
+            resume_cursor: None, images: Vec::new(), preview: None,
+        };
+        let gh = serde_json::json!({"command":"gh-mcp","args":["-v"],"env":{"TOKEN":"t"}});
+
+        let codex = codex_turn::thread_config(&turn).unwrap();
+        assert_eq!(codex["mcp_servers.gh"], gh);
+        assert_eq!(codex["mcp_servers.web"]["url"], "https://web");
+        assert_eq!(codex["mcp_servers.t3-code"]["args"][0], "__agent-mcp");
+
+        let cursor = cursor::worker_servers(&turn).unwrap();
+        assert_eq!((&cursor["gh"]["type"], &cursor["gh"]["command"], &cursor["gh"]["env"]), (&"stdio".into(), &gh["command"], &gh["env"]));
+        assert_eq!(cursor["web"]["url"], "https://web");
+        assert_eq!((&cursor["t3-code"]["type"], &cursor["t3-code"]["args"][0]), (&"stdio".into(), &"__agent-mcp".into()));
+
+        let turn = Turn { user_mcp_servers: user_mcp::launch_fixture(), provider: Provider::LocalAcp, ..turn };
+        let names = |initialized| -> Vec<String> {
+            local_acp::session_servers(&turn, &initialized, false).unwrap().iter()
+                .map(|server| server["name"].as_str().unwrap().to_owned()).collect()
+        };
+        assert_eq!(names(serde_json::json!({})), ["t3_delivered_files", "t3-code", "gh"]);
+        assert_eq!(
+            names(serde_json::json!({"agentCapabilities":{"mcpCapabilities":{"http":true}}})),
+            ["t3_delivered_files", "t3-code", "gh", "web"]
+        );
+    }
+
 
     #[test]
     fn executable_cache_distinguishes_two_instance_paths() {

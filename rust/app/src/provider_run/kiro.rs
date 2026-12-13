@@ -45,7 +45,7 @@ pub(super) fn run(
         .request_while("initialize", initialize(), setup, active, refuse)
         .map_err(|error| failure("initialize", error))?;
     let cwd = turn.cwd.display().to_string();
-    let mcp_servers = super::user_mcp::acp_session(&turn.user_mcp_servers, Vec::new(), &initialized, false);
+    let mcp_servers = super::local_acp::session_servers(turn, &initialized, false)?;
     let (session, opened) = match &turn.resume {
         Some(session) => {
             let params = json!({"sessionId":session,"cwd":cwd,"mcpServers":mcp_servers});

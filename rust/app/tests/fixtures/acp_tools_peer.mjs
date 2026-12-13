@@ -1,4 +1,7 @@
 // A stand-in ACP agent for `acp_tools_parity.mjs`: one turn of tool calls in the shapes agents send.
+// The session's MCP servers are written into its workspace for the test to compare.
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 import * as NodeReadline from "node:readline";
 
 const send = (message) =>
@@ -166,13 +169,24 @@ function turn() {
 }
 
 NodeReadline.createInterface({ input: process.stdin }).on("line", (line) => {
-  const { id, method } = JSON.parse(line);
+  const { id, method, params } = JSON.parse(line);
   if (id === undefined || method === undefined) return;
   switch (method) {
     case "initialize":
-      send({ id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } });
+      send({
+        id,
+        result: {
+          protocolVersion: 1,
+          agentCapabilities: { mcpCapabilities: { http: true } },
+          authMethods: [],
+        },
+      });
       break;
     case "session/new":
+      NodeFS.writeFileSync(
+        NodePath.join(params.cwd, "mcp-servers.json"),
+        JSON.stringify(params.mcpServers),
+      );
       send({ id, result: { sessionId: "fixture" } });
       break;
     case "session/prompt":

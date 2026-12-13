@@ -77,6 +77,9 @@ pub(crate) use catalog::{
     instance_config, instances, valid_instance_id, with_custom_models,
 };
 mod launch_worktree;
+mod workspace_move;
+pub(crate) use launch_worktree::add_repository;
+pub(crate) use workspace_move::{WorkspaceMove, checkpoint_pending, move_workspace};
 pub(crate) mod link_request;
 pub(crate) mod secret_request;
 mod worktree_freshness;
@@ -213,7 +216,7 @@ fn resolve_instance(item: &Value, instance: &str, listed_if_disabled: bool) -> R
     let executable = cfg[key].as_str().map(str::trim).filter(|value| !value.is_empty()).unwrap_or(default);
     Ok((provider, crate::serve::provider_configuration::expand_home_path(executable).into()))
 }
-pub(crate) use control::{force_stop, stop_instance_sessions, stop_thread};
+pub(crate) use control::{agent_stop_reason, force_stop, stop_instance_sessions, stop_thread};
 pub(crate) use organize::{adopt_folder, unfinished_work};
 pub(crate) use worker::{acp_launch, prepare, settled_epoch, wait_settled};
 
@@ -1526,7 +1529,7 @@ fn submit_tx(
         }
     }
     if let Some(launch) = workspace {
-        launch.setup = setup;
+        launch.ready(setup)?;
     }
     if title.is_some() {
         out["projectId"] = project.into();

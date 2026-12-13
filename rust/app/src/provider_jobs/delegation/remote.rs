@@ -399,11 +399,11 @@ fn follow_once(dir: &Path, parent: &str, id: &str) -> Result<bool> {
     match waited {
         Ok(None) => Ok(false),
         Ok(Some((status, text))) => {
-            complete(dir, parent, id, status, &text, false)?;
+            complete(dir, parent, id, status, &text, Report::Ran)?;
             Ok(true)
         }
         Err((code, message)) if is_final(dir, code, environment)? => {
-            complete(dir, parent, id, "failed", &message, false)?;
+            complete(dir, parent, id, "failed", &message, Report::Ran)?;
             Ok(true)
         }
         Err((_, message)) => Err(message.into()),
@@ -498,17 +498,25 @@ pub(super) fn stop_pending(dir: &Path, parent: &str, id: &str) -> Result<bool> {
     let result = text_of(pending, "result");
     let key = format!("stop:{id}");
     match stop_there(dir, &thread, remote, &key, pending["reason"].as_str()) {
-        Ok(_) => complete(dir, parent, id, status, result, true)?,
+        Ok(_) => complete(dir, parent, id, status, result, Report::Stopped)?,
         Err((code, message)) if is_final(dir, code, text_of(remote, "environmentId"))? => {
             let label = text_of(remote, "label");
             let result = format!(
                 "{result} It could not be stopped in {label} and may still run there: {message}"
             );
-            complete(dir, parent, id, status, &result, false)?;
+            complete(dir, parent, id, status, &result, Report::Unstopped)?;
         }
         Err((_, message)) => return Err(message.into()),
     }
     Ok(true)
+}
+
+#[derive(PartialEq)]
+enum Report {
+    /// The run there ended by itself, or can no longer be followed.
+    Ran,
+    Stopped,
+    Unstopped,
 }
 
 /// Completes the task here with how its thread there ended. The first result stands.
@@ -518,7 +526,7 @@ fn complete(
     id: &str,
     status: &str,
     result: &str,
-    stopped: bool,
+    report: Report,
 ) -> Result<()> {
     let at = now();
     let mut db = open(dir)?;
@@ -528,12 +536,16 @@ fn complete(
         else {
             return Ok(());
         };
+        // Ended here first: the stopper records that, not the run it interrupted there.
+        if report == Report::Ran && task["pendingStop"].is_object() {
+            return Ok(());
+        }
         let record = thread_record(tx, parent)?.ok_or("The parent thread is gone")?;
         task["status"] = status.into();
         task["result"] = result.into();
         task["completedAt"] = at.clone().into();
         task["updatedAt"] = at.clone().into();
-        task["remoteChild"]["stoppedThere"] = stopped.into();
+        task["remoteChild"]["stoppedThere"] = (report == Report::Stopped).into();
         if let Some(fields) = task.as_object_mut() {
             fields.remove("pendingStop");
         }

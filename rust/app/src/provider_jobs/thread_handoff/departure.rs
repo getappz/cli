@@ -720,3 +720,113 @@ pub(crate) async fn run(dir: PathBuf) {
         .await;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        step(dir, None, args).unwrap()
+    }
+
+    fn checkout() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        git(dir, &["init", "--quiet", "--initial-branch=work"]);
+        for (key, value) in [
+            ("user.name", "Test"),
+            ("user.email", "test@example.invalid"),
+            ("commit.gpgsign", "false"),
+            ("core.autocrlf", "false"),
+        ] {
+            git(dir, &["config", key, value]);
+        }
+        fs::write(dir.join(".gitignore"), "secret\n").unwrap();
+        git(dir, &["add", ".gitignore"]);
+        git(dir, &["commit", "--quiet", "-m", "initial"]);
+        tmp
+    }
+
+    #[test]
+    fn a_move_carries_uncommitted_work_without_touching_the_checkout() {
+        let tmp = checkout();
+        let dir = tmp.path();
+        fs::write(dir.join("note"), "unfinished").unwrap();
+        fs::write(dir.join("secret"), "stays").unwrap();
+        let before = git(dir, &["status", "--porcelain"]);
+        let packed = pack(dir, "abc").unwrap().unwrap();
+        assert_eq!(packed.branch.as_deref(), Some("work"));
+        assert_eq!(packed.tip, git(dir, &["rev-parse", "HEAD"]));
+        assert!(!packed.bundle.is_empty());
+        let files = git(dir, &["ls-tree", "--name-only", &packed.snapshot]);
+        assert_eq!(files.lines().collect::<Vec<_>>(), [".gitignore", "note"]);
+        assert_eq!(git(dir, &["status", "--porcelain"]), before);
+        assert_eq!(git(dir, &["for-each-ref", "refs/t3code"]), "");
+        assert!(!dir.join(".git/t3-handoff-index-abc").exists());
+    }
+
+    #[test]
+    fn a_move_leaves_git_out_of_a_plain_directory_and_refuses_lfs_files() {
+        let plain = tempfile::tempdir().unwrap();
+        assert!(pack(plain.path(), "abc").unwrap().is_none());
+        let tmp = checkout();
+        let pointer = format!(
+            "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 3\n",
+            "a".repeat(64)
+        );
+        fs::write(tmp.path().join("large"), pointer).unwrap();
+        assert_eq!(
+            pack(tmp.path(), "abc").err().unwrap(),
+            "Thread moves do not support repositories with Git LFS files."
+        );
+    }
+
+    #[test]
+    fn a_message_sent_after_accepting_keeps_the_thread_here() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        crate::migrations::startup::standalone(&dir.join("statev2.sqlite"), |_| Ok(())).unwrap();
+        let mut db = open(dir).unwrap();
+        let tx = db.transaction().unwrap();
+        let selection = json!({"instanceId":"codex","model":"gpt-5"});
+        projection::create_thread(
+            &tx,
+            "local",
+            "project",
+            "Thread",
+            &selection,
+            "codex",
+            "approval-required",
+            "default",
+            "web",
+            None,
+            None,
+            None,
+            None,
+            &now(),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let pending = json!({"state":"pending","handoffId":"h","environmentId":"there",
+            "label":"There","acceptedAt":"2026-01-02T03:00:00.000Z"});
+        set_handoff(dir, "local", None, Some(pending.clone()), None).unwrap();
+        assert_eq!(
+            set_handoff(dir, "local", None, Some(pending), None).unwrap_err()["message"],
+            "This thread's move is pending, not absent."
+        );
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_messages
+             (message_id,thread_id,role,streaming,created_at,updated_at,payload_json,search_text)
+             VALUES ('m','local','user',0,?1,?1,?2,'wait')",
+            params![
+                "2026-01-02T03:00:00.001Z",
+                json!({"role":"user","text":"wait","createdAt":"2026-01-02T03:00:00.001Z"})
+                    .to_string()
+            ],
+        )
+        .unwrap();
+        settle(dir, "local");
+        let (_, thread) = read_thread(dir, "local").unwrap();
+        assert!(thread.get("handoff").is_none());
+    }
+}

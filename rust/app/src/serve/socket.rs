@@ -135,10 +135,14 @@ fn read_denied(id: &RpcId) -> Value {
 fn scope_denied(id: &RpcId, scope: &str) -> Value {
     let legacy_scope = match scope {
         "filesystem:read" | "diagnostics:read" => READ_SCOPE,
-        "settings:write" | "providers:manage" | "preview:operate" | "environment:maintain" => {
-            OPERATE_SCOPE
-        }
+        "settings:write"
+        | "providers:manage"
+        | "preview:operate"
+        | "environment:maintain"
+        | "source-control:write"
+        | "filesystem:write" => OPERATE_SCOPE,
         "terminal:read" => "terminal:operate",
+        "relay:configure" => "relay:write",
         _ => scope,
     };
     failure(
@@ -2174,6 +2178,7 @@ async fn process(
                             | "pullRequests.setReaction"
                             | "pullRequests.requestReviewers"
                             | "pullRequests.setLabels"
+                            | "pullRequests.generateReviewGuide"
                     );
                     tokio::task::spawn_blocking(move || {
                         let scope = if needs_operate {
@@ -2195,6 +2200,7 @@ async fn process(
                     matches!(
                         *t,
                         "issues.list" | "issues.detail" | "issues.comments" | "issues.candidates"
+                            | "issues.templates"
                     )
                         || super::issues::rpc::writes(t)
                 }) {
@@ -2213,6 +2219,30 @@ async fn process(
                             return scope_denied(&request_id, scope);
                         }
                         match super::issues::rpc::handle(a.dir(), &tag, &payload) {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(cause) => failure(&request_id, cause),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if let Some(tag) = input["tag"].as_str().filter(|t| {
+                    *t == "issueTrackers.list" || super::issues::trackers::writes(t)
+                }) {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let tag = tag.to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        let scope = if super::issues::trackers::writes(&tag) {
+                            "settings:write"
+                        } else {
+                            READ_SCOPE
+                        };
+                        if !a.has_scope(&session, scope) {
+                            return scope_denied(&request_id, scope);
+                        }
+                        match super::issues::trackers::handle(a.dir(), &tag, &payload) {
                             Ok(value) => exit(&request_id, Some(value)),
                             Err(cause) => failure(&request_id, cause),
                         }
@@ -2344,12 +2374,24 @@ mod scope_tests {
 
     #[test]
     fn legacy_scopes_map_to_the_operate_scope_like_the_node_contract() {
-        for scope in ["settings:write", "providers:manage"] {
+        for scope in [
+            "settings:write",
+            "providers:manage",
+            "preview:operate",
+            "environment:maintain",
+            "source-control:write",
+            "filesystem:write",
+        ] {
             let denied = scope_denied(&RpcId::Unsigned(1), scope);
             let error = &denied["exit"]["cause"][0]["error"];
             assert_eq!(error["requiredScope"], OPERATE_SCOPE, "{scope}");
             assert_eq!(error["requiredPermission"], scope);
         }
+        let denied = scope_denied(&RpcId::Unsigned(1), "relay:configure");
+        assert_eq!(
+            denied["exit"]["cause"][0]["error"]["requiredScope"],
+            "relay:write"
+        );
         let denied = scope_denied(&RpcId::Unsigned(1), "diagnostics:read");
         assert_eq!(
             denied["exit"]["cause"][0]["error"]["requiredScope"],

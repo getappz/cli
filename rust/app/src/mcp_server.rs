@@ -38,6 +38,7 @@ mod worktree;
 
 pub(crate) use search::client as client_thread_search;
 
+use crate::serve::issues::mcp as issue_tools;
 const TOOLS: &[(&str, &str)] = &[
     ("t3_project_list", "List projects. Pages can shift."),
     ("t3_project_read", "Read one project: workspace and saved scripts."),
@@ -62,6 +63,9 @@ const TOOLS: &[(&str, &str)] = &[
     ("t3_thread_configure", "Read a thread's provider, model, and modes, or set its provider, model, and options with `modelSelection`. Omit `threadId` for this thread. Permission modes stay. Values from `orchestrator_capabilities`."),
     ("t3_thread_update", "Rename a thread (`action:'rename'` with `title`) or regenerate its title. Omit `threadId` for this thread. Workspace and branch cannot change here."),
     ("create_threads", "Create new top-level threads in this checkout. Not delegation. One thread or its own worktree: `t3_thread_launch`. Project, branch, and worktree inherit."),
+    ("delegate_task", "Start one child agent with only `task`. No parent history. Separate checkout or PR per child: `isolation:'worktree'`. Keep `taskId` for `task_status` and `task_cancel`. No secrets in `task`."),
+    ("task_status", "Read one delegated task you started. Do not call it on a running task before its completion wakes you. `workState`: working, waiting_for_children, result_available. A finished turn with live child work is not done. `summary`: final result. Reading it marks it delivered."),
+    ("task_cancel", "Stop one delegated task by `taskId`. Stops its running and queued turns, its delegates, and its PR watches, including later runs in its child thread. A finished task keeps its result."),
     ("t3_thread_import", "Create a thread here that continues a conversation handed off from another T3 Code environment. `messages` become its history; `continuationPrompt` starts its first run. A retry with the same `source` returns the same thread."),
     ("t3_submit_output", "Submit JSON matching the output schema requested for your current run."),
     ("send_to_user", "Show the user a Markdown message in this thread, exactly as written, before your turn ends. Use it for content the user must read in full mid-turn, such as a draft, a code block, or what a question you are about to ask refers to. Don't repeat it in your reply."),
@@ -90,6 +94,7 @@ const TOOLS: &[(&str, &str)] = &[
 ];
 fn tool_schema(name: &str) -> Value {
     if pull_requests::serves(name) {return pull_requests::schema(name)}
+    if issue_tools::serves(name) {return issue_tools::schema(name)}
     if preview_tabs::serves(name) {return preview_tabs::schema(name)}
     if matches!(name,"schedule_task"|"list_scheduled_tasks"|"delete_scheduled_task"|"run_scheduled_task_now") {return crate::serve::scheduled_tasks::mcp::schema(name)}
     let integer = json!({"type":"integer"});
@@ -421,6 +426,32 @@ fn tool_schema(name: &str) -> Value {
             props["clientRequestId"] = json!({"type":"string","maxLength":256});
             required.push("threads");
         }
+        "delegate_task" => {
+            let choice = |values: &[&str], description: &str| json!({"type":"string","enum":values,"description":description});
+            props["task"] = json!({"type":"string","maxLength":120000});
+            props["target"] = json!({"type":"object","properties":{
+                "providerInstanceId":{"type":"string","description":"Provider instance id from `orchestrator_capabilities`."},
+                "driverKind":{"type":"string","description":"Prefer `providerInstanceId`."},
+                "model":{"type":"string"},
+                "options":{"description":"Ids vary by provider; see `orchestrator_capabilities`. Given values override inherited. [] or {} clears."}}});
+            props["title"] = json!({"type":"string","maxLength":512});
+            props["role"] = json!({"type":"string","enum":["implementation","research","review","design","test","general"]});
+            props["isolation"] = choice(&["shared","worktree"], "'shared' (default): parent checkout. 'worktree': new prepared checkout from the parent commit, for a separate checkout or PR per child. Uncommitted edits stay out.");
+            props["mode"] = choice(&["async","wait"], "Default 'async'. 'wait' only if this turn needs the result. A question or approval ends the wait.");
+            props["timeoutMs"] = json!({"type":"number","description":"Mode 'wait' only. At most 45 s. A timeout does not cancel the child."});
+            props["clientRequestId"] = json!({"type":"string","maxLength":256});
+            props["runtimeMode"] = choice(&["inherit","approval-required","auto-accept-edits","auto","full-access"], "Omit unless the user asks for a supervised child. Narrow modes pause for human approval, not read-only. Above yours is rejected.");
+            props["interactionMode"] = json!({"type":"string","enum":["inherit","default","plan"]});
+            required.push("task");
+        }
+        "task_status" | "task_cancel" => {
+            props["taskId"] = string.clone();
+            required.push("taskId");
+            if name == "task_cancel" {
+                props["reason"] = json!({"type":"string","maxLength":2000});
+                props["clientRequestId"] = json!({"type":"string","maxLength":256});
+            }
+        }
         "t3_queue" => {
             props["action"] = json!({"type":"string","enum":queue::ACTIONS});
             for key in ["threadId", "queuedRunId", "targetRunId", "text"] {
@@ -514,8 +545,8 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
         "ping" => json!({}),
         "tools/list" => {
             let links_on = crate::environment_cli::enabled(dir);
-            json!({"tools":TOOLS.iter().chain(pull_requests::TOOLS).chain(preview_tabs::TOOLS).filter(|(name,_)|
-                (!(matches!(*name, "t3_submit_output" | "t3_worktree_status" | "html_render" | "html_preview" | "send_to_user" | "create_threads") || preview_tabs::serves(name))
+            json!({"tools":TOOLS.iter().chain(issue_tools::TOOLS).chain(pull_requests::TOOLS).chain(preview_tabs::TOOLS).filter(|(name,_)|
+                (!(matches!(*name, "t3_submit_output" | "t3_worktree_status" | "html_render" | "html_preview" | "send_to_user" | "create_threads" | "delegate_task" | "task_status" | "task_cancel") || preview_tabs::serves(name))
                     || principal.thread_id.is_some())
                     && (links_on || !links::TOOLS.contains(name))
                     // A linked environment's handoff calls this; nothing else is offered it.
@@ -534,10 +565,10 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
             let tool = params["name"].as_str().unwrap_or("").to_owned();
             // Node hides these from a client outside a thread, so it cannot find them, and does
             // not register a thread's own status for such a client.
-            if (!TOOLS.iter().any(|(name, _)| *name == tool) && !pull_requests::serves(&tool)
+            if (!TOOLS.iter().any(|(name, _)| *name == tool) && !pull_requests::serves(&tool) && !issue_tools::serves(&tool)
                 && !(preview_tabs::serves(&tool) && principal.thread_id.is_some()))
                 || (links::TOOLS.contains(&tool.as_str()) && !crate::environment_cli::enabled(dir))
-                || (matches!(tool.as_str(), "t3_worktree_status" | "send_to_user" | "create_threads") && principal.thread_id.is_none())
+                || (matches!(tool.as_str(), "t3_worktree_status" | "send_to_user" | "create_threads" | "delegate_task" | "task_status" | "task_cancel") && principal.thread_id.is_none())
                 || (tool == "t3_thread_import" && !principal.peer_link)
             {
                 return rpc_error(
@@ -550,7 +581,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
             // This tool's refusals carry their own code.
             let plain = pull_requests::serves(&tool);
             let preview = tool == "html_preview";
-            let coded = plain || preview
+            let coded = plain || preview || issue_tools::serves(&tool)
                 || preview_tabs::serves(&tool)
                 || matches!(
                     tool.as_str(),
@@ -587,6 +618,9 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                         | "unlink_issue"
                         | "create_threads"
                         | "t3_thread_import"
+                        | "delegate_task"
+                        | "task_status"
+                        | "task_cancel"
                 )
                 // A forwarded call's refusal keeps the code the linked environment gave it.
                 || args.get("environmentId").is_some_and(|v| !v.is_null());
@@ -664,6 +698,15 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                     return crate::provider_jobs::create_threads(&dir, &principal, &args)
                         .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
                 }
+                let delegation = match tool.as_str() {
+                    "delegate_task" => Some(crate::provider_jobs::delegate_task(&dir, &principal, &args)),
+                    "task_status" => Some(crate::provider_jobs::task_status(&dir, &principal, &args)),
+                    "task_cancel" => Some(crate::provider_jobs::task_cancel(&dir, &principal, &args)),
+                    _ => None,
+                };
+                if let Some(result) = delegation {
+                    return result.map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
                 if tool == "t3_thread_import" {
                     return crate::provider_jobs::thread_import(&dir, &principal, &args)
                         .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
@@ -699,6 +742,15 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                         return Err(READ_ONLY_ATTACHMENT.into());
                     }
                     return pull_requests::call(&dir, &principal, &tool, &args);
+                }
+                if issue_tools::serves(&tool) {
+                    if !issue_tools::reads(&tool) && !principal.scopes.iter().any(|s| s == "orchestration:operate") {
+                        return Err(READ_ONLY_ATTACHMENT.into());
+                    }
+                    return issue_tools::call(&dir, principal.thread_id.as_deref(), &tool, &args, &|tag, payload| {
+                        crate::serve::issues::rpc::handle(&dir, tag, payload)
+                    })
+                    .map_err(|error| error.to_string());
                 }
                 if matches!(tool.as_str(), "link_issue" | "unlink_issue") {
                     if !principal.scopes.iter().any(|s| s == "orchestration:operate") {

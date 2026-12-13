@@ -16,11 +16,11 @@ pub(crate) const CHILD_REPORT_NEXT: &str =
 /// A refusal with the code Node's tool reports.
 pub(crate) type Refusal = (&'static str, String);
 
-fn visible(link: &Value) -> bool {
+pub(super) fn visible(link: &Value) -> bool {
     link["source"] != DISMISSED
 }
 
-fn key_of(link: &Value) -> Key {
+pub(super) fn key_of(link: &Value) -> Key {
     forge_urls::normalize(
         link["host"].as_str().unwrap_or_default(),
         link["repository"].as_str().unwrap_or_default(),
@@ -76,7 +76,7 @@ fn links_of(thread: &Value) -> Vec<Value> {
 }
 
 struct Change<'a> {
-    key: Key,
+    pub(crate) key: Key,
     /// `None` unlinks.
     link: Option<(&'a str, &'a str, Option<&'a str>)>,
 }
@@ -248,9 +248,9 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
 }
 
 /// The pull request a tool call names, resolved against the thread's project.
-struct Target {
-    key: Key,
-    url: String,
+pub(crate) struct Target {
+    pub(crate) key: Key,
+    pub(crate) url: String,
 }
 
 impl Target {
@@ -260,7 +260,7 @@ impl Target {
 }
 
 /// `resolveTarget`: a URL, or a repository and number on the named or the project's host.
-fn resolve(
+pub(crate) fn resolve(
     args: &Value,
     remote: Option<&forge_urls::Remote>,
 ) -> std::result::Result<Target, Refusal> {
@@ -542,7 +542,7 @@ pub(crate) fn linked_threads(dir: &Path, input: &Value) -> Result<Value> {
 }
 
 /// The caller's thread, and its project's remote unless the project is gone.
-fn caller_thread(
+pub(crate) fn caller_thread(
     dir: &Path,
     principal: &McpPrincipal,
 ) -> std::result::Result<(Value, Option<Option<forge_urls::Remote>>), String> {
@@ -718,7 +718,10 @@ pub(crate) fn mcp_call(
         let message = message.to_owned();
         move |_: Box<dyn std::error::Error + Send + Sync>| ("invalid_request", message)
     };
-    let failure = if tool.starts_with("unlink") {
+    let watching = tool.ends_with("watch_pull_request");
+    let failure = if watching {
+        "Could not change whether the pull request is watched."
+    } else if tool.starts_with("unlink") {
         "Could not unlink the pull request."
     } else if tool.starts_with("list") {
         "Could not list the pull request."
@@ -788,6 +791,32 @@ pub(crate) fn mcp_call(
             .collect::<Vec<_>>()
     };
     match tool {
+        "watch_pull_request" | "unwatch_pull_request" => {
+            let target = resolve_own()?;
+            let watch = tool == "watch_pull_request";
+            let set = super::pull_request_watch_reactor::set_watching(
+                dir,
+                thread_id,
+                &target.key,
+                &target.url,
+                watch,
+                args["until"].as_str(),
+            )
+            .map_err(|error| ("invalid_request", error.to_string()))?;
+            let mut result = target.json();
+            result["watching"] = set.watching.into();
+            result["wasWatching"] = set.was_watching.into();
+            if let Some(checks) = set.checks_state {
+                result["checksState"] = checks.into();
+            }
+            if let Some(state) = set.state {
+                result["state"] = state.into();
+                result["next"] = format!("This PR is already {state}, so there is nothing to watch. Report that and end your turn.").into();
+            } else if set.checks_state == Some("passing") {
+                result["next"] = "Checks already pass on this head, so no wake will come for them. Act on that now; the watch still wakes you on later changes.".into();
+            }
+            Ok(result)
+        }
         "link_pull_request" => {
             let target = resolve_own()?;
             let already = linked(&target.key);

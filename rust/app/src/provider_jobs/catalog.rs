@@ -191,6 +191,37 @@ fn claude_entries(now_ms: i64) -> Vec<ClaudeModel> {
     models
 }
 
+/// The capabilities and effort map Node's `scopeClaudeModelCatalog` holds for a slug or alias,
+/// with the instance's `customModels`; `None` for a model it does not describe.
+pub(crate) fn claude_model_options(custom: &Value, model: &str) -> Option<(Value, Value)> {
+    let custom: Vec<&Value> = custom.as_array().into_iter().flatten().collect();
+    let slug = |raw: &Value| raw.as_str().or_else(|| raw["slug"].as_str()).map(|slug| slug.trim().to_owned());
+    let models = claude_models(chrono::Utc::now().timestamp_millis());
+    let built_in = models.iter().find(|entry| entry["slug"] == model);
+    if built_in.is_none()
+        && let Some(raw) = custom
+            .iter()
+            .find(|raw| raw["capabilities"].is_object() && slug(raw).as_deref() == Some(model))
+    {
+        return Some((with_ultracode_toggle(raw["capabilities"].clone()), Value::Null));
+    }
+    // A custom slug takes its name back from a built-in model's aliases.
+    let taken = |alias: &str| custom.iter().any(|raw| slug(raw).is_some_and(|slug| slug.eq_ignore_ascii_case(alias)));
+    let entry = built_in.or_else(|| {
+        models.iter().find(|entry| {
+            entry["aliases"].as_array().into_iter().flatten().filter_map(Value::as_str)
+                .any(|alias| alias.eq_ignore_ascii_case(model) && !taken(alias))
+        })
+    })?;
+    let manifest: Value = serde_json::from_str(MODEL_MANIFEST).unwrap_or(Value::Null);
+    let catalog = &manifest["providers"]["claudeAgent"];
+    let profile = catalog["models"].as_array().into_iter().flatten()
+        .find(|item| item["slug"] == entry["slug"])
+        .and_then(|item| item["profile"].as_str())
+        .map_or(&Value::Null, |name| &catalog["profiles"][name]);
+    Some((entry["capabilities"].clone(), profile["adapter"]["claudeCode"]["effortMap"].clone()))
+}
+
 /// Node's `withUltracodeToggle`: the manifest's Ultracode effort level becomes its own toggle.
 /// Ultracode ran at Extra High, so a model offering it keeps that level, made the default when
 /// Ultracode was.
@@ -397,11 +428,22 @@ fn from_settings(dir: &Path, settings: &Value, claude: &[Value], checked_at: &st
                     && crate::serve::provider_configuration::check_executable(
                         dir, instance, item, provider, executable.clone(),
                     ).is_ok());
-                json!({"installed":installed,"version":null,"auth":{"status":"unknown"},
+                let mut status = json!({"installed":installed,"version":null,"auth":{"status":"unknown"},
                     "status":if !enabled {"disabled"} else if installed {"ready"}
                         else if registry_agent && executable.as_os_str().is_empty() {"warning"}
                         else {"error"},
-                    "checkedAt":checked_at})
+                    "checkedAt":checked_at});
+                // Rust does not probe these, so it names the missing CLI as Node's probe does.
+                let missing = match provider {
+                    Provider::Pi => Some("Pi CLI (`pi`) is not installed or not on PATH. Install with `npm install -g --ignore-scripts @earendil-works/pi-coding-agent`."),
+                    Provider::OpenCode => Some("OpenCode CLI (`opencode`) is not installed or not on PATH."),
+                    Provider::Muse => Some("Muse Code CLI (`muse`) was not found. Install Muse Code and run `muse login` on this T3 server host."),
+                    _ => None,
+                };
+                if let Some(message) = missing.filter(|_| enabled && !installed) {
+                    status["message"] = message.into();
+                }
+                status
             }
             Provider::Antigravity => {
                 let config = crate::serve::provider_configuration::antigravity_config(
@@ -522,6 +564,25 @@ mod tests {
             json!([{"slug":"fixture-model","name":"fixture-model","isCustom":true,"capabilities":null},
                 {"slug":"second","name":"Second","isCustom":true,"capabilities":null}])
         );
+    }
+
+    #[test]
+    fn a_missing_cli_without_a_probe_is_named_as_node_names_it() {
+        let gone = Path::new("catalog-test").join("no-such-cli");
+        let settings = json!({"providerInstances":{
+            "muse":{"driver":"muse","enabled":true,"config":{"binaryPath":gone}},
+            "opencode":{"driver":"opencode","enabled":true,"config":{"binaryPath":gone}},
+            "pi":{"driver":"pi","enabled":true,"config":{"binaryPath":gone}},
+            "piOff":{"driver":"pi","enabled":false,"config":{"binaryPath":gone}}
+        }});
+        let providers = from_settings(Path::new("catalog-test"), &settings, &[], "2026-12-08T00:00:00.000Z");
+        let message = |id: &str| {
+            providers.iter().find(|p| p["instanceId"] == id).unwrap()["message"].clone()
+        };
+        assert!(message("muse").as_str().unwrap().starts_with("Muse Code CLI (`muse`) was not found."));
+        assert_eq!(message("opencode"), "OpenCode CLI (`opencode`) is not installed or not on PATH.");
+        assert!(message("pi").as_str().unwrap().starts_with("Pi CLI (`pi`) is not installed"));
+        assert_eq!(message("piOff"), Value::Null);
     }
 
     #[test]

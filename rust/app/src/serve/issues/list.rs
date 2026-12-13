@@ -1,6 +1,9 @@
-//! `issues.list`: one search per repository the live projects track, merged newest first.
+//! `issues.list`: one search per repository or team the live projects track, merged newest first.
+use super::azure;
+use super::gitlab;
 use super::rpc::{actor, capabilities, message, nodes, state, translate, trimmed};
-use super::{Binding, TRACKER, project_bindings, valid_scope};
+use super::standalone::{Api, Failure, Standalone};
+use super::{Binding, TRACKER, bound, project_bindings, valid_scope};
 use crate::serve::pull_requests;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -12,11 +15,13 @@ const CONCURRENCY: usize = 4;
 struct Project {
     id: String,
     title: String,
+    root: String,
     bindings: Vec<Binding>,
 }
 
-/// A GraphQL query on one host; the error is the wire error it becomes.
-type Query<'a> = dyn Fn(&str, &str, Value) -> Result<Value, Value> + Sync + 'a;
+/// One GraphQL query on a binding's tracker: the query itself for GitHub, the operation's name
+/// for Linear. The error is the wire error it becomes.
+type Query<'a> = dyn Fn(&Binding, &str, Value) -> Result<Value, Value> + Sync + 'a;
 
 fn projects(db: &rusqlite::Connection, input: &Value) -> rusqlite::Result<Vec<Project>> {
     let mut statement = db.prepare(
@@ -33,6 +38,7 @@ fn projects(db: &rusqlite::Connection, input: &Value) -> rusqlite::Result<Vec<Pr
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let excluded = input["excludeProjectIds"].as_array();
+    let bound = bound(db)?;
     Ok(rows
         .into_iter()
         .filter(|(id, ..)| {
@@ -42,9 +48,10 @@ fn projects(db: &rusqlite::Connection, input: &Value) -> rusqlite::Result<Vec<Pr
                 && excluded.is_none_or(|all| !all.iter().any(|e| e == id.as_str()))
         })
         .map(|(id, title, root)| Project {
+            bindings: project_bindings(&bound, &id, &root),
             id,
             title,
-            bindings: project_bindings(&root),
+            root,
         })
         .collect())
 }
@@ -57,11 +64,139 @@ pub(super) fn handle(dir: &Path, input: &Value) -> Result<Value, Value> {
             json!({"_tag":"IssueOperationError","operation":"listProjects",
                 "detail":"The project list could not be read."})
         })?;
-    Ok(list(&projects, input, &|host, query, variables| {
+    Ok(list(&projects, input, &|binding, query, variables| {
+        if let Some(kind) = Standalone::of(binding.tracker) {
+            return kind.api(dir, binding.account.as_deref())(query, variables)
+                .map_err(|error| error.wire(kind.tracker(), "list"));
+        }
+        let host = &binding.host;
+        if binding.tracker == gitlab::TRACKER || binding.tracker == azure::TRACKER {
+            let owner = projects.iter().find(|p| p.bindings.contains(binding));
+            let cwd = owner.map_or(dir, |p| Path::new(&p.root));
+            return if binding.tracker == azure::TRACKER {
+                azure::api(cwd)(query, variables)
+            } else {
+                gitlab::api(host, cwd)(query, variables)
+            }
+            .map_err(|error| error.wire(binding.tracker, "list"));
+        }
         pull_requests::github_token(dir, host)
             .and_then(|token| pull_requests::github_graphql(host, &token, query, variables))
             .map_err(|error| translate("list", &error))
     }))
+}
+
+/// Node's `viewerKey`: accounts of one tracker share its host.
+fn viewer_key(binding: &Binding) -> String {
+    match &binding.account {
+        None => binding.host.clone(),
+        Some(account) => format!("{} {account}", binding.host),
+    }
+}
+
+/// Node's `listCursorKey`, lower case so a scope keeps its cursor whoever spells it.
+fn cursor_key(binding: &Binding) -> String {
+    let scope = binding.scope.to_lowercase();
+    match &binding.account {
+        None => format!("{} {scope}", binding.host),
+        Some(account) => format!("{} {account}/{scope}", binding.host),
+    }
+}
+
+/// Runs a standalone adapter over the injected reads, keeping the wire error a read failed
+/// with, which the adapter's own failure type cannot carry.
+fn standalone<T>(
+    binding: &Binding,
+    query: &Query,
+    run: impl FnOnce(&Api) -> Result<T, Failure>,
+) -> Result<T, Value> {
+    let refused = std::cell::RefCell::new(None);
+    let api = |operation: &str, variables: Value| {
+        query(binding, operation, variables).map_err(|error| {
+            refused.replace(Some(error));
+            Failure {
+                reason: "failed",
+                detail: String::new(),
+                retry_at: None,
+            }
+        })
+    };
+    run(&api).map_err(|error| {
+        refused
+            .take()
+            .unwrap_or_else(|| error.wire(binding.tracker, "list"))
+    })
+}
+
+fn viewer_of(binding: &Binding, query: &Query) -> Result<String, Value> {
+    if let Some(kind) = Standalone::of(binding.tracker) {
+        return standalone(binding, query, |api| kind.viewer(api));
+    }
+    if binding.tracker == gitlab::TRACKER {
+        return standalone(binding, query, gitlab::viewer);
+    }
+    if binding.tracker == azure::TRACKER {
+        return Ok(azure::VIEWER.to_owned());
+    }
+    let data = query(binding, VIEWER, json!({}))?;
+    Ok(data["viewer"]["login"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned())
+}
+
+/// One scope's page as list entries, and the cursor after it.
+fn page(
+    binding: &Binding,
+    input: &Value,
+    viewer: Option<&str>,
+    cursor: Option<&Value>,
+    limit: u64,
+    query: &Query,
+) -> Result<(Vec<Value>, Value), Value> {
+    if let Some(kind) = Standalone::of(binding.tracker) {
+        return standalone(binding, query, |api| {
+            kind.list(api, &binding.scope, input, viewer, cursor, limit)
+        });
+    }
+    if binding.tracker == gitlab::TRACKER {
+        return standalone(binding, query, |api| {
+            gitlab::list(api, &binding.scope, input, viewer, cursor, limit)
+        });
+    }
+    if binding.tracker == azure::TRACKER {
+        return standalone(binding, query, |api| {
+            azure::list(api, &binding.host, &binding.scope, input, cursor, limit)
+        });
+    }
+    let variables = json!({"q":search(input, &binding.scope, viewer),
+        "cursor":cursor,"rows":limit});
+    let data = query(binding, SEARCH, variables)?;
+    let found = &data["search"];
+    let entries = nodes(found)
+        .filter_map(|issue| {
+            let number = issue["number"].as_u64()?;
+            Some(json!({
+                "key":number.to_string(),"displayKey":format!("#{number}"),
+                "title":issue["title"],"url":issue["url"],"author":actor(&issue["author"]),
+                "state":state(issue),
+                "createdAt":issue["createdAt"],"updatedAt":issue["updatedAt"],
+                "closedAt":trimmed(&issue["closedAt"]),
+                "assignees":nodes(&issue["assignees"]).map(actor)
+                    .filter(|a| !a.is_null()).collect::<Vec<_>>(),
+                "labels":nodes(&issue["labels"]).filter_map(|label| Some(json!({
+                    "name":trimmed(&label["name"])?,"color":trimmed(&label["color"])
+                }))).collect::<Vec<_>>(),
+                "commentCount":issue["comments"]["totalCount"].as_u64().unwrap_or(0),
+            }))
+        })
+        .collect();
+    let next = if found["pageInfo"]["hasNextPage"] == true {
+        found["pageInfo"]["endCursor"].clone()
+    } else {
+        Value::Null
+    };
+    Ok((entries, next))
 }
 
 /// Quoted, so no character in it can start a qualifier of its own.
@@ -114,31 +249,36 @@ fn list(projects: &[Project], input: &Value, query: &Query) -> Value {
         .unwrap_or(DEFAULT_LIMIT)
         .clamp(1, 100);
     let involved = input["involvement"].as_str().is_some_and(|i| i != "all");
-    // Worktrees of one repository are separate projects; read each repository once.
+    // Worktrees of one repository are separate projects; read each scope once.
     let mut scopes: Vec<(String, &Project, &Binding)> = Vec::new();
-    let mut hosts: BTreeMap<&str, HashSet<&str>> = BTreeMap::new();
+    let mut hosts: BTreeMap<&str, (&str, HashSet<&str>)> = BTreeMap::new();
+    let mut accounts: HashMap<&str, HashSet<String>> = HashMap::new();
     for project in projects {
         for binding in &project.bindings {
-            hosts.entry(&binding.host).or_default().insert(&project.id);
-            let key = format!("{} {}", binding.host, binding.scope);
+            hosts
+                .entry(&binding.host)
+                .or_insert_with(|| (binding.tracker, HashSet::new()))
+                .1
+                .insert(&project.id);
+            let key = cursor_key(binding);
             if wanted_host.as_ref().is_none_or(|h| *h == binding.host)
-                && valid_scope(&binding.scope)
+                && (binding.tracker != TRACKER || valid_scope(&binding.scope))
                 && !scopes.iter().any(|(k, ..)| *k == key)
             {
+                accounts
+                    .entry(&binding.host)
+                    .or_default()
+                    .insert(viewer_key(binding));
                 scopes.push((key, project, binding));
             }
         }
     }
-    let mut viewers: HashMap<&str, Result<String, Value>> = HashMap::new();
+    let mut viewers: HashMap<String, Result<String, Value>> = HashMap::new();
     if involved {
         for (.., binding) in &scopes {
-            viewers.entry(&binding.host).or_insert_with(|| {
-                let data = query(&binding.host, VIEWER, json!({}))?;
-                Ok(data["viewer"]["login"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned())
-            });
+            viewers
+                .entry(viewer_key(binding))
+                .or_insert_with(|| viewer_of(binding, query));
         }
     }
     let continuing = input["cursors"].as_object();
@@ -147,16 +287,15 @@ fn list(projects: &[Project], input: &Value, query: &Query) -> Value {
         .filter(|(key, ..)| continuing.is_none_or(|c| c.contains_key(key)))
         .collect();
     let read = |(key, _, binding): &(String, &Project, &Binding)| {
-        let viewer = match viewers.get(binding.host.as_str()) {
+        let viewer = match viewers.get(&viewer_key(binding)) {
             Some(Ok(viewer)) => Some(viewer.as_str()),
             Some(Err(error)) => return Err(error.clone()),
             None => None,
         };
-        let variables = json!({"q":search(input, &binding.scope, viewer),
-            "cursor":continuing.and_then(|c| c.get(key)),"rows":limit});
-        query(&binding.host, SEARCH, variables)
+        let cursor = continuing.and_then(|c| c.get(key));
+        page(binding, input, viewer, cursor, limit, query)
     };
-    let mut entries = Vec::new();
+    let mut entries: Vec<Value> = Vec::new();
     let mut errors = Vec::new();
     let mut next = Map::new();
     let mut usable = HashSet::new();
@@ -173,18 +312,18 @@ fn list(projects: &[Project], input: &Value, query: &Query) -> Value {
                 .collect()
         });
         for ((key, project, binding), page) in chunk.iter().copied().zip(pages) {
-            let data = match page {
-                Ok(data) => data,
+            let (found, cursor) = match page {
+                Ok(page) => page,
                 Err(error) => {
                     if let Some(cursor) = continuing.and_then(|c| c.get(key)) {
                         next.insert(key.clone(), cursor.clone());
                     }
                     if error["_tag"] == "IssueUnavailableError" {
-                        unusable.insert(binding.host.as_str(), message(&error));
+                        unusable.insert(viewer_key(binding), message(&error));
                     } else {
                         usable.insert(binding.host.as_str());
                     }
-                    let title = if project.bindings.len() > 1 {
+                    let title = if project.bindings.iter().any(|b| b.scope != binding.scope) {
                         format!("{} ({})", project.title, binding.scope)
                     } else {
                         project.title.clone()
@@ -195,29 +334,16 @@ fn list(projects: &[Project], input: &Value, query: &Query) -> Value {
                 }
             };
             usable.insert(binding.host.as_str());
-            let found = &data["search"];
-            for issue in nodes(found) {
-                let Some(number) = issue["number"].as_u64() else {
-                    continue;
-                };
-                entries.push(json!({
-                    "tracker":TRACKER,"host":binding.host,"scope":binding.scope,
-                    "projectId":project.id,"projectTitle":project.title,
-                    "key":number.to_string(),"displayKey":format!("#{number}"),
-                    "title":issue["title"],"url":issue["url"],"author":actor(&issue["author"]),
-                    "state":state(issue),
-                    "createdAt":issue["createdAt"],"updatedAt":issue["updatedAt"],
-                    "closedAt":trimmed(&issue["closedAt"]),
-                    "assignees":nodes(&issue["assignees"]).map(actor)
-                        .filter(|a| !a.is_null()).collect::<Vec<_>>(),
-                    "labels":nodes(&issue["labels"]).filter_map(|label| Some(json!({
-                        "name":trimmed(&label["name"])?,"color":trimmed(&label["color"])
-                    }))).collect::<Vec<_>>(),
-                    "commentCount":issue["comments"]["totalCount"].as_u64().unwrap_or(0),
-                }));
+            for mut entry in found {
+                entry["tracker"] = binding.tracker.into();
+                entry["host"] = binding.host.clone().into();
+                entry["scope"] = binding.scope.clone().into();
+                entry["projectId"] = project.id.clone().into();
+                entry["projectTitle"] = project.title.clone().into();
+                entries.push(entry);
             }
-            if found["pageInfo"]["hasNextPage"] == true {
-                next.insert(key.clone(), found["pageInfo"]["endCursor"].clone());
+            if !cursor.is_null() {
+                next.insert(key.clone(), cursor);
             }
         }
     }
@@ -226,24 +352,39 @@ fn list(projects: &[Project], input: &Value, query: &Query) -> Value {
     } else {
         "updatedAt"
     };
-    // GitHub writes every timestamp in one UTC shape, so text order is time order.
-    entries.sort_by(|a, b| b[sort].as_str().cmp(&a[sort].as_str()));
+    // Linear writes milliseconds and GitHub does not, so text order is not time order.
+    let time = |entry: &Value| {
+        entry[sort]
+            .as_str()
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .map(|at| at.timestamp_millis())
+    };
+    entries.sort_by_key(|entry| std::cmp::Reverse(time(entry)));
     let trackers: Vec<Value> = hosts
         .iter()
-        .map(|(host, projects)| {
-            let detail = unusable.get(host).filter(|_| !usable.contains(host));
-            json!({"tracker":TRACKER,"host":host,"projectCount":projects.len(),
-                "capabilities":capabilities(),"configured":detail.is_none(),"detail":detail})
+        .map(|(host, (tracker, projects))| {
+            // The host is unusable only when every account read failed for want of a credential.
+            let details: Option<Vec<&String>> = accounts
+                .get(host)
+                .and_then(|all| all.iter().map(|account| unusable.get(account)).collect());
+            let detail = details
+                .filter(|_| !usable.contains(host))
+                .and_then(|details| details.first().copied());
+            let capabilities =
+                Standalone::of(tracker).map_or_else(capabilities, Standalone::capabilities);
+            json!({"tracker":tracker,"host":host,"projectCount":projects.len(),
+                "capabilities":capabilities,"configured":detail.is_none(),"detail":detail})
         })
         .collect();
     let viewers: Map<String, Value> = viewers
         .into_iter()
-        .filter_map(|(host, viewer)| Some((host.to_owned(), viewer.ok()?.into())))
+        .filter_map(|(key, viewer)| Some((key, viewer.ok()?.into())))
         .collect();
     json!({"viewers":viewers,"trackers":trackers,"entries":entries,"errors":errors,
         "nextCursors":next,
         "scopes":scopes.iter().map(|(_, project, binding)| json!({"projectId":project.id,
-            "tracker":TRACKER,"host":binding.host,"scope":binding.scope})).collect::<Vec<_>>()})
+            "tracker":binding.tracker,"host":binding.host,"scope":binding.scope}))
+            .collect::<Vec<_>>()})
 }
 
 const VIEWER: &str = "query { viewer { login } }";
@@ -264,14 +405,18 @@ const SEARCH: &str = "query($q: String!, $cursor: String, $rows: Int!) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::serve::issues::linear;
 
     fn project(id: &str, scope: &str) -> Project {
         Project {
             id: id.into(),
             title: id.into(),
+            root: String::new(),
             bindings: vec![Binding {
+                tracker: TRACKER,
                 host: "github.com".into(),
                 scope: scope.into(),
+                account: None,
             }],
         }
     }
@@ -290,9 +435,9 @@ mod tests {
                 return Err(json!({"_tag":"IssueOperationError","detail":"no"}));
             }
             let at = if q.contains("repo:o/a ") {
-                "2026-01-01"
+                "2026-01-01T00:00:00Z"
             } else {
-                "2026-02-01"
+                "2026-02-01T00:00:00Z"
             };
             Ok(json!({"search":{"nodes":[{"number":1,"updatedAt":at}],
                 "pageInfo":{"hasNextPage":q.contains("repo:o/b"),"endCursor":"next"}}}))
@@ -308,6 +453,70 @@ mod tests {
         assert_eq!(result["errors"][0]["projectId"], "broken");
         assert_eq!(result["trackers"][0]["projectCount"], 4);
         assert_eq!(result["trackers"][0]["configured"], true);
+    }
+
+    #[test]
+    fn a_gitlab_project_is_listed_with_its_viewer() {
+        let mut project = project("lab", "g/sub/app");
+        project.bindings[0].tracker = gitlab::TRACKER;
+        project.bindings[0].host = "gitlab.com".into();
+        let input = json!({"state":"open","involvement":"authored"});
+        let result = list(&[project], &input, &|_, path, _| {
+            Ok(if path == "user" {
+                json!({"username":"me"}).to_string().into()
+            } else {
+                assert!(path.contains("author_username=me"));
+                json!([{"iid":3,"title":"t","web_url":"u","created_at":"2026-01-01T00:00:00Z",
+                    "updated_at":"2026-01-01T00:00:00Z"}])
+                .to_string()
+                .into()
+            })
+        });
+        assert_eq!(result["entries"][0]["tracker"], "gitlab");
+        assert_eq!(result["entries"][0]["displayKey"], "#3");
+        assert_eq!(result["viewers"]["gitlab.com"], "me");
+        assert_eq!(result["trackers"][0]["configured"], true);
+    }
+
+    #[test]
+    fn a_bound_team_is_listed_beside_the_repository_and_fails_on_its_own() {
+        let mut both = project("a", "o/a");
+        both.bindings.insert(
+            0,
+            Binding {
+                tracker: linear::TRACKER,
+                host: linear::HOST.into(),
+                scope: "ENG".into(),
+                account: Some("2".into()),
+            },
+        );
+        let projects = [both];
+        let read = |refuse: bool| {
+            list(
+                &projects,
+                &json!({"involvement":"assigned"}),
+                &|_, query, _| match query {
+                    "T3Viewer" | "T3Issues" if refuse => Err(json!({
+                        "_tag":"IssueUnavailableError","tracker":"linear","detail":"no key"})),
+                    "T3Viewer" => Ok(json!({"viewer":{"displayName":"ada"}})),
+                    "T3Issues" => Ok(json!({"issues":{"nodes":[{"identifier":"ENG-1",
+                        "updatedAt":"2026-03-01T00:00:00.500Z","state":{"type":"started"}}],
+                        "pageInfo":{"hasNextPage":true,"endCursor":"c"}}})),
+                    VIEWER => Ok(json!({"viewer":{"login":"me"}})),
+                    _ => Ok(json!({"search":{"nodes":[{"number":1,
+                        "updatedAt":"2026-03-01T00:00:00Z"}]}})),
+                },
+            )
+        };
+        let result = read(false);
+        assert_eq!(result["entries"][0]["key"], "ENG-1");
+        assert_eq!(result["entries"][1]["tracker"], "github");
+        assert_eq!(result["viewers"]["linear.app 2"], "ada");
+        assert_eq!(result["nextCursors"], json!({"linear.app 2/eng":"c"}));
+        let refused = read(true);
+        assert_eq!(refused["errors"][0]["message"], "no key");
+        assert_eq!(refused["errors"][0]["projectTitle"], "a (ENG)");
+        assert_eq!(refused["entries"].as_array().unwrap().len(), 1);
     }
 
     #[test]

@@ -43,6 +43,7 @@ mod gc;
 mod git_branch;
 mod git_branch_name;
 mod forge_probe;
+mod git_create_pr;
 mod git_fetch;
 mod git_message;
 mod git_pr;
@@ -66,12 +67,14 @@ pub(crate) mod pull_request_list;
 pub(crate) mod pull_request_options;
 pub(crate) mod pull_request_merge;
 pub(crate) mod pull_request_read;
+pub(crate) mod pull_request_review_guide;
 pub(crate) mod pull_request_respond;
 pub(crate) mod pull_request_review;
 pub(crate) mod pull_request_update;
 mod preview_sessions;
 pub(crate) mod issues;
 mod pull_requests;
+pub(crate) use pull_requests::handle as pull_request_handle;
 pub(crate) use pull_requests::create as pull_request_create;
 pub(crate) use pull_requests::{snapshots as pull_request_snapshots, stack::stack as pull_request_stack};
 pub(crate) mod managed_projects;
@@ -1412,7 +1415,7 @@ async fn run(config: Config) -> Result<()> {
     };
     shared.set(ready).map_err(|_| "Server ready twice")?;
     // Clients take the runtime file as the sign that requests are served.
-    tmp.persist(&state)?;
+    crate::environment_id::replace(tmp.into_temp_path(), &state, || Ok(false))?;
     let _published = Published(state);
     if staged {
         let (accepted, wait_for_http) = tokio::sync::oneshot::channel();

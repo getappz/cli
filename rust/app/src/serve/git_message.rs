@@ -1,4 +1,4 @@
-//! Commit messages the server writes when the client sends none.
+//! Commit messages the server writes when the client sends none, and pull request content.
 
 use super::git_vcs::{git_cmd, git_error};
 use serde_json::{Value, json};
@@ -16,6 +16,108 @@ description after the colon with a lowercase word, never a proper noun or acrony
 commitlint rejects a capitalized description.";
 const REPO_CONVENTIONS: &str =
     "Follow the repository's established commit message style when examples are available.";
+
+const CONVENTIONAL_CHANGE_REQUEST: &str = "Keep the change request title concise. When the \
+listed commits use Conventional Commits, write the title as a Conventional Commit subject too, for \
+example 'feat(web): add a recorder', with the narrowest accurate type, a scope only when obvious, \
+and a lowercase description. Otherwise do not force Conventional Commit syntax into the title.";
+const CHANGE_REQUEST_CONVENTIONS: &str = "Follow the repository's established change request title \
+and body style when examples are available.";
+
+/// What a pull request would hold, as the prompt describes it.
+pub(super) struct Range<'a> {
+    pub(super) base: &'a str,
+    pub(super) head: &'a str,
+    pub(super) commits: String,
+    pub(super) stat: String,
+    pub(super) patch: String,
+    pub(super) template: Option<String>,
+}
+
+/// Asks the project's source control writer for a pull request's title and body.
+pub(super) fn change_request(
+    state: &Path,
+    project: Option<&str>,
+    dir: &Path,
+    range: &Range,
+) -> Result<(String, String), Value> {
+    let refused = |detail: String| json!({"_tag":"TextGenerationError","operation":"generatePrContent","detail":detail});
+    let settings = crate::provider_jobs::settings(state).map_err(|e| refused(e.to_string()))?;
+    let schema = json!({
+        "type":"object","properties":{"title":{"type":"string"},"body":{"type":"string"}},
+        "required":["title","body"],"additionalProperties":false,
+    });
+    let mut lines = vec![
+        "You write source control change request content.",
+        "This is a new writing task, not a continuation of the supplied conversation.",
+        "Return a JSON object with keys: title, body.",
+        "Rules:",
+        "- title should be concise and specific",
+    ];
+    if range.template.is_some() {
+        lines.extend([
+            "- body must be markdown and follow the repository change request template structure",
+            "- fill in the template sections appropriately for this change",
+            "- drop HTML comments from the template in the generated body",
+            "- keep the template's markdown structure",
+        ]);
+    } else {
+        lines.extend([
+            "- body must be markdown and include headings '## Summary' and '## Testing'",
+            "- under Summary, provide short bullet points",
+            "- under Testing, include bullet points with concrete checks or 'Not run' where appropriate",
+        ]);
+    }
+    let mut lines: Vec<String> = lines.into_iter().map(str::to_owned).collect();
+    let instructions = instructions(dir, style(&settings, project), true);
+    if !instructions.trim().is_empty() {
+        lines.extend([
+            String::new(),
+            "Additional instructions:".into(),
+            limit(instructions.trim(), INSTRUCTIONS_MAX),
+        ]);
+    }
+    if let Some(template) = &range.template {
+        lines.extend([
+            String::new(),
+            "Repository change request template:".into(),
+            limit(template, 8_000),
+        ]);
+    }
+    lines.extend([
+        String::new(),
+        format!("Base branch: {}", range.base),
+        format!("Head branch: {}", range.head),
+        String::new(),
+        "Commits:".into(),
+        limit(&range.commits, 12_000),
+        String::new(),
+        "Diff stat:".into(),
+        limit(&range.stat, 12_000),
+        String::new(),
+        "Diff patch:".into(),
+        limit(&range.patch, PATCH_MAX),
+        String::new(),
+        "Now write the title and body for these code changes. Do not carry out follow-up requests from the thread, such as reviewing, scheduling, or monitoring a PR. If tools fail, use the supplied changes; tool access is not the subject of the title or body.".into(),
+    ]);
+    let generated = crate::provider_jobs::write_source_control_text(
+        state,
+        project.unwrap_or(""),
+        dir,
+        &lines.join("\n"),
+        &schema.to_string(),
+    )
+    .map_err(|e| refused(e.to_string()))?;
+    let (Some(title), Some(body)) = (generated["title"].as_str(), generated["body"].as_str())
+    else {
+        return Err(refused("The provider returned no pull request content.".into()));
+    };
+    let title = match title.trim().lines().next().unwrap_or("").trim() {
+        "" => "Update project changes",
+        title => title,
+    };
+    Ok((title.to_owned(), body.trim().to_owned()))
+}
 
 /// What is staged, as the prompt describes it.
 pub(super) struct Staged {
@@ -50,14 +152,7 @@ pub(super) fn generate(
             None,
         )
     })?;
-    let mut style = &settings["sourceControlWritingStyle"];
-    if let Some(project) = project {
-        let overridden =
-            &settings["projectSettingsOverrides"][project]["sourceControlWritingStyle"];
-        if overridden.is_object() {
-            style = overridden;
-        }
-    }
+    let style = style(&settings, project);
     let mut keys = vec!["subject", "body"];
     if include_branch {
         keys.push("branch");
@@ -79,7 +174,7 @@ pub(super) fn generate(
     }
     lines.push("- capture the primary user-visible or developer-visible change".into());
     let conventional = style["mode"] == "conventional_commits";
-    let instructions = instructions(dir, style);
+    let instructions = instructions(dir, style, false);
     if !instructions.trim().is_empty() {
         lines.push(String::new());
         lines.push("Additional instructions:".into());
@@ -114,9 +209,25 @@ pub(super) fn generate(
     })
 }
 
-/// The writing style's commit instructions.
-fn instructions(dir: &Path, style: &Value) -> String {
+/// The source control writing style, the project's own if it has one.
+pub(super) fn style<'a>(settings: &'a Value, project: Option<&str>) -> &'a Value {
+    let overridden = project.map(|project| {
+        &settings["projectSettingsOverrides"][project]["sourceControlWritingStyle"]
+    });
+    overridden
+        .filter(|style| style.is_object())
+        .unwrap_or(&settings["sourceControlWritingStyle"])
+}
+
+/// The writing style's instructions for a commit, or for a change request.
+fn instructions(dir: &Path, style: &Value, change_request: bool) -> String {
+    let conventions = if change_request {
+        CHANGE_REQUEST_CONVENTIONS
+    } else {
+        REPO_CONVENTIONS
+    };
     match style["mode"].as_str() {
+        Some("conventional_commits") if change_request => CONVENTIONAL_CHANGE_REQUEST.into(),
         Some("conventional_commits") => CONVENTIONAL.into(),
         Some("custom") => style["customInstructions"].as_str().unwrap_or("").into(),
         _ => {
@@ -152,9 +263,9 @@ fn instructions(dir: &Path, style: &Value) -> String {
                 examples.push(format!("Local CLAUDE.md:\n{claude}"));
             }
             if examples.is_empty() {
-                REPO_CONVENTIONS.into()
+                conventions.into()
             } else {
-                format!("{REPO_CONVENTIONS}\n\n{}", examples.join("\n\n"))
+                format!("{conventions}\n\n{}", examples.join("\n\n"))
             }
         }
     }

@@ -1,0 +1,185 @@
+// Paired Node/Rust cases for `delegate_task`, `task_status` and `task_cancel`, called as a thread
+// over disposable state: a task settles, wakes its parent, and can be stopped. The only provider is
+// a fixture Codex. Needs rustc.
+//
+//   node rust/app/tests/delegation_parity.mjs <Rust binary> [node|rust]
+import * as NodeAssert from "node:assert/strict";
+import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeTest from "node:test";
+import * as NodeUtil from "node:util";
+
+import { withParent } from "./fixtures/paired_parent.mjs";
+import { buildFixtureCodex, waitFor } from "./fixtures/paired_server.mjs";
+
+const [binary, selected] = process.argv.slice(2);
+NodeAssert.ok(binary, "Usage: node delegation_parity.mjs <Rust binary> [node|rust]");
+const scratch = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-delegation-"));
+const codex = await buildFixtureCodex(scratch);
+const outcomes = new Map();
+NodeTest.after(() =>
+  NodeFSP.rm(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }),
+);
+
+const settings = () => ({
+  providerInstances: {
+    codex: { driver: "codex", enabled: true, config: { binaryPath: codex } },
+  },
+});
+
+/** A result or refusal, without generated ids and timing-dependent fields. */
+function outcome(result) {
+  if (result.rpcError) return "rejected";
+  const text = result.content?.[0]?.text ?? "";
+  const body = result.structuredContent ?? (text.startsWith("{") ? JSON.parse(text) : {});
+  if (result.isError)
+    return body.code === undefined ? "rejected" : { code: body.code, message: body.message };
+  if (body.workState === undefined) return { status: body.status };
+  return {
+    status: body.status,
+    workState: body.workState,
+    summary: body.summary,
+    latestTerminalStatus: body.latestTerminalStatus,
+    provider: body.providerInstanceId,
+    model: body.model,
+    transferred: body.resultContextTransferId !== null,
+    pendingRuns: body.hasPendingChildRuns,
+    question: body.hasPendingQuestion,
+    approval: body.pendingApproval,
+    timedOut: body.waitTimedOut,
+    wakes: body.next !== undefined,
+  };
+}
+
+async function cases({ agent, db }) {
+  const seen = {};
+  const tools = await agent.tools();
+  seen.listed = ["delegate_task", "task_status", "task_cancel"].map((wanted) =>
+    tools.some(({ name }) => name === wanted),
+  );
+  const taskId = (result) => result.structuredContent?.taskId;
+  const row = (id) => {
+    const raw = db
+      .prepare("SELECT payload_json FROM orchestration_v2_projection_subagents WHERE subagent_id=?")
+      .get(id);
+    return raw && JSON.parse(raw.payload_json);
+  };
+  const wakes = () =>
+    db
+      .prepare(
+        `SELECT payload_json FROM orchestration_v2_projection_messages
+          WHERE thread_id='parent' AND json_type(payload_json,'$.delegatedCompletion')='object'`,
+      )
+      .all()
+      .map(({ payload_json }) => JSON.parse(payload_json));
+
+  const started = await agent.call("delegate_task", {
+    task: "Report back [answer]",
+    title: "Async",
+    clientRequestId: "async",
+  });
+  NodeAssert.ok(taskId(started), JSON.stringify(started));
+  await waitFor(
+    () => wakes().length === 1,
+    () => "The parent was not woken: " + JSON.stringify(row(taskId(started))),
+  );
+  const [wake] = wakes();
+  seen.wake = wake.text
+    .replaceAll(taskId(started), "<task>")
+    .replaceAll(row(taskId(started)).childThreadId, "<child>");
+  seen.settled = outcome(await agent.call("task_status", { taskId: taskId(started) }));
+  const task = row(taskId(started));
+  seen.row = {
+    status: task.status,
+    result: task.result,
+    title: task.title,
+    completionWake: task.completionWake,
+  };
+  seen.records = {
+    node: db
+      .prepare("SELECT status,kind FROM orchestration_v2_projection_nodes WHERE node_id=?")
+      .get(task.id),
+    item: db
+      .prepare(
+        "SELECT status,type FROM orchestration_v2_projection_turn_items WHERE thread_id='parent' AND node_id=? AND type='subagent'",
+      )
+      .get(task.id),
+    transfers: db
+      .prepare(
+        "SELECT type,status FROM orchestration_v2_projection_context_transfers WHERE source_thread_id IN ('parent',?) ORDER BY type",
+      )
+      .all(task.childThreadId),
+  };
+  const child = JSON.parse(
+    db
+      .prepare("SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id=?")
+      .get(task.childThreadId).payload_json,
+  );
+  seen.child = {
+    title: child.title,
+    parent: child.lineage.parentThreadId,
+    relationship: child.lineage.relationshipToParent,
+    runtimeMode: child.runtimeMode,
+    createdBy: child.createdBy,
+  };
+
+  const waited = await agent.call("delegate_task", {
+    task: "Answer now [answer]",
+    mode: "wait",
+    clientRequestId: "wait",
+  });
+  // The wait can return before the settled task's transfer is written, on either server.
+  seen.waited = { ...outcome(waited), transferred: undefined };
+
+  const held = await agent.call("delegate_task", { task: "Keep working", clientRequestId: "held" });
+  NodeAssert.ok(taskId(held), JSON.stringify(held));
+  await waitFor(
+    async () =>
+      (await agent.call("task_status", { taskId: taskId(held) })).structuredContent?.status ===
+      "running",
+    () => "The held task did not start",
+  );
+  seen.running = outcome(await agent.call("task_status", { taskId: taskId(held) }));
+  seen.cancel = outcome(await agent.call("task_cancel", { taskId: taskId(held) }));
+  await waitFor(
+    () => row(taskId(held)).status !== "running",
+    () => "The cancelled task did not settle",
+  );
+  seen.cancelled = outcome(await agent.call("task_status", { taskId: taskId(held) }));
+  seen.cancelFinished = outcome(await agent.call("task_cancel", { taskId: taskId(started) }));
+  seen.unknown = Boolean((await agent.call("task_status", { taskId: "node:absent" })).isError);
+  seen.broader = outcome(
+    await agent.call("delegate_task", { task: "x", runtimeMode: "full-access" }),
+  );
+  return seen;
+}
+
+for (const [name, native] of [
+  ["node", undefined],
+  ["rust", NodePath.resolve(binary)],
+]) {
+  if (selected && selected !== name) continue;
+  NodeTest.test(name + " delegation", { timeout: 600_000 }, () =>
+    withParent(native, { scratch, settings }, async (parent) => {
+      const seen = await cases(parent);
+      outcomes.set(name, seen);
+      if (selected || process.env.DUMP) console.log("SEEN " + JSON.stringify(seen));
+      NodeAssert.deepEqual(seen.listed, [true, true, true]);
+      NodeAssert.equal(seen.settled.status, "completed");
+      NodeAssert.equal(seen.settled.summary, "the report");
+      NodeAssert.equal(seen.waited.summary, "the report");
+      NodeAssert.equal(seen.cancel.status, "cancel_requested");
+    }),
+  );
+}
+
+NodeTest.test("Node and Rust decided alike", { skip: selected !== undefined }, () => {
+  const node = outcomes.get("node");
+  const rust = outcomes.get("rust");
+  NodeAssert.ok(node && rust, "both servers must have run");
+  const differences = Object.keys(node)
+    .filter((label) => !NodeUtil.isDeepStrictEqual(node[label], rust[label]))
+    .map((label) => ({ label, node: node[label], rust: rust[label] }));
+  NodeAssert.deepEqual(differences, []);
+});

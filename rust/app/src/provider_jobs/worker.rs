@@ -890,7 +890,9 @@ fn execute(
             Vec::new()
         } else {
             let overrides = tool_overrides.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or(Value::Null);
-            provider_run::user_mcp::resolve(dir, &crate::serve::rpc_config::effective_saved_settings(dir), Some(&project_id), &overrides)
+            let servers = provider_run::user_mcp::resolve(dir, &crate::serve::rpc_config::effective_saved_settings(dir), Some(&project_id), &overrides);
+            // Read each turn, so a rotated token reaches the next one.
+            provider_run::user_mcp::expand(servers, |name| std::env::var(name).ok())
         },
         preview: preview
             .filter(|_| !compact && policy.allows_preview())

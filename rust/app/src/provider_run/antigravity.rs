@@ -784,6 +784,8 @@ impl Session<'_> {
         self.call("authenticate", json!({"methodId":auth.method}), false)
             .map_err(|error| setup_failure("authenticate", &error))?;
         let cwd = turn.cwd.display().to_string();
+        // Antigravity takes http entries without advertising them (Node's `acceptsUnadvertisedHttpMcp`).
+        let mcp_servers = super::user_mcp::acp_session(&turn.user_mcp_servers, Vec::new(), &initialized, true);
         let resumed = match &turn.resume {
             Some(session) => {
                 if initialized["agentCapabilities"]["sessionCapabilities"]["resume"].is_null() {
@@ -793,7 +795,7 @@ impl Session<'_> {
                     );
                 }
                 self.setup.session = session.clone();
-                let params = json!({"sessionId":session,"cwd":cwd,"mcpServers":[]});
+                let params = json!({"sessionId":session,"cwd":cwd,"mcpServers":mcp_servers});
                 let result = self
                     .call("session/resume", params, false)
                     .map_err(|error| setup_failure("session/resume", &error))?;
@@ -802,7 +804,7 @@ impl Session<'_> {
             }
             None => {
                 let created = self
-                    .call("session/new", json!({"cwd":cwd,"mcpServers":[]}), false)
+                    .call("session/new", json!({"cwd":cwd,"mcpServers":mcp_servers}), false)
                     .map_err(|error| setup_failure("session/new", &error))?;
                 self.setup.session = created["sessionId"]
                     .as_str()
@@ -1218,7 +1220,7 @@ mod tests {
             fork_session: false,
             preview_thread_id: None,
             delivery_scope: None,
-            skill_state_dir: None, user_mcp_servers: Vec::new(),
+            skill_state_dir: None, user_mcp_servers: crate::provider_run::user_mcp::launch_fixture(),
             cursor: None,
             instance: None,
             antigravity: Some(AntigravityLaunch {
@@ -1261,6 +1263,7 @@ mod tests {
             ]
         );
         let first = log();
+        assert!(first.contains(r#""mcpServers":[{"name":"gh","command":"gh-mcp","args":["-v"],"env":[{"name":"TOKEN","value":"t"}]},{"type":"http","name":"web","url":"https://web","headers":[]}]"#), "{first}");
         let profile = antigravity_profile(&state, "ag");
         let args = format!(
             "args acp --gemini-dir {} --app-data-dir antigravity-acp",

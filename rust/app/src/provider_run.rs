@@ -1335,7 +1335,7 @@ mod tests {
             fork_session: false,
             preview_thread_id: None,
             delivery_scope: None,
-            skill_state_dir: None, user_mcp_servers: Vec::new(),
+            skill_state_dir: None, user_mcp_servers: crate::provider_run::user_mcp::launch_fixture(),
             antigravity: None, instance: None,
             cursor: None,
             resume_cursor: None,
@@ -1395,6 +1395,7 @@ mod tests {
             log.contains(r#""hooks":{"enabled":true,"v2":true}"#),
             "{log}"
         );
+        assert!(log.contains(r#""mcpServers":[{"name":"gh","command":"gh-mcp","args":["-v"],"env":[{"name":"TOKEN","value":"t"}]}]"#), "{log}");
         // A resumed turn loads the session; Approval required refuses the permission request.
         turn.resume = Some("kiro-session".into());
         turn.runtime_mode = "approval-required".into();
@@ -1430,7 +1431,7 @@ mod tests {
             fork_session: false,
             preview_thread_id: None,
             delivery_scope: None,
-            skill_state_dir: None, user_mcp_servers: Vec::new(),
+            skill_state_dir: None, user_mcp_servers: crate::provider_run::user_mcp::launch_fixture(),
             antigravity: None, instance: None,
             cursor: None,
             resume_cursor: None,
@@ -1475,6 +1476,7 @@ mod tests {
             ]
         );
         let first = log();
+        assert!(first.contains(r#""mcpServers":[{"name":"gh","command":"gh-mcp","args":["-v"],"env":[{"name":"TOKEN","value":"t"}]}]"#), "{first}");
         // fx loads the user's MCP servers when asked, and starts on the backend the model names.
         assert!(first.contains(r#""_meta":{"fx":{"profileMcpServers":true}}"#), "{first}");
         let at = |needle: &str| first.find(needle).unwrap_or_else(|| panic!("{needle} in {first}"));

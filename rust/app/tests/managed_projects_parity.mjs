@@ -150,14 +150,38 @@ async function session({ origin, request, cookie }) {
   );
   await NodeEvents.once(socket, "open", { signal: AbortSignal.timeout(10_000) });
   const waiting = new Map();
+  const streams = new Map();
   socket.addEventListener("message", (event) => {
     const frame = JSON.parse(event.data);
     if (frame._tag === "Ping") socket.send(JSON.stringify({ _tag: "Pong" }));
     if (frame._tag === "Exit") waiting.get(frame.requestId)?.(frame.exit);
+    if (frame._tag === "Chunk") {
+      socket.send(JSON.stringify({ _tag: "Ack", requestId: frame.requestId }));
+      streams.get(frame.requestId)?.(frame.values);
+    }
   });
   let next = 0;
   return {
     close: () => socket.close(),
+    /** The first value of a subscription that `done` accepts. */
+    until: (tag, payload, done) => {
+      const id = String(++next);
+      return new Promise((resolve, reject) => {
+        void NodeTimersPromises.setTimeout(60_000, undefined, { ref: false }).then(() =>
+          reject(new Error(tag + " never showed what was expected")),
+        );
+        waiting.set(id, (exit) => reject(new Error(tag + " ended: " + JSON.stringify(exit))));
+        streams.set(id, (values) => {
+          const found = values.find(done);
+          if (found === undefined) return;
+          streams.delete(id);
+          waiting.delete(id);
+          socket.send(JSON.stringify({ _tag: "Interrupt", requestId: id }));
+          resolve(found);
+        });
+        socket.send(JSON.stringify({ _tag: "Request", id, tag, headers: [], payload }));
+      });
+    },
     call: (tag, payload) => {
       const id = String(++next);
       const exit = new Promise((resolve, reject) => {
@@ -434,6 +458,116 @@ async function moves({ home, state, client, number, folder, answers }) {
   answers.push({ label: "added branch", value: head.trim() });
 }
 
+/** `worktreeSetup.cancel` while the setup script of a launch into a worktree runs. */
+async function cancellation({ home, state, client, folder, answers }) {
+  // The script connects and stays connected: the connection closing is the process ending.
+  const server = NodeNet.createServer().listen(0, "127.0.0.1");
+  await NodeEvents.once(server, "listening");
+  const connected = NodeEvents.once(server, "connection", { signal: AbortSignal.timeout(60_000) });
+  const script = NodePath.join(home, "hold.mjs");
+  await NodeFSP.writeFile(
+    script,
+    'import * as fs from "node:fs";\nimport * as net from "node:net";\n' +
+      'fs.writeFileSync("left-by-setup.txt", "");\n' +
+      'net.connect(Number(process.argv[2]), "127.0.0.1");\n',
+  );
+  const app = projects(state).find(
+    (row) => folder(row.workspace_root) === "<home>/projects/my-app",
+  );
+  const git = (...args) =>
+    NodeChildProcess.execFileSync("git", args, {
+      cwd: app.workspace_root,
+      encoding: "utf8",
+      windowsHide: true,
+    }).trim();
+  const succeed = async (tag, payload) => {
+    const exit = await client.call(tag, payload);
+    NodeAssert.equal(exit._tag, "Success", JSON.stringify(exit));
+    return exit.value;
+  };
+  try {
+    await succeed("projects.mutate", {
+      type: "project.update",
+      commandId: "cancel-setup-script",
+      projectId: app.project_id,
+      scripts: [
+        {
+          id: "hold",
+          name: "Hold",
+          command: `node "${script.replaceAll("\\", "/")}" ${server.address().port}`,
+          icon: "configure",
+          runOnWorktreeCreate: true,
+          async: false,
+        },
+      ],
+    });
+    const threadId = "cancelled-setup";
+    await succeed("orchestration.launchThread", {
+      commandId: "cancel-setup-launch",
+      projectId: app.project_id,
+      threadId,
+      title: "Cancelled setup",
+      modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      workspaceStrategy: {
+        type: "worktree",
+        baseRef: git("symbolic-ref", "--short", "HEAD"),
+        branch: "cancel-me",
+      },
+      initialMessage: { text: "Never sent", attachments: [] },
+    });
+    const [socket] = await connected;
+    const ended = new Promise((done) => socket.on("error", () => {}).once("close", done));
+    socket.resume();
+    const setup = (done) => client.until("subscribeWorktreeSetup", { threadId }, done);
+    const running = await setup((snapshot) => snapshot?.worktreePath);
+    answers.push({
+      label: "cancel setup",
+      value: await succeed("worktreeSetup.cancel", { threadId }),
+    });
+    await ended;
+    // The run fails last, after the worktree and the thread's record of it are gone.
+    await client.until("orchestration.subscribeThread", { threadId }, (value) =>
+      JSON.stringify(value).includes("Workspace preparation failed: Worktree setup cancelled."),
+    );
+    const snapshot = await setup((value) => value?.phase !== "running");
+    using db = open(state);
+    answers.push({
+      label: "after cancel",
+      value: {
+        phase: snapshot.phase,
+        error: snapshot.error,
+        stages: snapshot.stages.map((stage) => [stage.id, stage.status]),
+        thread: db
+          .prepare(
+            `SELECT json_extract(payload_json,'$.branch') AS branch,
+              json_extract(payload_json,'$.worktreePath') AS worktree
+              FROM orchestration_v2_projection_threads WHERE thread_id=?`,
+          )
+          .all(threadId)
+          .map((row) => ({ branch: row.branch, worktree: row.worktree })),
+        runs: db
+          .prepare("SELECT status FROM orchestration_v2_projection_runs WHERE thread_id=?")
+          .all(threadId)
+          .map((row) => row.status),
+        folderLeft: await NodeFSP.access(running.worktreePath).then(
+          () => true,
+          () => false,
+        ),
+        branchLeft: git("branch", "--list", "cancel-me"),
+        worktreeListed: git("worktree", "list", "--porcelain").includes("cancel-me"),
+      },
+    });
+    answers.push({
+      label: "cancel again",
+      value: await succeed("worktreeSetup.cancel", { threadId }),
+    });
+  } finally {
+    server.close();
+  }
+}
+
 async function scenario(context) {
   const { state } = context;
   const home = await NodeFSP.realpath(NodePath.join(state, ".."));
@@ -498,6 +632,7 @@ async function scenario(context) {
     }
     await promotion({ home, state, client, number, folder, call, answers });
     await moves({ home, state, client, number, folder, answers });
+    await cancellation({ home, state, client, folder, answers });
   } finally {
     client.close();
   }

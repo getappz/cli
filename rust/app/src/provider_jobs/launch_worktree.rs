@@ -431,7 +431,8 @@ impl Checkout {
             None => checkout.fill(tx, project, &root, strategy, scheduled, authorized),
         };
         filled
-            .and_then(|()| match worktree_setup::seal(thread) {
+            // Still open: a script the launch waits for can be cancelled too.
+            .and_then(|()| match worktree_setup::cancelled(thread) {
                 true => Err("Worktree setup cancelled.".into()),
                 false => Ok(()),
             })
@@ -489,8 +490,40 @@ impl Checkout {
         (&self.path, &self.branch)
     }
 
-    pub(super) fn keep(mut self) {
-        let _ = self.container.take().expect("worktree directory").keep();
+    /// The launch committed, so the checkout stays unless its setup is cancelled.
+    pub(super) fn keep(mut self) -> Created {
+        Created {
+            folder: self.container.take().expect("worktree directory").keep(),
+            worktrees: std::mem::take(&mut self.worktrees),
+        }
+    }
+}
+
+/// A committed launch's checkout, held so a cancelled setup can take it back.
+pub(super) struct Created {
+    pub(super) folder: PathBuf,
+    worktrees: Vec<Worktree>,
+}
+
+impl Created {
+    /// Removes it as Node's cancelled launch does, forced and with the branches it made.
+    /// False when part of it stays.
+    pub(super) fn remove(mut self) -> bool {
+        let mut clean = true;
+        for checkout in self.worktrees.iter_mut().rev() {
+            // The setup script may have moved the branch on; it goes all the same.
+            if !checkout.commit.is_empty()
+                && let Ok(at) = revision(&checkout.root, &format!("refs/heads/{}", checkout.branch))
+            {
+                checkout.commit = at;
+            }
+            clean &= checkout.cleanup();
+        }
+        clean
+            && fs::remove_dir_all(&self.folder).map_or_else(
+                |error| error.kind() == std::io::ErrorKind::NotFound,
+                |()| true,
+            )
     }
 }
 

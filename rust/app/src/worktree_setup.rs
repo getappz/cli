@@ -154,7 +154,7 @@ pub(crate) fn cancelled(thread: &str) -> bool {
     setups()
         .as_ref()
         .and_then(|setups| setups.get(thread))
-        .is_some_and(|tracked| tracked.cancel == Cancel::Requested)
+        .is_some_and(|tracked| tracked.ended.is_none() && tracked.cancel == Cancel::Requested)
 }
 
 /// Ends the window for cancelling; true when a cancel got in first.

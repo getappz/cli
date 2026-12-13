@@ -1331,8 +1331,6 @@ fn submit_tx(
         {
             crate::worktree_setup::begin(&tid, Some(branch), None, &["setup-script", "agent"]);
             crate::worktree_setup::prepared(&tid, branch, &path.to_string_lossy());
-            // The checkout is already there, so there is nothing to cancel.
-            crate::worktree_setup::seal(&tid);
             launch.tracked = Some(tid.clone());
         }
         // Node waits on the script only for a worktree its launch prepared or reused.
@@ -1466,7 +1464,7 @@ fn submit_tx(
         }
     }
     if let Some(launch) = workspace {
-        launch.setup = setup;
+        launch.ready(setup)?;
     }
     if title.is_some() {
         out["projectId"] = project.into();

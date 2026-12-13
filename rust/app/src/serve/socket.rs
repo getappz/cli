@@ -816,6 +816,25 @@ async fn process(
                     });
                     continue;
                 }
+                // Probing candidate executables can take seconds each: the socket keeps reading.
+                if input["tag"] == "cloud.getRelayClientStatus" {
+                    actions.insert(id.clone());
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.clone();
+                    let frames = action_frames.clone();
+                    let span = std::mem::take(&mut rpc);
+                    tokio::task::spawn_blocking(move || {
+                        let reply = if a.has_scope(&session, "relay:read") {
+                            exit(&request_id, Some(crate::connect_cli::relay_client(a.dir())))
+                        } else {
+                            scope_denied(&request_id, "relay:read")
+                        };
+                        span.finish(observability::reply_exit(&reply));
+                        let _ = frames.send((request_id, reply, true));
+                    });
+                    continue;
+                }
                 // A launch can spend a while fetching and checking out: the socket keeps reading
                 // frames and sending `subscribeWorktreeSetup` snapshots meanwhile.
                 if input["tag"] == "orchestration.launchThread" && pending.is_none() {
@@ -2024,18 +2043,6 @@ async fn process(
                             return scope_denied(&request_id, required_scope);
                         }
                         exit(&request_id, Some(value))
-                    })
-                    .await
-                    .unwrap_or_else(|_| exit(id, None))
-                } else if input["tag"] == "cloud.getRelayClientStatus" {
-                    let a = authority.clone();
-                    let session = sid.clone();
-                    let request_id = id.clone();
-                    tokio::task::spawn_blocking(move || {
-                        if !a.has_scope(&session, "relay:read") {
-                            return scope_denied(&request_id, "relay:read");
-                        }
-                        exit(&request_id, Some(crate::connect_cli::relay_client(a.dir())))
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))

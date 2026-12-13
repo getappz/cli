@@ -1,12 +1,34 @@
 //! Node's `thread.delete`: the thread goes with its side chats and the subagents working for it,
 //! nested ones too.
 use super::*;
+use std::collections::BTreeSet;
+
+/// Deleted threads and the attachments nothing else shows.
+#[derive(Default)]
+pub(crate) struct Deleted {
+    pub(crate) threads: Vec<String>,
+    pub(crate) files: BTreeSet<String>,
+}
+
+impl Deleted {
+    /// What a committed deletion still owes outside the database.
+    pub(crate) fn clear(&self, dir: &Path, mut release: impl FnMut(&str)) {
+        for thread in &self.threads {
+            release(thread);
+            publish_projection(thread);
+        }
+        for file in &self.files {
+            // The purge retries what stays behind, from the thread's `attachment.cleanup` effect.
+            let _ = crate::serve::attachments::delete_stored(dir, file);
+        }
+    }
+}
 
 pub(crate) fn dispatch(
     dir: &Path,
     input: &Value,
     authorized: impl Fn() -> bool,
-    mut release: impl FnMut(&str),
+    release: impl FnMut(&str),
 ) -> Result<Value> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -69,7 +91,7 @@ pub(crate) fn dispatch(
         .collect::<rusqlite::Result<_>>()?
     };
     let at = now();
-    let mut files = std::collections::BTreeSet::new();
+    let mut files = BTreeSet::new();
     for thread in &threads {
         let runs: Vec<String> = tx
             .prepare(
@@ -104,13 +126,7 @@ pub(crate) fn dispatch(
     save_receipt(&tx, &key, input, &result)?;
     tx.commit()?;
     worker::notify();
-    for thread in &threads {
-        release(thread);
-        publish_projection(thread);
-    }
-    for file in &files {
-        crate::serve::attachments::delete_stored(dir, file);
-    }
+    Deleted { threads, files }.clear(dir, release);
     Ok(result)
 }
 
@@ -332,5 +348,51 @@ mod tests {
         );
         let unknown = json!({"type":"thread.delete", "commandId":"unknown", "threadId":"nope"});
         assert!(dispatch_browser_command(dir, &unknown, || true).is_err());
+
+        // Deleting the project clears what its remaining threads left behind.
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,ordinal,type,status,updated_at,payload_json)
+             VALUES('own','used',1,'dynamic_tool','completed',?1,?2)",
+            params![at, json!({"toolName":"html_render","output":html(&borrowed)}).to_string()],
+        )
+        .unwrap();
+        let mut released = Vec::new();
+        let remove = json!({"type":"project.delete", "commandId":"remove",
+            "projectId":"project", "force":true});
+        crate::project_cli::mutate_request_releasing(dir, &remove, |thread| {
+            released.push(thread.to_owned())
+        })
+        .unwrap();
+        released.sort();
+        assert_eq!(released, ["fork", "used"]);
+        assert!(!attachments.join(format!("{borrowed}.html")).exists());
+
+        // A file that could not be removed, stood in for by a folder of its name, keeps its effect
+        // and its thread's content until a later sweep removes it.
+        fs::create_dir(attachments.join(format!("{borrowed}.html"))).unwrap();
+        let mut purging = open(dir).unwrap();
+        crate::doctor_cli::store::purge(&mut purging).unwrap();
+        let owed: i64 = db
+            .query_row(
+                "SELECT count(*) FROM orchestration_v2_effect_outbox
+                 WHERE status='pending' AND effect_type='attachment.cleanup'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(owed, 1);
+        fs::remove_dir(attachments.join(format!("{borrowed}.html"))).unwrap();
+
+        // The server's sweep then drops the deleted threads' content.
+        crate::doctor_cli::store::purge(&mut purging).unwrap();
+        let left: (i64, i64) = db
+            .query_row(
+                "SELECT (SELECT count(*) FROM orchestration_v2_projection_turn_items WHERE thread_id='used'),
+                        (SELECT count(*) FROM orchestration_v2_effect_outbox WHERE status='pending')",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(left, (0, 0));
     }
 }

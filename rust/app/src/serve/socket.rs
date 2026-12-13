@@ -278,10 +278,7 @@ fn dispatch_command(
         })
     } else if command_type == "thread.delete" {
         crate::provider_jobs::delete::dispatch(authority.dir(), payload, authorized, |thread| {
-            let _ = authority
-                .terminals
-                .rpc("terminal.close", &json!({"threadId":thread,"deleteHistory":true}));
-            authority.previews.close(thread, None);
+            authority.release_deleted_thread(thread)
         })
     } else {
         crate::provider_jobs::dispatch_browser_command(authority.dir(), payload, authorized)
@@ -2338,7 +2335,8 @@ async fn process(
                         if !a.has_scope(&session, OPERATE_SCOPE) {
                             return scope_denied(&request_id, OPERATE_SCOPE);
                         }
-                        match crate::project_cli::mutate_request(a.dir(), &payload) {
+                        let released = |thread: &str| a.release_deleted_thread(thread);
+                        match crate::project_cli::mutate_request_releasing(a.dir(), &payload, released) {
                             Ok(value) => exit(&request_id, Some(value)),
                             Err(message) => failure(
                                 &request_id,

@@ -14,6 +14,8 @@ import * as NodeTest from "node:test";
 import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeURL from "node:url";
 
+import { waitFor } from "./fixtures/paired_server.mjs";
+
 const [binary, selected] = process.argv.slice(2);
 NodeAssert.ok(
   binary,
@@ -105,6 +107,8 @@ async function withServer(native, run) {
                 operate,
                 "--scope",
                 "source-control:write",
+                "--scope",
+                "providers:manage",
               ],
               { cwd: root, env, encoding: "utf8", timeout: 30_000, windowsHide: true },
             )
@@ -568,6 +572,155 @@ async function cancellation({ home, state, client, folder, answers }) {
   }
 }
 
+/**
+ * `run.interrupt` while a setup script runs: once on the run a waited-for script holds back, and
+ * once on the agent's run while an `async` script is still going.
+ */
+async function interruption({ home, state, client, folder, answers }) {
+  // A Codex that never answers keeps the released run open until it is interrupted.
+  const codex = NodePath.join(home, "codex" + NodePath.extname(process.execPath));
+  await NodeFSP.writeFile(
+    NodePath.join(home, "codex.rs"),
+    `fn main() {
+    if std::env::args().any(|arg| arg == "--version") { println!("codex-cli 0.159.0"); return; }
+    if std::env::args().nth(1).as_deref() != Some("app-server") { std::process::exit(42); }
+    std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).unwrap();
+}`,
+  );
+  NodeChildProcess.execFileSync("rustc", [NodePath.join(home, "codex.rs"), "-o", codex]);
+  const app = projects(state).find(
+    (row) => folder(row.workspace_root) === "<home>/projects/my-app",
+  );
+  const git = (...args) =>
+    NodeChildProcess.execFileSync("git", args, {
+      cwd: app.workspace_root,
+      encoding: "utf8",
+      windowsHide: true,
+    }).trim();
+  const succeed = async (tag, payload) => {
+    const exit = await client.call(tag, payload);
+    NodeAssert.equal(exit._tag, "Success", JSON.stringify(exit));
+    return exit.value;
+  };
+  await succeed("server.updateSettings", {
+    patch: {
+      providerInstances: {
+        codex: { driver: "codex", enabled: true, config: { binaryPath: codex } },
+      },
+    },
+  });
+  for (const [name, async] of [
+    ["held", false],
+    ["async", true],
+  ]) {
+    const server = NodeNet.createServer().listen(0, "127.0.0.1");
+    await NodeEvents.once(server, "listening");
+    const connected = NodeEvents.once(server, "connection", {
+      signal: AbortSignal.timeout(60_000),
+    });
+    try {
+      await succeed("projects.mutate", {
+        type: "project.update",
+        commandId: name + "-interrupt-script",
+        projectId: app.project_id,
+        scripts: [
+          {
+            id: "hold",
+            name: "Hold",
+            command: `node "${NodePath.join(home, "hold.mjs").replaceAll("\\", "/")}" ${server.address().port}`,
+            icon: "configure",
+            runOnWorktreeCreate: true,
+            async,
+          },
+        ],
+      });
+      const threadId = name + "-interrupted-setup";
+      const branch = name + "-interrupt-me";
+      await succeed("orchestration.launchThread", {
+        commandId: name + "-interrupt-launch",
+        projectId: app.project_id,
+        threadId,
+        title: "Interrupted setup",
+        modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        workspaceStrategy: {
+          type: "worktree",
+          baseRef: git("symbolic-ref", "--short", "HEAD"),
+          branch,
+        },
+        initialMessage: { text: "Interrupted", attachments: [] },
+      });
+      const [socket] = await connected;
+      // Killing the script can reset the connection; either way it closes.
+      let closed = false;
+      socket.on("error", () => {}).once("close", () => (closed = true));
+      socket.resume();
+      const setup = (done) => client.until("subscribeWorktreeSetup", { threadId }, done);
+      const running = await setup((snapshot) => snapshot?.worktreePath);
+      using db = open(state);
+      const run = () =>
+        db
+          .prepare("SELECT run_id,status FROM orchestration_v2_projection_runs WHERE thread_id=?")
+          .get(threadId);
+      const thread = () =>
+        db
+          .prepare(
+            `SELECT json_extract(payload_json,'$.branch') AS branch,
+              json_extract(payload_json,'$.worktreePath') AS worktree
+              FROM orchestration_v2_projection_threads WHERE thread_id=?`,
+          )
+          .get(threadId);
+      if (async)
+        await waitFor(
+          () => run().status !== "preparing",
+          () => "run never released",
+        );
+      await succeed("orchestration.dispatchCommand", {
+        type: "run.interrupt",
+        commandId: name + "-interrupt",
+        threadId,
+        runId: run().run_id,
+      });
+      await waitFor(
+        () => closed,
+        () => "the setup script was left running",
+      );
+      const snapshot = await setup((value) => value?.phase !== "running");
+      // The thread's record of the worktree is the last thing a held run's interrupt clears.
+      if (!async)
+        await waitFor(
+          () => thread().worktree === null,
+          () => "worktree never cleared",
+        );
+      answers.push({
+        label: "after interrupting " + name,
+        value: {
+          phase: snapshot.phase,
+          error: snapshot.error,
+          // Node races the `async` script's own stage against the cancel: `failed` or `skipped`.
+          stages: snapshot.stages.map((stage) => [
+            stage.id,
+            async && stage.id === "setup-script" && stage.status === "failed"
+              ? "skipped"
+              : stage.status,
+          ]),
+          branch: thread().branch,
+          worktreeRecorded: thread().worktree !== null,
+          run: run().status,
+          folderLeft: await NodeFSP.access(running.worktreePath).then(
+            () => true,
+            () => false,
+          ),
+          branchLeft: git("branch", "--list", branch) !== "",
+        },
+      });
+    } finally {
+      server.close();
+    }
+  }
+}
+
 async function scenario(context) {
   const { state } = context;
   const home = await NodeFSP.realpath(NodePath.join(state, ".."));
@@ -633,6 +786,7 @@ async function scenario(context) {
     await promotion({ home, state, client, number, folder, call, answers });
     await moves({ home, state, client, number, folder, answers });
     await cancellation({ home, state, client, folder, answers });
+    await interruption({ home, state, client, folder, answers });
   } finally {
     client.close();
   }

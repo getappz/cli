@@ -878,13 +878,21 @@ static CACHE: Cache = Cache::new();
 /// has them.
 /// `resolveCommandPath` against this server's PATH.
 pub(super) fn command_path(command: &str) -> Option<String> {
-    let env: Env = ["PATH", "Path", "path", "PATHEXT"]
+    command_path_with(command, None)
+}
+
+/// `resolveCommandPath` against `path`, or this server's PATH without one.
+pub(crate) fn command_path_with(command: &str, path: Option<&str>) -> Option<String> {
+    let mut env: Env = ["PATH", "Path", "path", "PATHEXT"]
         .iter()
         .filter_map(|key| {
             let value = std::env::var_os(key)?;
             Some((key.to_string(), value.to_string_lossy().into_owned()))
         })
         .collect();
+    if let Some(path) = path {
+        env.insert("PATH".to_owned(), path.to_owned());
+    }
     Host {
         platform: PLATFORM,
         env: &env,

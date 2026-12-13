@@ -3,7 +3,12 @@
 //! each provider's shape for them from Node's adapters.
 use crate::mcp_server::mcp_servers::secret_name;
 use serde_json::{Map, Value, json};
-use std::{fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
+    fs,
+    path::Path,
+};
 
 /// Node's `ResolvedMcpServer`s, sorted by name.
 pub(crate) fn resolve(dir: &Path, settings: &Value, project: Option<&str>, thread_overrides: &Value) -> Vec<Value> {
@@ -112,7 +117,14 @@ pub(crate) fn codex(server: &Value) -> Value {
 pub(crate) fn acp(server: &Value) -> Value {
     let t = &server["transport"];
     if t["type"] == "stdio" {
-        return json!({"name":server["name"],"command":t["command"],"args":t["args"],"env":pairs(&t["env"])});
+        // ACP wants an absolute command, so a bare name is looked up on the agent's PATH, which
+        // the server's own `PATH` variable overrides. Sent as typed when it isn't there.
+        let env = record(&t["env"]);
+        let path = ["PATH", "Path", "path"].iter().find_map(|key| env.get(*key)?.as_str());
+        let command = t["command"].as_str().unwrap_or_default();
+        let command = crate::serve::editors::command_path_with(command, path)
+            .unwrap_or_else(|| command.to_owned());
+        return json!({"name":server["name"],"command":command,"args":t["args"],"env":pairs(&t["env"])});
     }
     json!({"type":"http","name":server["name"],"url":t["url"],"headers":pairs(&t["headers"])})
 }
@@ -123,6 +135,53 @@ pub(crate) fn acp(server: &Value) -> Value {
 pub(crate) fn acp_session(user: &[Value], own: Vec<Value>, initialized: &Value, http: bool) -> Vec<Value> {
     let http = http || initialized["agentCapabilities"]["mcpCapabilities"]["http"] == true;
     own.into_iter().chain(user.iter().map(acp)).filter(|server| http || server["type"] != "http").collect()
+}
+
+/// Node's `withEnvironmentReferences`: a variable the server lacks may be exported by the user's
+/// shell profile, which a desktop launch never read. Read each turn, so a rotated token arrives.
+pub(crate) fn expand_from_environment(servers: Vec<Value>) -> Vec<Value> {
+    let unset = std::cell::RefCell::new(BTreeSet::new());
+    expand(servers.clone(), |name| {
+        if std::env::var_os(name).is_none() {
+            unset.borrow_mut().insert(name.to_owned());
+        }
+        None
+    });
+    let shell = login_shell_variables(std::env::var_os("SHELL"), &unset.into_inner());
+    expand(servers, |name| std::env::var(name).ok().or_else(|| shell.get(name).cloned()))
+}
+
+/// Node's `readLoginShellVariables`. `names` are identifiers, so they are safe as shell words.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn login_shell_variables(shell: Option<OsString>, names: &BTreeSet<String>) -> BTreeMap<String, String> {
+    use crate::serve::editors::{Ran, run};
+    if names.is_empty() {
+        return BTreeMap::new();
+    }
+    let shell = shell.and_then(|shell| shell.into_string().ok()).filter(|shell| !shell.trim().is_empty());
+    let fallback = if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/bash" };
+    // The inner `/bin/sh` reads exported variables with one syntax under bash, zsh and fish.
+    let script = format!(
+        r#"/bin/sh -c 'printf "T3_MCP_ENV\000"; for name; do printf "%s\000" "$(printenv "$name")"; done' t3 {}"#,
+        names.iter().map(String::as_str).collect::<Vec<_>>().join(" ")
+    );
+    let shell = shell.as_deref().map_or(fallback, str::trim);
+    let Ran::Done(true, output) = run(shell, &["-ilc", &script], std::time::Duration::from_secs(5)) else {
+        return BTreeMap::new();
+    };
+    // Whatever the profile printed comes before the marker.
+    let Some((_, values)) = output.rsplit_once("T3_MCP_ENV\0") else {
+        return BTreeMap::new();
+    };
+    names.iter().zip(values.split('\0'))
+        .filter(|(_, value)| !value.is_empty())
+        .map(|(name, value)| (name.clone(), value.to_owned()))
+        .collect()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn login_shell_variables(_: Option<OsString>, _: &BTreeSet<String>) -> BTreeMap<String, String> {
+    BTreeMap::new()
 }
 
 /// Node's `expandEnvironmentReferences`: `${NAME}`, `${env:NAME}` and `${NAME:-default}` in a
@@ -260,6 +319,15 @@ mod tests {
         assert_eq!(toml_inline(&codex(&servers[0])),
             r#"{"command" = "gh-mcp", "args" = ["-v"], "env" = {"TOKEN" = "s3cret"}}"#);
         assert!(resolve(dir.path(), &settings, None, &Value::Null).iter().all(|s| s["name"] != "web"));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn reads_exported_variables_from_the_login_shell() {
+        let names = BTreeSet::from(["HOME".to_owned(), "T3_MCP_SURELY_UNSET".to_owned()]);
+        let read = login_shell_variables(Some("/bin/sh".into()), &names);
+        assert_eq!(read.keys().collect::<Vec<_>>(), ["HOME"]);
+        assert_eq!(read.get("HOME"), std::env::var("HOME").ok().as_ref());
     }
 
     #[test]

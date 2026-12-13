@@ -1352,19 +1352,34 @@ fn submit_tx(
     let mut setup = None;
     if let Some(title) = &title {
         let workflow = browser.is_some_and(|browser| browser.workflow_origin.is_some());
-        let workflow_workspace = if workflow {
-            workflow::prepare_workspace(tx, &project, &args["workspaceStrategy"])?
-        } else {
-            None
-        };
-        let no_strategy = Value::Null;
         let root: String = tx.query_row(
             "SELECT workspace_root FROM projection_projects WHERE project_id=?1",
             [&project], |row| row.get(0),
         )?;
         let root = Path::new(&root);
-        let strategy = if workflow_workspace.is_some() { &no_strategy } else { &args["workspaceStrategy"] };
         let existing = browser.and_then(|b| b.worktree);
+        let scratch = crate::serve::managed_projects::is_scratch_project(dir, root);
+        // Node gives each new No project thread a folder of its own. The project has no
+        // repository, so a worktree asked for there means the same.
+        let own_folder = (scratch
+            && existing.is_none()
+            && matches!(args["workspaceStrategy"]["type"].as_str(), None | Some("root" | "worktree")))
+        .then(|| {
+            let text = prompt.as_deref().unwrap_or(title);
+            crate::serve::managed_projects::claim_thread_folder(root, &tid, text, &at[..10])
+        })
+        .transpose()?;
+        let workflow_workspace = if workflow && own_folder.is_none() {
+            workflow::prepare_workspace(tx, &project, &args["workspaceStrategy"])?
+        } else {
+            None
+        };
+        let no_strategy = Value::Null;
+        let strategy = if workflow_workspace.is_some() || own_folder.is_some() {
+            &no_strategy
+        } else {
+            &args["workspaceStrategy"]
+        };
         if existing.is_none() && strategy["type"] == "worktree" {
             let launch = workspace.as_deref_mut().ok_or("Missing project launch worktree")?;
             let asked = launch_worktree::asked(
@@ -1390,10 +1405,18 @@ fn submit_tx(
         let worktree = match strategy["worktreePath"].as_str() {
             Some(path) if strategy["type"] == "existing_worktree" && worktree.is_none() => {
                 let path = Path::new(path);
-                launch_worktree::existing(root, path)?;
+                // Another No project thread's folder is shared as it is.
+                let shared = scratch
+                    && path.is_dir()
+                    && path.parent().is_some_and(|parent| {
+                        crate::serve::managed_projects::same_folder(parent, root)
+                    });
+                if !shared {
+                    launch_worktree::existing(root, path)?;
+                }
                 Some(path)
             }
-            _ => worktree,
+            _ => worktree.or(own_folder.as_deref()),
         };
         let branch = branch.or_else(|| strategy["branch"].as_str());
         let current_branch = (branch.is_none() && workflow_workspace.is_none()).then(|| {

@@ -72,6 +72,7 @@ struct Request {
     session: Option<String>,
     resume_on_dialog: bool,
     auth_challenge_id: Option<Value>,
+    dialog_generation: u64,
     reply: oneshot::Sender<Result<Value>>,
 }
 
@@ -100,7 +101,8 @@ impl Client {
                             let _ = request.reply.send(Err("No dialog is pending.".into()));
                             continue;
                         }
-                        if (request.method == "Page.handleJavaScriptDialog" && state.borrow().1["type"] == "auth")
+                        if (resolving && request.dialog_generation != state.borrow().0)
+                            || (request.method == "Page.handleJavaScriptDialog" && state.borrow().1["type"] == "auth")
                             || (request.method == "Fetch.continueWithAuth" && (request.params["requestId"] != state.borrow().1["requestId"] || request.auth_challenge_id.as_ref() != state.borrow().1.get("authChallengeId"))) {
                             let _ = request.reply.send(Err("The browser dialog has changed. Read its current status before responding.".into()));
                             continue;
@@ -293,6 +295,7 @@ impl Client {
             .as_object_mut()
             .and_then(|params| params.remove("authChallengeId"));
         let (reply, response) = oneshot::channel();
+        let dialog_generation = self.dialog.borrow().0;
         self.commands
             .send(Request {
                 method: method.to_owned(),
@@ -300,6 +303,7 @@ impl Client {
                 session: self.session.clone(),
                 resume_on_dialog: self.resume_on_dialog,
                 auth_challenge_id,
+                dialog_generation,
                 reply,
             })
             .await
@@ -425,6 +429,89 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn queued_reply_cannot_answer_a_replacement_javascript_dialog() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        let (replace, replacement) = oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            socket
+                .send(Frame::Text(
+                    json!({"method":"Page.javascriptDialogOpening",
+                "params":{"type":"confirm","message":"first"}})
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            replacement.await.unwrap();
+            socket
+                .send(Frame::Text(
+                    json!({"method":"Page.javascriptDialogOpening",
+                "params":{"type":"confirm","message":"replacement"}})
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            let reply = socket.next().await.unwrap().unwrap();
+            let reply: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+            assert_eq!(reply["method"], "Page.handleJavaScriptDialog");
+            assert_eq!(reply["params"], json!({"accept":false}));
+            socket
+                .send(Frame::Text(
+                    json!({"id":reply["id"],"result":{}}).to_string().into(),
+                ))
+                .await
+                .unwrap();
+        });
+        let mut client = Client::test_connection(endpoint).await.unwrap();
+        tokio::time::timeout(BUDGET, client.wait_for_dialog())
+            .await
+            .unwrap();
+        let generation = client.dialog().0;
+        replace.send(()).unwrap();
+        tokio::time::timeout(
+            BUDGET,
+            client
+                .dialog
+                .subscribe()
+                .wait_for(|state| state.0 != generation),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let (reply, response) = oneshot::channel();
+        client
+            .commands
+            .send(Request {
+                method: "Page.handleJavaScriptDialog".into(),
+                params: json!({"accept":true}),
+                session: None,
+                resume_on_dialog: false,
+                auth_challenge_id: None,
+                dialog_generation: generation,
+                reply,
+            })
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(BUDGET, response)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "The browser dialog has changed. Read its current status before responding."
+        );
+        client
+            .command("Page.handleJavaScriptDialog", json!({"accept":false}))
+            .await
+            .unwrap();
+        peer.await.unwrap();
+    }
+
     #[tokio::test]
     async fn javascript_dialog_cancels_the_replaced_auth_challenge() {
         use futures_util::{SinkExt, StreamExt};

@@ -735,6 +735,7 @@ fn hold_stopped_thread(
     set_queue_held(tx, thread_id, true, at)?;
     link_request::close_pending(tx, thread_id, at)?;
     delegation::drop_wakes(tx, thread_id, None, at)?;
+    delegation::remote::stop_all(tx, thread_id, at)?;
     if let Ok(mut thread) = organize::read_thread(tx, thread_id) {
         let mut ended = false;
         for link in thread["pullRequests"]

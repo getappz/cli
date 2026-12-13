@@ -202,11 +202,14 @@ async function cases({ agent, db, state, ui, endTurn }, server) {
     "inherited options": { driverKind: "codex" },
   })) {
     const result = await agent.call("create_threads", { threads: [{ title: label, target }] });
-    seen["target " + label] = JSON.parse(
-      JSON.stringify(result.structuredContent ?? result, (key, value) =>
-        key === "threadId" ? undefined : value,
-      ),
-    );
+    if (result.isError) {
+      const { code, message } = JSON.parse(result.content[0].text);
+      seen["target " + label] = { code, message };
+    } else {
+      seen["target " + label] = result.structuredContent.threads.map(
+        ({ threadId, link, ...thread }) => thread,
+      );
+    }
   }
 
   const created = await agent.call("create_threads", { threads: [{ title: "Idle" }] });

@@ -63,6 +63,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("t3_thread_configure", "Read a thread's provider, model, and modes, or set its provider, model, and options with `modelSelection`. Omit `threadId` for this thread. Permission modes stay. Values from `orchestrator_capabilities`."),
     ("t3_thread_update", "Rename a thread (`action:'rename'` with `title`) or regenerate its title. Omit `threadId` for this thread. Workspace and branch cannot change here."),
     ("create_threads", "Create new top-level threads in this checkout. Not delegation. One thread or its own worktree: `t3_thread_launch`. Project, branch, and worktree inherit."),
+    ("request_secret", "Ask for secrets in a private card, one value per single-line input; never combine values in one. Open it, don't offer it. Returns one-use `secretRef`, or `delivery: \"file\"` a file read only in its command, e.g. `adb pair <ip:port> \"$(cat <file>)\"`. Asked how: call now. Sign-in link: `url`. Pasted secret for child/script: `value`. Never from an old thread."),
     ("delegate_task", "Start one child agent with only `task`. No parent history. Separate checkout or PR per child: `isolation:'worktree'`. Keep `taskId` for `task_status` and `task_cancel`. No secrets in `task`."),
     ("task_status", "Read one delegated task you started. Do not call it on a running task before its completion wakes you. `workState`: working, waiting_for_children, result_available. A finished turn with live child work is not done. `summary`: final result. Reading it marks it delivered."),
     ("task_cancel", "Stop one delegated task by `taskId`. Stops its running and queued turns, its delegates, and its PR watches, including later runs in its child thread. A finished task keeps its result."),
@@ -444,6 +445,20 @@ fn tool_schema(name: &str) -> Value {
             props["interactionMode"] = json!({"type":"string","enum":["inherit","default","plan"]});
             required.push("task");
         }
+        "request_secret" => {
+            props["label"] = json!({"type":"string","description":"Card title, such as 'GitHub webhook secret'."});
+            props["reason"] = json!({"type":"string","description":"What it is for and where to get it. A link goes in `url`."});
+            props["url"] = json!({"type":"string","description":"Sign-in or setup page for the value. Shown as a button."});
+            props["placeholder"] = string.clone();
+            props["delivery"] = json!({"type":"string","enum":["secretRef","file"],"description":"secretRef (default) for a T3 tool; file for a command."});
+            props["fields"] = json!({"type":"array","minItems":1,"maxItems":8,"description":"Values only the user has, in one card, e.g. email + password, with delivery \"file\". Returns `files` by name.",
+                "items":{"type":"object","properties":{"name":{"type":"string","pattern":"^[A-Za-z][A-Za-z0-9_]{0,31}$"},"label":{"type":"string"},"placeholder":{"type":"string"},
+                    "secret":{"type":"boolean","description":"false shows the typed value, e.g. an email."}},"required":["name","label"]}});
+            props["value"] = json!({"type":"string","description":"Pasted in this thread; no card."});
+            props["timeoutMs"] = json!({"type":"integer","minimum":1000,"maximum":3600000});
+            props["clientRequestId"] = json!({"type":"string","maxLength":256,"description":"Retry key."});
+            required.extend(["label", "reason"]);
+        }
         "task_status" | "task_cancel" => {
             props["taskId"] = string.clone();
             required.push("taskId");
@@ -555,7 +570,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
             ).map(|(name,description)|{
                 let mut tool = json!({"name":name,"description":description,"inputSchema":tool_schema(name)});
                 // Claude Code defers MCP tools behind ToolSearch; this one loads from the first request.
-                if *name == "send_to_user" {
+                if matches!(*name, "send_to_user" | "request_secret") {
                     tool["_meta"] = json!({"anthropic/alwaysLoad":true});
                 }
                 tool
@@ -568,7 +583,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
             if (!TOOLS.iter().any(|(name, _)| *name == tool) && !pull_requests::serves(&tool) && !issue_tools::serves(&tool)
                 && !(preview_tabs::serves(&tool) && principal.thread_id.is_some()))
                 || (links::TOOLS.contains(&tool.as_str()) && !crate::environment_cli::enabled(dir))
-                || (matches!(tool.as_str(), "t3_worktree_status" | "send_to_user" | "create_threads" | "delegate_task" | "task_status" | "task_cancel") && principal.thread_id.is_none())
+                || (matches!(tool.as_str(), "t3_worktree_status" | "send_to_user" | "create_threads" | "delegate_task" | "task_status" | "task_cancel" | "request_secret") && principal.thread_id.is_none())
                 || (tool == "t3_thread_import" && !principal.peer_link)
             {
                 return rpc_error(
@@ -619,6 +634,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                         | "create_threads"
                         | "t3_thread_import"
                         | "delegate_task"
+                        | "request_secret"
                         | "task_status"
                         | "task_cancel"
                 )
@@ -702,6 +718,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                     "delegate_task" => Some(crate::provider_jobs::delegate_task(&dir, &principal, &args)),
                     "task_status" => Some(crate::provider_jobs::task_status(&dir, &principal, &args)),
                     "task_cancel" => Some(crate::provider_jobs::task_cancel(&dir, &principal, &args)),
+                    "request_secret" => Some(crate::provider_jobs::secret_request::request(&dir, &principal, &args)),
                     _ => None,
                 };
                 if let Some(result) = delegation {
@@ -798,7 +815,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                 }
                 if tool == "t3_mcp_server_update" {
                     let check = || access::writes_environment(&dir, &principal);
-                    return mcp_servers::update(&dir, &args, check)
+                    return mcp_servers::update(&dir, &args, principal.thread_id.as_deref(), check)
                         .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
                 }
                 if tool == "t3_theme_set" {

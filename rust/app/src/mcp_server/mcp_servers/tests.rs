@@ -49,7 +49,7 @@ fn reads_and_updates_environment_servers_keeping_stored_secrets() {
     // `{ stored: true }` keeps it; the secret never reaches settings.json.
     let out = update(
         dir,
-        &json!({"name":" gh ","server":{"command":" gh-mcp2 ","env":{" TOKEN ":{"stored":true},"MODE":"rw"}}}),
+        &json!({"name":" gh ","server":{"command":" gh-mcp2 ","env":{" TOKEN ":{"stored":true},"MODE":"rw"}}}), None,
         ok,
     )
     .unwrap();
@@ -68,7 +68,7 @@ fn reads_and_updates_environment_servers_keeping_stored_secrets() {
     assert_eq!(
         update(
             dir,
-            &json!({"name":"gh","server":{"url":"https://x","headers":{"TOKEN":{"stored":true}}}}),
+            &json!({"name":"gh","server":{"url":"https://x","headers":{"TOKEN":{"stored":true}}}}), None,
             ok
         )
         .unwrap_err(),
@@ -78,7 +78,7 @@ fn reads_and_updates_environment_servers_keeping_stored_secrets() {
     update(
         dir,
         &json!({"name":"gh","server":{"url":"https://x","headers":{"A":"b"},
-        "oauth":{"clientId":"c","clientSecret":"plain"}}}),
+        "oauth":{"clientId":"c","clientSecret":"plain"}}}), None,
         ok,
     )
     .unwrap();
@@ -88,7 +88,7 @@ fn reads_and_updates_environment_servers_keeping_stored_secrets() {
         json!({"servers":{"gh":{"enabled":true,"url":"https://x","headers":{"A":"b"},
             "oauth":{"clientId":"c","clientSecret":"plain"}}}})
     );
-    update(dir, &json!({"name":"gh","server":null}), ok).unwrap();
+    update(dir, &json!({"name":"gh","server":null}), None, ok).unwrap();
     assert_eq!(read(dir, &json!({})).unwrap(), json!({"servers":{}}));
 }
 
@@ -103,7 +103,7 @@ fn a_kept_value_typed_into_the_file_moves_to_the_store() {
         .to_string(),
     )
     .unwrap();
-    update(dir, &json!({"name":"api","server":{"url":"https://y","headers":{"Authorization":{"stored":true}}}}), ok)
+    update(dir, &json!({"name":"api","server":{"url":"https://y","headers":{"Authorization":{"stored":true}}}}), None, ok)
         .unwrap();
     let secret = dir.join("secrets").join(format!(
         "{}.bin",
@@ -120,7 +120,7 @@ fn a_kept_value_typed_into_the_file_moves_to_the_store() {
 fn refuses_as_node_does() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let refused = |args: Value| update(dir, &args, ok).unwrap_err();
+    let refused = |args: Value| update(dir, &args, None, ok).unwrap_err();
     assert_eq!(
         refused(json!({"name":"t3-code","server":null})).0,
         "invalid_params"
@@ -157,11 +157,11 @@ fn refuses_as_node_does() {
     );
     assert_eq!(
         refused(json!({"name":"a","server":{"command":"x","env":{"K":{"secretRef":"r"}}}})),
-        secret_ref()
+        no_thread()
     );
     // The caller check runs after the arguments decode.
     assert_eq!(
-        update(dir, &json!({"name":"a","server":null}), || Err((
+        update(dir, &json!({"name":"a","server":null}), None, || Err((
             "capability_denied",
             "no".into()
         )))
@@ -191,17 +191,17 @@ fn project_entries_switch_or_replace_the_environment_s() {
     assert_eq!(
         update(
             dir,
-            &json!({"projectId":"p1","name":"gh","server":{"enabled":false}}),
+            &json!({"projectId":"p1","name":"gh","server":{"enabled":false}}), None,
             ok
         )
         .unwrap_err(),
         invalid("The environment has no server by that name to switch.")
     );
-    update(dir, &json!({"name":"gh","server":{"command":"gh-mcp"}}), ok).unwrap();
+    update(dir, &json!({"name":"gh","server":{"command":"gh-mcp"}}), None, ok).unwrap();
     assert_eq!(
         update(
             dir,
-            &json!({"projectId":"p1","name":"gh","server":{"enabled":false}}),
+            &json!({"projectId":"p1","name":"gh","server":{"enabled":false}}), None,
             ok
         )
         .unwrap(),
@@ -210,7 +210,7 @@ fn project_entries_switch_or_replace_the_environment_s() {
     assert_eq!(
         update(
             dir,
-            &json!({"projectId":"p1","name":"gh","server":{"env":{}}}),
+            &json!({"projectId":"p1","name":"gh","server":{"env":{}}}), None,
             ok
         )
         .unwrap_err(),
@@ -218,7 +218,7 @@ fn project_entries_switch_or_replace_the_environment_s() {
     );
     update(
         dir,
-        &json!({"projectId":"p1","name":"own","server":{"url":"https://p"}}),
+        &json!({"projectId":"p1","name":"own","server":{"url":"https://p"}}), None,
         ok,
     )
     .unwrap();

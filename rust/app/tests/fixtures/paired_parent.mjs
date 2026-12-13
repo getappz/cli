@@ -30,10 +30,7 @@ async function dispatch({ origin, cookie }, tag, payload) {
     for await (const [event] of messages) {
       const frame = JSON.parse(event.data);
       if (frame._tag === "Ping") socket.send(JSON.stringify({ _tag: "Pong" }));
-      if (frame._tag === "Exit" && frame.requestId === "1") {
-        NodeAssert.equal(frame.exit._tag, "Success", JSON.stringify(frame.exit));
-        return;
-      }
+      if (frame._tag === "Exit" && frame.requestId === "1") return frame.exit;
     }
   } finally {
     socket.close();
@@ -73,7 +70,7 @@ async function mcpClient(post) {
 }
 
 /** Starts one server with one running parent thread and runs `run` as that thread. */
-export async function withParent(native, { scratch, settings }, run) {
+export async function withParent(native, { scratch, settings, runtimeMode }, run) {
   await withServer(native, { scratch, settings }, async (server) => {
     const { origin, state, env, mcpFile, cli, logs } = server;
     const children = [];
@@ -103,24 +100,28 @@ export async function withParent(native, { scratch, settings }, run) {
       const { project_id: projectId } = db
         .prepare("SELECT project_id FROM projection_projects")
         .get();
-      const cookie = browser.headers.getSetCookie()[0].split(";", 1)[0];
-      await dispatch({ origin, cookie }, "orchestration.launchThread", {
+      const session = { origin, cookie: browser.headers.getSetCookie()[0].split(";", 1)[0] };
+      const ui = (tag, payload) => dispatch(session, tag, payload);
+      const launched = await ui("orchestration.launchThread", {
         commandId: "parent",
         threadId: "parent",
         projectId,
         title: "Parent",
         modelSelection: { instanceId: "codex", model: "gpt-5.4" },
-        runtimeMode: "auto-accept-edits",
+        runtimeMode: runtimeMode ?? "auto-accept-edits",
         interactionMode: "default",
         workspaceStrategy: { type: "root" },
         initialMessage: { text: "hold", attachments: [] },
       });
+      NodeAssert.equal(launched._tag, "Success", JSON.stringify(launched));
       const mcp = await waitFor(
         () => NodeFSP.readFile(mcpFile, "utf8").then(JSON.parse, () => undefined),
         () => "The provider was not opened\n" + logs(),
       );
       const post = mcp.url ? overHttp(mcp) : overStdio(mcp, env, children);
-      await run({ agent: await mcpClient(post), db, state, server, cookie });
+      const endTurn = () => NodeFSP.writeFile(mcpFile + ".end", "end");
+      const agent = await mcpClient(post);
+      await run({ agent, db, state, ui, endTurn, server, cookie: session.cookie });
     } finally {
       for (const bridge of children) bridge.kill();
     }

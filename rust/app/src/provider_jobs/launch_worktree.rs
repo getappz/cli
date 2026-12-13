@@ -390,7 +390,7 @@ impl Checkout {
         asked: Asked,
         authorized: &dyn Fn() -> bool,
     ) -> Result<Self> {
-        crate::serve::layout_commands::guard_create(tx, project, root, asked)?;
+        let layout = crate::serve::layout_commands::guard_create(tx, project, root, asked)?;
         let root = fs::canonicalize(root)?;
         let branch = strategy["branch"]
             .as_str()
@@ -420,8 +420,13 @@ impl Checkout {
             strategy["baseRef"].as_str(),
             &["fetch", "checkout", "submodules", "setup-script", "agent"],
         );
-        checkout
-            .fill(tx, project, &root, strategy, scheduled, authorized)
+        let filled = match layout {
+            Some(cleared) => task_folder::Plan::read(tx, project, &root, strategy)?
+                .unwrap_or_else(|| task_folder::Plan::bare(&root))
+                .lay_out(tx, project, strategy, cleared, asked, authorized, &mut checkout),
+            None => checkout.fill(tx, project, &root, strategy, scheduled, authorized),
+        };
+        filled
             .inspect_err(|error| worktree_setup::finish(thread, "failed", Some(&error.to_string())))?;
         worktree_setup::settle(thread, "submodules");
         worktree_setup::prepared(thread, &checkout.branch, &checkout.path.to_string_lossy());

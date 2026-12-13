@@ -18,9 +18,17 @@ pub(crate) fn call(dir: &Path, action: &str, input: &Value) -> Result<Value> {
 }
 
 fn start(dir: &Path, input: &Value, environment: &str) -> Result<Value> {
-    if !input["issue"].is_null() {
-        return Err("Issue-linked workflow agents require server services".into());
+    let turn = start_turn(dir, input, environment)?;
+    if let (Some(thread), false) = (turn["threadId"].as_str(), input["issue"].is_null()) {
+        // A tracker that is down must not cost the step its agent.
+        if let Err((_, detail)) = issue_links::link_for_workflow(dir, thread, &input["issue"]) {
+            eprintln!("Could not link a workflow agent's thread to its issue: {detail}");
+        }
     }
+    Ok(turn)
+}
+
+fn start_turn(dir: &Path, input: &Value, environment: &str) -> Result<Value> {
     let key = input["key"]
         .as_str()
         .filter(|key| !key.is_empty())

@@ -265,6 +265,39 @@ fn workspace_root(dir: &Path, project: &str) -> std::path::PathBuf {
     root.map_or_else(|| dir.to_path_buf(), Into::into)
 }
 
+/// An issue as a trigger or a listing gave it, read through the project binding it came from.
+pub(crate) fn target_of(db: &Connection, issue: &Value) -> Result<Target, Refusal> {
+    let text = |key: &str| issue[key].as_str().map(str::trim).unwrap_or_default();
+    let project = text("projectId");
+    let bindings = bindings_of(db, project)
+        .map_err(|_| operation("Could not read this environment's projects."))?;
+    let binding = given(bindings, issue).ok_or_else(|| {
+        (
+            "IssueProjectNotFoundError",
+            format!("Project {project} was not found or has no issue tracker."),
+        )
+    })?;
+    Ok(Target {
+        tracker: binding.tracker,
+        project_id: project.to_owned(),
+        host: binding.host,
+        scope: binding.scope,
+        key: text("key").to_owned(),
+        url: None,
+        account: binding.account,
+    })
+}
+
+/// The binding a trigger's or listing's issue was read through, which may not be the default.
+fn given(bindings: Vec<Binding>, issue: &Value) -> Option<Binding> {
+    let text = |key: &str| issue[key].as_str().map(str::trim).unwrap_or_default();
+    bindings.into_iter().find(|b| {
+        b.tracker == text("tracker")
+            && b.host.eq_ignore_ascii_case(text("host"))
+            && b.scope.eq_ignore_ascii_case(text("scope"))
+    })
+}
+
 /// The one a key's team prefix names, else the project's default.
 fn for_key(bindings: Vec<Binding>, key: &str) -> Option<Binding> {
     let key = key.to_lowercase();
@@ -444,6 +477,15 @@ mod tests {
             ),
             vec![gitlab("group/sub/app"), gitlab("me/app")]
         );
+    }
+
+    #[test]
+    fn a_listed_issue_is_read_through_the_binding_it_came_from() {
+        let fork = || vec![at("github.com", "org/repo"), at("github.com", "me/repo")];
+        let issue = serde_json::json!({"tracker":TRACKER,"host":"GitHub.com","scope":"Me/Repo"});
+        assert_eq!(given(fork(), &issue), Some(at("github.com", "me/repo")));
+        let elsewhere = serde_json::json!({"tracker":TRACKER,"host":"github.com","scope":"x/y"});
+        assert_eq!(given(fork(), &elsewhere), None);
     }
 
     #[test]

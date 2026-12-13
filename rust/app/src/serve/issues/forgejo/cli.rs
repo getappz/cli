@@ -30,12 +30,16 @@ struct Login {
     name: String,
     url: String,
     default: bool,
+    /// The SSH alias that reaches this server.
+    ssh_host: Option<String>,
 }
 
 #[derive(Debug)]
 struct Remote {
     host: String,
     path: String,
+    /// The host without its port, for an SSH remote only.
+    ssh_hostname: Option<String>,
 }
 
 /// An HTTP(S) URL as `host[:port]` and repository path.
@@ -48,6 +52,33 @@ fn parse_remote(value: &str) -> Option<Remote> {
     Some(Remote {
         host: authority(&url)?,
         path: path.strip_suffix(".git").unwrap_or(path).to_owned(),
+        ssh_hostname: None,
+    })
+}
+
+/// A git remote as Node's `parseForgejoRemote` reads it: HTTP(S), `ssh://` or the scp form.
+fn parse_git_remote(value: &str) -> Option<Remote> {
+    static SCP: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(?:[^@/]+@)?([^:/]+):([^/].*)$").expect("a valid remote"));
+    let repository = |path: &str| path.strip_suffix(".git").unwrap_or(path).to_owned();
+    let lower = value.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return parse_remote(value);
+    }
+    if lower.starts_with("ssh://") {
+        let url = Url::parse(value).ok()?;
+        return Some(Remote {
+            host: authority(&url)?,
+            path: repository(url.path().trim_matches('/')),
+            ssh_hostname: Some(url.host_str()?.to_ascii_lowercase()),
+        });
+    }
+    let scp = SCP.captures(value)?;
+    let host = scp[1].to_ascii_lowercase();
+    Some(Remote {
+        path: repository(&scp[2]),
+        ssh_hostname: Some(host.clone()),
+        host,
     })
 }
 
@@ -66,6 +97,11 @@ fn match_login(logins: &[Login], remote: &Remote, host_only: bool) -> Option<Log
         .iter()
         .filter(|login| {
             parse_remote(&login.url).is_some_and(|url| {
+                if let Some(hostname) = &remote.ssh_hostname {
+                    let alias = login.ssh_host.as_deref().map(str::to_ascii_lowercase);
+                    return alias.is_some_and(|a| a == remote.host || a == *hostname)
+                        || url.host.split(':').next() == Some(hostname);
+                }
                 url.host == remote.host
                     && ((host_only && remote.path.is_empty())
                         || url.path.is_empty()
@@ -74,7 +110,7 @@ fn match_login(logins: &[Login], remote: &Remote, host_only: bool) -> Option<Log
             })
         })
         .collect();
-    if !remote.path.is_empty() {
+    if remote.ssh_hostname.is_none() && !remote.path.is_empty() {
         let deepest = matches.iter().map(|login| depth(login)).max().unwrap_or(0);
         matches.retain(|login| depth(login) == deepest);
     }
@@ -146,8 +182,8 @@ fn key_paths(home: &Path) -> Vec<PathBuf> {
     }
 }
 
-/// fj's stored tokens, by the `host[:port]` it stores them under.
-fn read_keys() -> Result<HashMap<String, String>, Failure> {
+/// fj's key file, when there is one.
+fn read_storage() -> Result<Option<String>, Failure> {
     let unreadable = || {
         failure(
             "unauthenticated",
@@ -159,27 +195,72 @@ fn read_keys() -> Result<HashMap<String, String>, Failure> {
         if !path.try_exists().map_err(|_| unreadable())? {
             continue;
         }
-        let raw = std::fs::read_to_string(path).map_err(|_| unreadable())?;
-        return parse_keys(&raw);
+        return std::fs::read_to_string(path)
+            .map(Some)
+            .map_err(|_| unreadable());
     }
-    Ok(HashMap::new())
+    Ok(None)
+}
+
+/// fj's stored tokens, by the `host[:port]` it stores them under.
+fn read_keys() -> Result<HashMap<String, String>, Failure> {
+    read_storage()?.map_or_else(|| Ok(HashMap::new()), |raw| parse_keys(&raw))
+}
+
+fn invalid_storage() -> Failure {
+    failure(
+        "unauthenticated",
+        "fj authentication storage is invalid. Authenticate again with fj.",
+    )
 }
 
 fn parse_keys(raw: &str) -> Result<HashMap<String, String>, Failure> {
-    let invalid = || {
-        failure(
-            "unauthenticated",
-            "fj authentication storage is invalid. Authenticate again with fj.",
-        )
-    };
-    let stored: Value = serde_json::from_str(raw).map_err(|_| invalid())?;
+    let stored: Value = serde_json::from_str(raw).map_err(|_| invalid_storage())?;
     stored["hosts"]
         .as_object()
-        .ok_or_else(invalid)?
+        .ok_or_else(invalid_storage)?
         .iter()
         .map(|(host, key)| {
-            let token = key["token"].as_str().ok_or_else(invalid)?;
+            let token = key["token"].as_str().ok_or_else(invalid_storage)?;
             Ok((host.clone(), token.to_owned()))
+        })
+        .collect()
+}
+
+/// The SSH aliases fj stores, each naming the host it stands for.
+fn parse_aliases(raw: &str) -> Result<Vec<(String, String)>, Failure> {
+    let stored: Value = serde_json::from_str(raw).map_err(|_| invalid_storage())?;
+    if stored.get("aliases").is_none() {
+        return Ok(Vec::new());
+    }
+    stored["aliases"]
+        .as_object()
+        .ok_or_else(invalid_storage)?
+        .iter()
+        .map(|(alias, host)| {
+            let host = host.as_str().ok_or_else(invalid_storage)?;
+            Ok((alias.clone(), host.to_owned()))
+        })
+        .collect()
+}
+
+/// Each login once for every alias of its host, or as it is without one.
+fn aliased(logins: Vec<Login>, aliases: &[(String, String)]) -> Vec<Login> {
+    logins
+        .into_iter()
+        .flat_map(|login| {
+            let mut named: Vec<Login> = aliases
+                .iter()
+                .filter(|(_, host)| *host == login.name)
+                .map(|(alias, _)| Login {
+                    ssh_host: Some(alias.clone()),
+                    ..login.clone()
+                })
+                .collect();
+            if named.is_empty() {
+                named.push(login);
+            }
+            named
         })
         .collect()
 }
@@ -201,6 +282,7 @@ fn fj_logins(keys: &HashMap<String, String>, remote_url: Option<&str>) -> Vec<Lo
                 name: host.clone(),
                 url: format!("{}://{host}", if http { "http" } else { "https" }),
                 default: false,
+                ssh_host: None,
             }
         })
         .collect()
@@ -266,9 +348,84 @@ fn parse_gt_logins(raw: &str) -> Vec<Login> {
                 name: account["user"].as_str()?.to_owned(),
                 url: account["host"].as_str()?.to_owned(),
                 default: account["active"] == true,
+                ssh_host: None,
             })
         })
         .collect()
+}
+
+/// Stale credentials from an uninstalled fj must not disable an available gt login.
+fn fj_absent(cwd: &Path) -> bool {
+    matches!(run("fj", cwd, &["version"], None), Err(gone) if gone.reason == "missing-tool")
+}
+
+fn hostname(url: &str) -> Option<String> {
+    let url = Url::parse(url).ok()?;
+    Some(url.host_str()?.to_ascii_lowercase())
+}
+
+type SignIns = fn(&Path, &str, &Remote) -> Result<Vec<Login>, Failure>;
+
+fn fj_sign_ins(cwd: &Path, remote_url: &str, _: &Remote) -> Result<Vec<Login>, Failure> {
+    let stored = read_storage().and_then(|raw| {
+        let Some(raw) = raw else {
+            return Ok(Vec::new());
+        };
+        let logins = fj_logins(&parse_keys(&raw)?, Some(remote_url));
+        Ok(aliased(logins, &parse_aliases(&raw)?))
+    });
+    match stored {
+        Err(_) if fj_absent(cwd) => Ok(Vec::new()),
+        stored => stored,
+    }
+}
+
+fn gt_sign_ins(cwd: &Path, _: &str, remote: &Remote) -> Result<Vec<Login>, Failure> {
+    let mut logins = gt_logins(cwd)?;
+    let Some(wanted) = &remote.ssh_hostname else {
+        return Ok(logins);
+    };
+    // Only an instance's `ssh_host` setting maps an SSH alias to it. One named after the
+    // remote matches without it; every other instance is asked.
+    let mut aliases: HashMap<String, Option<String>> = HashMap::new();
+    for login in &mut logins {
+        if hostname(&login.url).as_ref() == Some(wanted) {
+            continue;
+        }
+        if !aliases.contains_key(&login.url) {
+            let args = ["config", "get", "ssh_host", "--host", &login.url];
+            let ran = run("gt", cwd, &args, None)?;
+            let alias = (ran.code == Some(0))
+                .then(|| ran.stdout.trim().to_owned())
+                .filter(|alias| !alias.is_empty());
+            aliases.insert(login.url.clone(), alias);
+        }
+        login.ssh_host = aliases[&login.url].clone();
+    }
+    Ok(logins)
+}
+
+/// The server of the `fj` or `gt` login that serves a remote, as Node's `refineUnknownRemote`
+/// finds it. An error means a CLI that might have claimed the remote could not answer.
+pub(crate) fn server_of(cwd: &Path, remote_url: &str) -> Result<Option<String>, Failure> {
+    let Some(remote) = parse_git_remote(remote_url) else {
+        return Ok(None);
+    };
+    let mut unanswered = None;
+    for sign_ins in [fj_sign_ins as SignIns, gt_sign_ins] {
+        match sign_ins(cwd, remote_url, &remote) {
+            Ok(logins) => {
+                if let Some(login) = match_login(&logins, &remote, false) {
+                    return Ok(Some(login.url));
+                }
+            }
+            Err(error) if error.reason == "missing-tool" => {}
+            Err(error) => {
+                unanswered.get_or_insert(error);
+            }
+        }
+    }
+    unanswered.map_or(Ok(None), Err)
 }
 
 /// `fj whoami` renews an expired OAuth token, so it runs before the stored one is used; the
@@ -322,17 +479,15 @@ fn resolve(cwd: &Path, host: &str, scope: &str, host_only: bool) -> Result<Serve
         .unwrap_or_else(|| Remote {
             host: host.to_owned(),
             path: String::new(),
+            ssh_hostname: None,
         });
     remote.host = host.to_owned();
     let host_only = host_only || remote.path.is_empty();
     let keys = read_keys();
     let fj = match keys {
         Ok(keys) => fj_logins(&keys, remote_url.as_deref()),
-        // Stale credentials from an uninstalled fj must not disable an available gt login.
-        Err(unreadable) => match run("fj", cwd, &["version"], None) {
-            Err(gone) if gone.reason == "missing-tool" => Vec::new(),
-            _ => return Err(unreadable),
-        },
+        Err(_) if fj_absent(cwd) => Vec::new(),
+        Err(unreadable) => return Err(unreadable),
     };
     let mut login = match_login(&fj, &remote, host_only);
     if login.is_none()

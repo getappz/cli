@@ -1,6 +1,6 @@
 // Paired Node/Rust cases for subscribeVcsStatus, subscribeVcsBranch and vcs.refreshStatus over a
-// disposable repository with a local bare remote. No provider runs. The GitLab and Azure DevOps
-// case compiles stand-ins for `glab` and `az`, so it needs `rustc`.
+// disposable repository with a local bare remote. No provider runs. It compiles stand-ins for
+// `gt`, `glab` and `az`, so it needs `rustc`.
 //
 //   node rust/app/tests/vcs_status_parity.mjs <Rust binary> [node|rust]
 import * as NodeAssert from "node:assert/strict";
@@ -34,6 +34,61 @@ const [liveRepository, liveBranch] = process.env.T3_LIVE_PR?.split(":") ?? [];
 const liveToken = liveRepository ? process.env.GH_TOKEN : undefined;
 const plain = NodePath.join(workspace, "plain");
 
+// Forgejo and Gitea sign-ins for reserved hosts: fj's key file, and a stand-in for `gt`.
+const signIns = NodePath.join(workspace, "sign-ins");
+const gtSource = `
+fn main() {
+    let args = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
+    match args.as_str() {
+        "version" => println!("gt version 2.0.0"),
+        "auth status --json host,user,active" => println!(
+            r#"[{{"host":"https://gt.invalid/forge","user":"a","active":true}},{{"host":"https://gtssh.invalid","user":"a","active":true}}]"#
+        ),
+        "config get ssh_host --host https://gtssh.invalid" => println!("gtalias.invalid"),
+        "config get ssh_host --host https://gt.invalid/forge" => println!(),
+        _ => std::process::exit(1),
+    }
+}
+`;
+const fjKeys = {
+  hosts: {
+    "fj.invalid": { type: "Application", token: "fixture" },
+    "fj.invalid:3000": { type: "Application", token: "fixture" },
+  },
+  aliases: { "fjalias.invalid": "fj.invalid" },
+};
+// A remote, and the server its sign-in names.
+const signedInRemotes = [
+  ["https://fj.invalid/group/project.git", "https://fj.invalid"],
+  ["http://fj.invalid:3000/group/project.git", "http://fj.invalid:3000"],
+  ["git@fjalias.invalid:group/project.git", "https://fj.invalid"],
+  ["https://gt.invalid/forge/group/project.git", "https://gt.invalid/forge"],
+  ["ssh://git@gtalias.invalid/group/project.git", "https://gtssh.invalid"],
+];
+
+async function buildGt() {
+  await NodeFSP.mkdir(signIns);
+  const code = NodePath.join(signIns, "gt.rs");
+  await NodeFSP.writeFile(code, gtSource);
+  const built = NodePath.join(signIns, NodePath.delimiter === ";" ? "gt.exe" : "gt");
+  NodeChildProcess.execFileSync("rustc", ["--edition", "2021", "-o", built, code], {
+    stdio: "inherit",
+    windowsHide: true,
+  });
+}
+
+/** Stores the fj sign-ins everywhere fj may keep them under a fixture home. */
+async function writeFjKeys(home) {
+  for (const directory of [
+    "AppData/Roaming/forgejo-cli/forgejo-cli/data",
+    "Library/Application Support/forgejo-cli.forgejo-cli",
+    ".local/share/forgejo-cli",
+  ]) {
+    await NodeFSP.mkdir(NodePath.join(home, directory), { recursive: true });
+    await NodeFSP.writeFile(NodePath.join(home, directory, "keys.json"), JSON.stringify(fjKeys));
+  }
+}
+
 function git(cwd, ...args) {
   NodeChildProcess.execFileSync(
     "git",
@@ -46,6 +101,7 @@ async function seed() {
   await NodeFSP.rm(workspace, { recursive: true, force: true, maxRetries: 4 });
   await NodeFSP.mkdir(project, { recursive: true });
   await NodeFSP.mkdir(plain);
+  await buildGt();
   git(workspace, "init", "-q", "--bare", "-b", "main", "origin.git");
   git(project, "init", "-q", "-b", "main");
   git(project, "config", "core.autocrlf", "false");
@@ -190,11 +246,14 @@ async function withServer(native, run, granted = scopes, faked = false) {
   await new Promise((done) => reservation.close(done));
   const origin = "http://127.0.0.1:" + port;
   const home = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-vcs-"));
+  await writeFjKeys(home);
   const env = Object.fromEntries(
     Object.entries(process.env).filter(([key]) =>
       /^(PATH|SYSTEMROOT|WINDIR|SYSTEMDRIVE|COMSPEC|PATHEXT|TEMP|TMP|TMPDIR)$/i.test(key),
     ),
   );
+  const pathName = Object.keys(env).find((name) => name.toUpperCase() === "PATH");
+  env[pathName] = signIns + NodePath.delimiter + env[pathName];
   Object.assign(env, {
     HOME: home,
     USERPROFILE: home,
@@ -498,6 +557,12 @@ async function scenario(client) {
       host,
       () => held(status).local?.sourceControlProvider?.baseUrl === `https://${host}`,
     );
+  }
+
+  for (const [url, server] of signedInRemotes) {
+    git(project, "remote", "set-url", "origin", url);
+    await client.call("vcs.refreshStatus", { cwd: project });
+    await record(url, () => held(status).local?.sourceControlProvider?.baseUrl === server);
   }
 
   git(project, "checkout", "-q", "--detach");

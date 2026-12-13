@@ -203,23 +203,25 @@ fn finish(dir: &Path, run: &str, failure: Option<&str>) {
     worker::notify();
 }
 
-/// Runs the script to its end, for its exit code. A thread a link below full access started runs
-/// none, as Node's runner skips it (`skipped-for-link`); that is `None` and counts as a success.
-fn execute(dir: &Path, setup: &Setup) -> Result<Option<Option<i32>>> {
-    let db = open(dir)?;
-    let fenced: bool = db
+/// Whether a link below full access started the thread and nobody has adopted it since.
+pub(super) fn link_fenced(db: &Connection, thread: &str) -> Result<bool> {
+    let fenced = db
         .query_row(
             "SELECT json_extract(payload_json,'$.linkOrigin') IS NOT NULL
                 AND json_extract(payload_json,'$.linkOrigin.access') IS NOT 'full-access'
                 AND json_type(payload_json,'$.linkOrigin.adopted') IS NOT 'true'
              FROM orchestration_v2_projection_threads WHERE thread_id=?1",
-            [&setup.thread],
+            [thread],
             |row| row.get(0),
         )
-        .optional()?
-        .unwrap_or(true);
-    drop(db);
-    if fenced {
+        .optional()?;
+    Ok(fenced.unwrap_or(true))
+}
+
+/// Runs the script to its end, for its exit code. A thread a link below full access started runs
+/// none, as Node's runner skips it (`skipped-for-link`); that is `None` and counts as a success.
+fn execute(dir: &Path, setup: &Setup) -> Result<Option<Option<i32>>> {
+    if link_fenced(&open(dir)?, &setup.thread)? {
         return Ok(None);
     }
     let logs = dir.join("logs").join("setup-scripts");

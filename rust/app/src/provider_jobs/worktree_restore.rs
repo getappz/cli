@@ -2,6 +2,7 @@
 //! send, terminal or turn puts them back. Only a turn runs the worktree's setup.
 use super::launch_worktree::{Worktree, primary_remote, relink_project, revision, submodules};
 use super::*;
+use crate::serve::layout_commands::{Asked, run};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -383,7 +384,7 @@ impl Restore<'_> {
         Ok(())
     }
 
-    /// Node's `TaskFolders.restore`, without the project's own layout command.
+    /// Node's `TaskFolders.restore`.
     fn task_folder(&self, record: &Value) -> Result<()> {
         let path = |value: &Value| {
             value
@@ -404,6 +405,26 @@ impl Restore<'_> {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
+        // A package manager may replace an excluded dependency's worktree with its own clone. The
+        // thread resumes without it instead of refusing the clone, unless the project tracks it
+        // by hand.
+        let ignored = ignored_repositories(&project_root);
+        let by_hand = self.tracked_by_hand(record)?;
+        repositories.retain(|(repository, worktree)| {
+            !(worktree.join(".git").is_dir()
+                && ignored.iter().any(|root| repository.starts_with(root))
+                && repository.starts_with(&project_root)
+                && worktree.starts_with(&project_path)
+                && !by_hand.contains(repository))
+        });
+        if !project_path.exists() || repositories.iter().any(|(_, worktree)| !worktree.exists()) {
+            self.lay_out(
+                &path(&record["root"])?,
+                &project_root,
+                &project_path,
+                &repositories,
+            )?;
+        }
         repositories.sort_by_key(|(_, worktree)| worktree.components().count());
         if record["projectIsWorktree"] == true {
             self.task_checkout(&project_root, &project_path)?;
@@ -414,20 +435,48 @@ impl Restore<'_> {
             let project = record["projectId"].as_str().ok_or("Invalid task folder")?;
             relink_project(&tx, project, &project_root, &project_path, &recorded)?;
         }
-        // A package manager may replace an excluded dependency's worktree with its own clone. The
-        // thread resumes without it instead of refusing the clone, unless the project tracks it
-        // by hand.
-        let ignored = ignored_repositories(&project_root);
-        let by_hand = self.tracked_by_hand(record)?;
         for (repository, worktree) in &repositories {
-            let cloned = worktree.join(".git").is_dir()
-                && ignored.iter().any(|root| repository.starts_with(root))
-                && repository.starts_with(&project_root)
-                && worktree.starts_with(&project_path)
-                && !by_hand.contains(repository);
-            if !cloned {
-                self.task_checkout(repository, worktree)?;
+            self.task_checkout(repository, worktree)?;
+        }
+        Ok(())
+    }
+
+    /// A project that lays its own folder out rebuilds it; whatever is still missing after that
+    /// comes back as a plain checkout, so neither a refusal nor a failure stops the restore.
+    fn lay_out(
+        &self,
+        root: &Path,
+        project_root: &Path,
+        project_path: &Path,
+        repositories: &[(PathBuf, PathBuf)],
+    ) -> Result<()> {
+        let fenced = super::setup_script::link_fenced(self.db, self.thread)?;
+        let asked = || match fenced {
+            true => Asked::RequestNotPermitted,
+            false => Asked::Permitted,
+        };
+        let cleared = match run::clear(self.db, &self.project, project_root, "create", asked()) {
+            None => return Ok(()),
+            Some(Err(refusal)) => {
+                eprintln!(
+                    "Restoring plain checkouts in place of the project's worktree layout at {}: {refusal}",
+                    root.display()
+                );
+                return Ok(());
             }
+            Some(Ok(cleared)) => cleared,
+        };
+        fs::create_dir_all(root)?;
+        let selected: Vec<PathBuf> = repositories.iter().map(|(root, _)| root.clone()).collect();
+        let folder = run::Folder {
+            root,
+            project_path,
+            branch: &self.branch,
+            base_branch: "",
+            repositories: &selected,
+        };
+        if let Err(error) = run::run(self.db, cleared, &folder, asked, self.authorized) {
+            eprintln!("{error}");
         }
         Ok(())
     }

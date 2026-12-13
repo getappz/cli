@@ -36,6 +36,17 @@ const exists = (path) =>
     () => false,
   );
 
+const LAYOUT = `
+import { execFileSync } from "node:child_process";
+import { appendFileSync } from "node:fs";
+const { T3_PROJECT_ROOT: cwd, T3_WORKTREE_BRANCH: branch, T3_WORKTREE_BASE: base } = process.env;
+const path = process.env.T3_WORKTREE_PROJECT_PATH;
+const git = (...args) => execFileSync("git", args, { cwd, stdio: "ignore" });
+appendFileSync("laid.log", JSON.stringify({ branch, base }) + "\\n");
+if (process.argv[2] === "fail") process.exit(3);
+git("worktree", "add", ...(base ? ["-b", branch, path, base] : [path, branch]));
+`;
+
 async function session({ origin, cookie }) {
   const ticketResponse = await fetch(origin + "/api/auth/websocket-ticket/rpc", {
     method: "POST",
@@ -226,6 +237,72 @@ async function cases({ agent, db, server, cookie }) {
     seen.outside = await terminal("open", "outside", { cwd: NodePath.join(home, "missing") });
     seen.outsideBranch = await checkout("outside");
     seen.present = await terminal("open", "present");
+
+    // A project that lays its own worktrees out rebuilds them with that command, when it may.
+    await NodeFSP.writeFile(NodePath.join(workspace, "layout.mjs"), LAYOUT);
+    const layout = async (create) => {
+      await NodeFSP.writeFile(
+        NodePath.join(workspace, "t3.json"),
+        JSON.stringify({ worktreeLayout: { create } }),
+      );
+    };
+    const approve = (command) =>
+      answer("workspace.approveLayoutCommands", {
+        projectId,
+        approvals: [{ kind: "create", command }],
+      });
+    const run = "node layout.mjs";
+    await layout(run);
+    seen.approve = await approve(run);
+    const laidOut = ["laid", "laid-unapproved", "laid-failed"];
+    const folderOf = (thread) =>
+      JSON.parse(
+        db
+          .prepare("SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id=?")
+          .get(thread).payload_json,
+      ).worktreePath;
+    for (const name of laidOut) {
+      seen["launch " + name] = await answer("orchestration.launchThread", {
+        commandId: "launch-" + name,
+        projectId,
+        threadId: name,
+        title: name,
+        modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+        runtimeMode: "auto-accept-edits",
+        interactionMode: "default",
+        workspaceStrategy: { type: "worktree", baseRef: "main", branch: name },
+      });
+      await waitFor(
+        async () => folderOf(name) && (await exists(NodePath.join(folderOf(name), ".git"))),
+        () => name + " was not laid out",
+      );
+    }
+    for (const name of laidOut) git(workspace, "worktree", "remove", "--force", folderOf(name));
+    const runs = async () =>
+      (await NodeFSP.readFile(NodePath.join(workspace, "laid.log"), "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+    const reopen = async (name) => {
+      const before = (await runs()).length;
+      const exit = await answer("terminal.open", {
+        threadId: name,
+        terminalId: "term-1",
+        cwd: folderOf(name),
+      });
+      return {
+        exit,
+        branch: git(folderOf(name), "branch", "--show-current"),
+        ran: (await runs()).slice(before),
+      };
+    };
+    seen.laid = await reopen("laid");
+    seen.withdraw = await approve(null);
+    seen.laidUnapproved = await reopen("laid-unapproved");
+    const failing = "node layout.mjs fail";
+    await layout(failing);
+    seen.approveFailing = await approve(failing);
+    seen.laidFailed = await reopen("laid-failed");
 
     // thread.delete
     const deleted = (thread) =>

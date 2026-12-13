@@ -40,7 +40,7 @@ mod idle_compaction;
 pub(crate) mod interrupt;
 pub(crate) mod issue_links;
 mod lean_ctx;
-mod managed;
+pub(crate) mod managed;
 mod merge_back;
 pub(crate) mod organize;
 mod projection;
@@ -78,6 +78,7 @@ pub(crate) use catalog::{
 mod launch_worktree;
 pub(crate) mod link_request;
 mod worktree_freshness;
+mod worktree_restore;
 pub(crate) use launch_worktree::scheduled_workspace_strategy;
 const DB_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;

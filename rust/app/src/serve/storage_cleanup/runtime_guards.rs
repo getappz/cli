@@ -1,7 +1,7 @@
 //! Node's runtime guards before a worktree is removed. Nothing here deletes anything.
 
 use super::worktree_checks::holds_any;
-use crate::provider_jobs::settlement::script::{is_pending, saved_settings};
+use crate::provider_jobs::settlement::script::is_pending;
 use crate::serve::{shell, terminal::Manager};
 use chrono::DateTime;
 use serde_json::Value;
@@ -60,7 +60,8 @@ fn check(
         }
     }
     let threads = shell::activity_rows(&tx, &live)?;
-    let settings = saved_settings(state)?;
+    // With the managed policy's keys: an administrator's hold on a limited thread counts.
+    let settings = super::worktree_rules::settings(state)?;
     let auto_resume = settings["autoResumeLimitedThreads"] == true;
     let snooze_limited = settings["snoozeLimitedThreads"] == true;
     if threads.len() != live.len()
@@ -79,20 +80,7 @@ fn check(
     if live.iter().chain(&deleted).any(|id| is_pending(id)) {
         return Ok(Some("settle script is queued"));
     }
-    let activity = threads
-        .iter()
-        .flat_map(|thread| {
-            [
-                "createdAt",
-                "latestUserMessageAt",
-                "latestRunRequestedAt",
-                "latestRunStartedAt",
-                "latestRunCompletedAt",
-            ]
-            .map(|field| millis(&thread[field]))
-        })
-        .flatten()
-        .max();
+    let activity = threads.iter().filter_map(activity).max();
     if threads.iter().any(|thread| {
         millis(&thread["settledAt"]).is_some()
             && millis(&thread["updatedAt"])
@@ -118,6 +106,20 @@ fn check(
     )
 }
 
+/// Node's `storageCleanupActivityAt`: metadata refreshes do not reset the inactivity clock.
+pub(super) fn activity(thread: &Value) -> Option<i64> {
+    [
+        "createdAt",
+        "latestUserMessageAt",
+        "latestRunRequestedAt",
+        "latestRunStartedAt",
+        "latestRunCompletedAt",
+    ]
+    .iter()
+    .filter_map(|field| millis(&thread[*field]))
+    .max()
+}
+
 fn millis(value: &Value) -> Option<i64> {
     DateTime::parse_from_rfc3339(value.as_str()?)
         .ok()
@@ -125,7 +127,12 @@ fn millis(value: &Value) -> Option<i64> {
 }
 
 /// Node's `threadIdle`, over a shell row read with its background work.
-fn thread_idle(thread: &Value, now_ms: i64, auto_resume: bool, snooze_limited: bool) -> bool {
+pub(super) fn thread_idle(
+    thread: &Value,
+    now_ms: i64,
+    auto_resume: bool,
+    snooze_limited: bool,
+) -> bool {
     thread["activeRunId"].is_null()
         && matches!(
             thread["status"].as_str(),

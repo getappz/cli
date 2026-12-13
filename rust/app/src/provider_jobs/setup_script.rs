@@ -102,6 +102,32 @@ impl Setup {
     }
 }
 
+/// Runs the script again in a restored worktree. As at launch, one that is not `async` keeps the
+/// turn back, and its failure fails the turn.
+pub(super) fn rerun(
+    db: &Connection,
+    dir: &Path,
+    project: &str,
+    thread: &str,
+    worktree: &Path,
+) -> Result<()> {
+    let tx = db.unchecked_transaction()?;
+    let setup = plan(&tx, dir, project, thread, worktree, true)?;
+    drop(tx);
+    let Some(setup) = setup else {
+        return Ok(());
+    };
+    if !setup.holds {
+        start(dir, setup);
+        return Ok(());
+    }
+    match execute(dir, &setup)? {
+        None | Some(Some(0)) => Ok(()),
+        Some(Some(code)) => Err(format!("Setup script exited with {code}.").into()),
+        Some(None) => Err("Setup script exited with no exit code.".into()),
+    }
+}
+
 fn start(dir: &Path, setup: Setup) {
     let dir = dir.to_owned();
     let run = setup.run.clone();

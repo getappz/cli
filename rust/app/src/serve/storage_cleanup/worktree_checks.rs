@@ -1,5 +1,4 @@
 //! Node's worktree removal safety checks. Nothing here deletes anything.
-//! Removal stays unwired while `runtime_guards` still holds every worktree.
 
 use std::{
     collections::HashSet,
@@ -12,7 +11,7 @@ use std::{
 const OUTPUT_LIMIT: usize = 64 * 1024;
 const STAGE_LIMIT: usize = 16 * 1024 * 1024;
 
-fn real(path: &Path) -> std::io::Result<PathBuf> {
+pub(super) fn real(path: &Path) -> std::io::Result<PathBuf> {
     let path = fs::canonicalize(path)?;
     let text = path.to_string_lossy();
     // Git prints plain paths, never Windows verbatim ones.
@@ -23,7 +22,9 @@ fn real(path: &Path) -> std::io::Result<PathBuf> {
 }
 
 /// Why a thread's worktree must stay; `None` when these checks pass.
-/// A check that cannot run keeps the worktree.
+/// A check that cannot run keeps the worktree. The sweep and the removal run these one by one;
+/// the tests run them together.
+#[cfg(test)]
 pub(super) fn keep_reason(
     worktree: &Path,
     branch: &str,
@@ -34,6 +35,7 @@ pub(super) fn keep_reason(
     inspect(worktree, branch, keep_when, roots, projects).unwrap_or_else(Some)
 }
 
+#[cfg(test)]
 fn inspect(
     worktree: &Path,
     branch: &str,
@@ -47,7 +49,7 @@ fn inspect(
     if holds_any(worktree, projects) {
         return Ok(Some("contains a project checkout".into()));
     }
-    if branch_changed(worktree, branch)? {
+    if branch_changed(worktree, Some(branch))? {
         return Ok(Some("repository or branch changed".into()));
     }
     if let Some(reason) = local_changes(worktree, keep_when)? {
@@ -57,7 +59,7 @@ fn inspect(
         return Ok(Some(reason.into()));
     }
     if let Some(reason) =
-        nested_repository(worktree).unwrap_or(Some("worktree could not be fully inspected"))
+        nested_repository(worktree, false).unwrap_or(Some("worktree could not be fully inspected"))
     {
         return Ok(Some(reason.into()));
     }
@@ -90,7 +92,7 @@ pub(super) fn managed_roots(
                 None => PathBuf::from(setting),
             };
             if expanded.is_absolute() {
-                wanted.push(resolve(&expanded, ""));
+                wanted.push(resolve_path(&expanded, ""));
             }
         }
     }
@@ -105,7 +107,7 @@ pub(super) fn managed_roots(
 }
 
 fn is_worktree_dev_home(base_dir: &Path) -> bool {
-    let base = resolve(base_dir, "");
+    let base = resolve_path(base_dir, "");
     for directory in base.ancestors() {
         let git_path = directory.join(".git");
         let Ok(metadata) = fs::metadata(&git_path) else {
@@ -119,7 +121,7 @@ fn is_worktree_dev_home(base_dir: &Path) -> bool {
             .lines()
             .find_map(|line| line.trim().strip_prefix("gitdir:"))
             .is_some_and(|gitdir| {
-                let gitdir = resolve(Path::new(""), gitdir.trim().replace('\\', "/"));
+                let gitdir = resolve_path(Path::new(""), gitdir.trim().replace('\\', "/"));
                 let segments: Vec<_> = gitdir.components().collect();
                 segments.len() >= 3 && segments[segments.len() - 2].as_os_str() == "worktrees"
             });
@@ -129,7 +131,7 @@ fn is_worktree_dev_home(base_dir: &Path) -> bool {
 }
 
 /// Lexical `path.resolve`.
-fn resolve(base: &Path, path: impl AsRef<Path>) -> PathBuf {
+pub(super) fn resolve_path(base: &Path, path: impl AsRef<Path>) -> PathBuf {
     let mut resolved = PathBuf::new();
     for component in base.join(path).components() {
         match component {
@@ -143,8 +145,8 @@ fn resolve(base: &Path, path: impl AsRef<Path>) -> PathBuf {
     resolved
 }
 
-fn key(path: &Path) -> PathBuf {
-    let resolved = resolve(path, "");
+pub(super) fn key(path: &Path) -> PathBuf {
+    let resolved = resolve_path(path, "");
     if cfg!(windows) {
         resolved.to_string_lossy().to_lowercase().into()
     } else {
@@ -152,22 +154,22 @@ fn key(path: &Path) -> PathBuf {
     }
 }
 
-fn inside(root: &Path, target: &Path) -> bool {
+pub(super) fn inside(root: &Path, target: &Path) -> bool {
     let (root, target) = (key(root), key(target));
     root != target && target.starts_with(root)
 }
 
-fn same_path(left: &Path, right: &Path) -> bool {
+pub(super) fn same_path(left: &Path, right: &Path) -> bool {
     matches!((real(left), real(right)), (Ok(left), Ok(right)) if key(&left) == key(&right))
 }
 
-type Check<T> = Result<T, String>;
+pub(super) type Check<T> = Result<T, String>;
 
 fn text(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
-fn output(cwd: &Path, args: &[&str], stdin: Option<&[u8]>) -> Check<Output> {
+pub(super) fn output(cwd: &Path, args: &[&str], stdin: Option<&[u8]>) -> Check<Output> {
     let mut child = Command::new("git")
         .current_dir(cwd)
         .args(args)
@@ -203,7 +205,7 @@ fn failure(args: &[&str], stderr: &[u8]) -> String {
     format!("git {}: {first}", args.join(" "))
 }
 
-fn run(cwd: &Path, args: &[&str]) -> Check<String> {
+pub(super) fn run(cwd: &Path, args: &[&str]) -> Check<String> {
     let result = output(cwd, args, None)?;
     if !result.status.success() {
         return Err(failure(args, &result.stderr));
@@ -226,9 +228,9 @@ fn line(mut stdout: String) -> String {
 /// git-annex replaces `.git` with a symlink to the admin directory.
 fn annexed(worktree: &Path) -> bool {
     let points_back = || -> io::Result<bool> {
-        let admin = resolve(worktree, fs::read_link(worktree.join(".git"))?);
+        let admin = resolve_path(worktree, fs::read_link(worktree.join(".git"))?);
         let gitdir = fs::read_to_string(admin.join("gitdir"))?;
-        let back = resolve(&admin, gitdir.trim());
+        let back = resolve_path(&admin, gitdir.trim());
         Ok(back
             .parent()
             .is_some_and(|parent| same_path(parent, worktree)))
@@ -236,8 +238,8 @@ fn annexed(worktree: &Path) -> bool {
     points_back().unwrap_or(false)
 }
 
-fn path_reason(worktree: &Path, roots: &[PathBuf]) -> Check<Option<&'static str>> {
-    let resolved = resolve(worktree, "");
+pub(super) fn path_reason(worktree: &Path, roots: &[PathBuf]) -> Check<Option<&'static str>> {
+    let resolved = resolve_path(worktree, "");
     let target = real(&resolved).map_err(text)?;
     let (Some(parent), Some(name)) = (resolved.parent(), resolved.file_name()) else {
         return Ok(Some("outside the managed worktree folder"));
@@ -248,20 +250,23 @@ fn path_reason(worktree: &Path, roots: &[PathBuf]) -> Check<Option<&'static str>
     if !roots.iter().any(|root| inside(root, &target)) {
         return Ok(Some("outside the managed worktree folder"));
     }
-    let linked = match fs::metadata(resolved.join(".git")) {
-        Ok(metadata) => metadata.is_file() || annexed(&resolved),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        Err(error) => return Err(text(error)),
-    };
-    Ok((!linked).then_some("not a linked worktree"))
+    Ok((!linked(&resolved)?).then_some("not a linked worktree"))
+}
+
+pub(super) fn linked(worktree: &Path) -> Check<bool> {
+    match fs::metadata(worktree.join(".git")) {
+        Ok(metadata) => Ok(metadata.is_file() || annexed(worktree)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(text(error)),
+    }
 }
 
 /// Whether any of `paths` is the worktree or inside it, through either spelling of each.
 pub(super) fn holds_any(worktree: &Path, projects: &[PathBuf]) -> bool {
-    let mut worktrees = vec![resolve(worktree, "")];
+    let mut worktrees = vec![resolve_path(worktree, "")];
     worktrees.extend(real(worktree).ok());
     projects.iter().any(|project| {
-        let mut spellings = vec![resolve(project, "")];
+        let mut spellings = vec![resolve_path(project, "")];
         spellings.extend(real(project).ok());
         spellings.iter().any(|project| {
             worktrees
@@ -271,7 +276,8 @@ pub(super) fn holds_any(worktree: &Path, projects: &[PathBuf]) -> bool {
     })
 }
 
-fn branch_changed(cwd: &Path, branch: &str) -> Check<bool> {
+/// With no `branch`, any attached branch passes.
+pub(super) fn branch_changed(cwd: &Path, branch: Option<&str>) -> Check<bool> {
     // `None` for a missing or non-repository directory.
     let read = |args: &[&str], allowed: i32| -> Check<Option<(bool, String)>> {
         let result = match output(cwd, args, None) {
@@ -294,7 +300,7 @@ fn branch_changed(cwd: &Path, branch: &str) -> Check<bool> {
     let Some((_, index)) = read(&["rev-parse", "--git-path", "index"], 0)? else {
         return Ok(true);
     };
-    if resolve(cwd, format!("{}.lock", index.trim()))
+    if resolve_path(cwd, format!("{}.lock", index.trim()))
         .try_exists()
         .map_err(text)?
     {
@@ -307,7 +313,7 @@ fn branch_changed(cwd: &Path, branch: &str) -> Check<bool> {
     };
     if attached {
         let head = head.trim_matches(|c: char| c.is_ascii_whitespace());
-        return Ok(head.strip_prefix("refs/heads/") != Some(branch));
+        return Ok(branch.is_some_and(|branch| head.strip_prefix("refs/heads/") != Some(branch)));
     }
     // Removal drops a detached HEAD and any paused operation with it.
     let mut paths = vec!["rev-parse"];
@@ -324,7 +330,7 @@ fn branch_changed(cwd: &Path, branch: &str) -> Check<bool> {
         return Ok(true);
     };
     for state in states.trim().lines() {
-        if resolve(cwd, state).try_exists().map_err(text)? {
+        if resolve_path(cwd, state).try_exists().map_err(text)? {
             return Ok(true);
         }
     }
@@ -342,7 +348,7 @@ fn branch_changed(cwd: &Path, branch: &str) -> Check<bool> {
     Ok(unreachable.is_none_or(|(_, commits)| !commits.trim().is_empty()))
 }
 
-fn local_changes(cwd: &Path, keep_when: &str) -> Check<Option<String>> {
+pub(super) fn local_changes(cwd: &Path, keep_when: &str) -> Check<Option<String>> {
     let untracked = if keep_when == "tracked-changes" {
         "--untracked-files=no"
     } else {
@@ -511,12 +517,13 @@ fn hidden_change(cwd: &Path) -> Check<Option<String>> {
 }
 
 /// The refusals Node mirrors from `git worktree remove` before deleting itself.
+#[cfg(test)]
 fn registration(worktree: &Path) -> Check<Option<&'static str>> {
     let directory = |flag: &str| run(worktree, &["rev-parse", flag]).map(line);
-    let admin = resolve(worktree, directory("--absolute-git-dir")?);
-    let common = resolve(worktree, directory("--git-common-dir")?);
+    let admin = resolve_path(worktree, directory("--absolute-git-dir")?);
+    let common = resolve_path(worktree, directory("--git-common-dir")?);
     let points_back = fs::read_to_string(admin.join("gitdir")).is_ok_and(|gitdir| {
-        let back = resolve(&admin, gitdir.trim());
+        let back = resolve_path(&admin, gitdir.trim());
         back.file_name().is_some_and(|name| name == ".git")
             && back
                 .parent()
@@ -553,7 +560,7 @@ fn populated_submodules(cwd: &Path) -> Check<Option<Vec<PathBuf>>> {
         listed
             .split('\0')
             .filter(|path| !path.is_empty())
-            .map(|path| resolve(cwd, path))
+            .map(|path| resolve_path(cwd, path))
             .collect()
     }))
 }
@@ -583,14 +590,24 @@ fn dangling_gitfile(path: &Path, directory: &Path) -> bool {
     !network && matches!(directory.join(target).try_exists(), Ok(false))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Runs once at the end of the next walk, for tests of what changes during one.
+    pub(super) static AFTER_WALK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+}
+
 /// Git status omits ignored repositories, and worktree removal deletes them.
-/// Registered submodules have their own recursive checks.
-fn nested_repository(worktree: &Path) -> Check<Option<&'static str>> {
+/// Registered submodules have their own recursive checks. A `plain` folder is not a checkout, so a
+/// repository at its root counts like one below it.
+pub(super) fn nested_repository(worktree: &Path, plain: bool) -> Check<Option<&'static str>> {
     const INCOMPLETE: Option<&str> = Some("worktree could not be fully inspected");
     let root = real(worktree).map_err(text)?;
-    let mut repositories = HashSet::from([key(&root)]);
+    let mut repositories = HashSet::new();
+    if !plain {
+        repositories.insert(key(&root));
+    }
     let mut module_stores = Vec::new();
-    if root.join(".gitmodules").try_exists().map_err(text)? {
+    if !plain && root.join(".gitmodules").try_exists().map_err(text)? {
         let Some(submodules) = populated_submodules(&root)? else {
             return Ok(INCOMPLETE);
         };
@@ -635,11 +652,15 @@ fn nested_repository(worktree: &Path) -> Check<Option<&'static str>> {
         }
         pending.extend(names.iter().map(|name| target.join(name)));
     }
+    #[cfg(test)]
+    if let Some(changed) = AFTER_WALK.take() {
+        changed();
+    }
     Ok(None)
 }
 
 /// Whether removal must be forced, and why it must not happen.
-fn submodules(cwd: &Path, keep_when: &str) -> (bool, Option<String>) {
+pub(super) fn submodules(cwd: &Path, keep_when: &str) -> (bool, Option<String>) {
     match inspect_submodules(cwd, keep_when) {
         Ok(result) => result,
         Err(_) => (false, Some("submodules could not be inspected".into())),
@@ -651,7 +672,7 @@ fn inspect_submodules(cwd: &Path, keep_when: &str) -> Check<(bool, Option<String
     const LIMIT: &str = "submodule inspection exceeded the limit";
     let admin_of = |repository: &Path| -> Check<PathBuf> {
         run(repository, &["rev-parse", "--absolute-git-dir"])
-            .map(|stdout| resolve(repository, line(stdout)))
+            .map(|stdout| resolve_path(repository, line(stdout)))
     };
     let modules = admin_of(cwd)?.join("modules");
     let stored = modules.try_exists().map_err(text)?;
@@ -734,7 +755,7 @@ fn inspect_submodules(cwd: &Path, keep_when: &str) -> Check<(bool, Option<String
                 else {
                     continue;
                 };
-                let submodule = resolve(repository, file);
+                let submodule = resolve_path(repository, file);
                 if !inside(&root, &submodule) {
                     return keep("submodules could not be inspected");
                 }

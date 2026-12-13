@@ -88,7 +88,7 @@ mod provider_secret_reference;
 pub(crate) mod scheduled_tasks;
 pub(crate) mod shell;
 mod share;
-mod storage_cleanup;
+pub(crate) mod storage_cleanup;
 mod socket;
 mod terminal;
 mod thread_detail;
@@ -1474,7 +1474,7 @@ async fn run(config: Config) -> Result<()> {
         () = database_storage::run(dir.clone()), if local_pairing => Ok(()),
         () = terminal::Manager::reap(authority.as_ref()) => Ok(()),
         () = connect_activity::run(&dir, &id) => Ok(()),
-        () = storage_cleanup::run(dir.clone()), if local_pairing => Ok(()),
+        () = storage_cleanup::run(dir.clone(), authority.clone()), if local_pairing => Ok(()),
         () = crate::provider_jobs::pull_request_sync::run(dir.clone()), if local_execution => Ok(()),
         () = async {
             match crate::legacy_history::import_pending_transcripts(&dir).await {

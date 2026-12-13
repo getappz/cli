@@ -280,6 +280,7 @@ fn dispatch_command(
             let _ = authority
                 .terminals
                 .rpc("terminal.close", &json!({"threadId":thread,"deleteHistory":true}));
+            authority.previews.close(thread, None);
         })
     } else {
         crate::provider_jobs::dispatch_browser_command(authority.dir(), payload, authorized)

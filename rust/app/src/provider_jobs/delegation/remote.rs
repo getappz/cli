@@ -583,7 +583,8 @@ fn follow_once(dir: &Path, parent: &str, id: &str) -> Result<bool> {
         };
         let run = result["runId"].as_str().map(str::to_owned);
         let status = result["status"].as_str().unwrap_or_default().to_owned();
-        let reply = last_reply(dir, &thread, remote, run.as_deref(), status == "failed")?;
+        let (reply, executed) =
+            last_reply(dir, &thread, remote, run.as_deref(), status == "failed")?;
         let (status, text) = match (run, reply) {
             (None, None) => (
                 "failed",
@@ -600,16 +601,16 @@ fn follow_once(dir: &Path, parent: &str, id: &str) -> Result<bool> {
                 reply.unwrap_or_else(|| NO_REPLY.to_owned()),
             ),
         };
-        Ok(Some((status, text)))
+        Ok(Some((status, text, executed)))
     })();
     match waited {
         Ok(None) => Ok(false),
-        Ok(Some((status, text))) => {
-            complete(dir, parent, id, status, &text)?;
+        Ok(Some((status, text, executed))) => {
+            complete(dir, parent, id, status, &text, executed.as_deref())?;
             Ok(true)
         }
         Err((code, message)) if is_final(dir, code, environment)? => {
-            complete(dir, parent, id, "failed", &message)?;
+            complete(dir, parent, id, "failed", &message, None)?;
             Ok(true)
         }
         Err((_, message)) => Err(message.into()),
@@ -623,7 +624,7 @@ fn last_reply(
     remote: &Value,
     run: Option<&str>,
     failed: bool,
-) -> std::result::Result<Option<String>, Failure> {
+) -> std::result::Result<(Option<String>, Option<String>), Failure> {
     let environment = text_of(remote, "environmentId");
     let read = |mut args: Value| {
         args["threadId"] = remote["threadId"].clone();
@@ -631,10 +632,21 @@ fn last_reply(
         thread_handoff::ask(dir, thread, environment, "t3_thread_read", args)
     };
     let (mut reply, mut error) = (None, None);
+    // The run there, for the model its provider reported running.
+    let mut recorded = Value::Null;
     let mut after = 0;
     loop {
         let page = read(json!({"view":if failed { "activity" } else { "messages" },
-            "limit":100,"afterPosition":after}))?;
+            "limit":100,"runLimit":50,"afterPosition":after}))?;
+        if recorded.is_null()
+            && let Some(found) = page["recentRuns"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|r| run.is_some_and(|run| r["runId"] == run))
+        {
+            recorded = found.clone();
+        }
         for item in page["items"].as_array().into_iter().flatten() {
             if run.is_some_and(|run| item["runId"] != run) {
                 continue;
@@ -651,7 +663,7 @@ fn last_reply(
         }
     }
     let Some(item) = error.or(reply) else {
-        return Ok(None);
+        return Ok((None, executed_model(&recorded)));
     };
     let mut text = text_of(&item, "text").to_owned();
     let mut offset = item["nextTextOffset"]
@@ -665,7 +677,26 @@ fn last_reply(
             .as_u64()
             .filter(|next| part["textTruncated"] == true && *next > at);
     }
-    Ok(Some(text))
+    Ok((
+        Some(with_model_note(text, &recorded)),
+        executed_model(&recorded),
+    ))
+}
+
+fn executed_model(run: &Value) -> Option<String> {
+    run["executedModel"].as_str().map(str::to_owned)
+}
+
+/// Node's `withExecutedModelNote`.
+fn with_model_note(text: String, run: &Value) -> String {
+    match (run["model"].as_str(), run["executedModel"].as_str()) {
+        (Some(model), Some(executed)) if model != executed => format!(
+            "Requested model {model}; the provider reported running {executed}.
+
+{text}"
+        ),
+        _ => text,
+    }
 }
 
 fn stop_there(
@@ -837,7 +868,14 @@ fn record_stop(
 }
 
 /// Completes the task here with how its thread there ended. The first result stands.
-fn complete(dir: &Path, parent: &str, id: &str, status: &str, result: &str) -> Result<()> {
+fn complete(
+    dir: &Path,
+    parent: &str,
+    id: &str,
+    status: &str,
+    result: &str,
+    executed: Option<&str>,
+) -> Result<()> {
     let at = now();
     let mut db = open(dir)?;
     transact(&mut db, |tx| {
@@ -846,6 +884,9 @@ fn complete(dir: &Path, parent: &str, id: &str, status: &str, result: &str) -> R
         else {
             return Ok(());
         };
+        if let Some(executed) = executed {
+            task["executedModel"] = executed.into();
+        }
         end_task(tx, &mut task, status, result, true, &at)
     })?;
     publish_projection(parent);
@@ -944,7 +985,7 @@ pub(super) fn read(task: &Value, timed_out: bool) -> Value {
         "link":link,
         "childRunId":null,"childNodeId":task["id"],"status":status,
         "workState":if done { "result_available" } else { "working" },"hasPendingChildRuns":false,
-        "providerInstanceId":task["providerInstanceId"],"model":task["model"],"executedModel":null,
+        "providerInstanceId":task["providerInstanceId"],"model":task["model"],"executedModel":task["executedModel"],
         "options":task["modelSelection"].get("options").cloned().unwrap_or_else(|| json!([])),
         "summary":task["result"],"resultContextTransferId":null,"latestTerminalRunId":null,
         "latestTerminalStatus":if done { Value::from(status) } else { Value::Null },
@@ -960,6 +1001,19 @@ pub(super) fn read(task: &Value, timed_out: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reply_says_which_model_ran_only_when_it_differs() {
+        let note = |run: Value| with_model_note("done".into(), &run);
+        assert_eq!(
+            note(json!({"model":"a","executedModel":"b"})),
+            "Requested model a; the provider reported running b.
+
+done"
+        );
+        assert_eq!(note(json!({"model":"a","executedModel":"a"})), "done");
+        assert_eq!(note(Value::Null), "done");
+    }
 
     #[test]
     fn a_remote_task_needs_its_parent_run_going_and_knows_a_shared_thread() {

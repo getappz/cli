@@ -23,7 +23,7 @@ pub(crate) mod access;
 mod configure;
 mod environment;
 mod links;
-mod mcp_servers;
+pub(crate) mod mcp_servers;
 pub(crate) mod forward;
 pub(crate) mod link_origin;
 mod preview_tabs;
@@ -31,6 +31,7 @@ mod pull_requests;
 mod queue;
 mod requests;
 mod search;
+pub(crate) mod tool_search;
 mod threads;
 pub(crate) use threads::text_boundary;
 mod transfer;
@@ -550,6 +551,9 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
         return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
     }
     let origin = crate::serve::mcp_public_origin(request.headers());
+    let exposure = tool_search::Mode::parse(
+        request.headers().get("t3-tool-exposure").and_then(|h| h.to_str().ok()),
+    );
     let Ok(bytes) = to_bytes(request.into_body(), MAX_REQUEST_BYTES).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
@@ -567,7 +571,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
     let params = &msg["params"];
     let result = match method {
         "initialize" => {
-            let result = json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"t3-code","version":env!("CARGO_PKG_VERSION")}});
+            let result = json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"t3-code","version":env!("CARGO_PKG_VERSION")}});
             if principal.peer_link {
                 let mut response = Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response();
                 if let Ok(session) = principal.session_id.parse() {
@@ -579,24 +583,39 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
         }
         "ping" => json!({}),
         "tools/list" => {
-            let links_on = crate::environment_cli::enabled(dir);
-            json!({"tools":TOOLS.iter().chain(issue_tools::TOOLS).chain(pull_requests::TOOLS).chain(preview_tabs::TOOLS).filter(|(name,_)|
-                (!(matches!(*name, "t3_submit_output" | "t3_worktree_status" | "html_render" | "html_preview" | "send_to_user" | "create_threads" | "delegate_task" | "task_status" | "task_cancel") || preview_tabs::serves(name))
-                    || principal.thread_id.is_some())
-                    && (links_on || !(links::TOOLS.contains(name) || *name == "t3_thread_handoff"))
-                    // A linked environment's handoff calls this; nothing else is offered it.
-                    && (*name != "t3_thread_import" || principal.peer_link)
-                    && crate::environment_cli::allowed_tool(&principal,name,&json!({}))
-            ).map(|(name,description)|{
-                let mut tool = json!({"name":name,"description":description,"inputSchema":tool_schema(name)});
-                // Claude Code defers MCP tools behind ToolSearch; this one loads from the first request.
-                if matches!(*name, "send_to_user" | "request_secret") {
-                    tool["_meta"] = json!({"anthropic/alwaysLoad":true});
-                }
-                tool
-            }).collect::<Vec<_>>()})
+            let mut tools = listed(dir, &principal);
+            if principal.thread_id.is_some()
+                && let Some(mode) = exposure
+            {
+                tools.extend(tool_search::listings());
+                tools.retain(|tool| {
+                    let name = tool["name"].as_str().unwrap_or_default();
+                    authority.tool_exposure.is_listed(&principal.session_id, name, mode)
+                });
+            }
+            json!({"tools":tools})
         }
         "tools/call" => {
+            let unwrapped;
+            let params = if params["name"] == tool_search::CALL {
+                if principal.thread_id.is_none() {
+                    return rpc_error(id, -32602, "tool_call requires an active T3 thread session.");
+                }
+                unwrapped = match tool_search::unwrap(params) {
+                    Ok(call) => call,
+                    Err(message) => return rpc_error(id, -32602, &message),
+                };
+                &unwrapped
+            } else {
+                params
+            };
+            if params["name"] == tool_search::SEARCH {
+                let result = search_tools(&authority, &principal, exposure, &params["arguments"]);
+                return match result {
+                    Ok(result) => search_reply(id, exposure, result),
+                    Err(message) => rpc_error(id, -32602, &message),
+                };
+            }
             let tool = params["name"].as_str().unwrap_or("").to_owned();
             // Node hides these from a client outside a thread, so it cannot find them, and does
             // not register a thread's own status for such a client.
@@ -991,6 +1010,70 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
     };
     Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
 }
+/// Every tool this caller lists when it defers nothing.
+fn listed(dir: &Path, principal: &McpPrincipal) -> Vec<Value> {
+    let links_on = crate::environment_cli::enabled(dir);
+    TOOLS.iter().chain(issue_tools::TOOLS).chain(pull_requests::TOOLS).chain(preview_tabs::TOOLS).filter(|(name,_)|
+        (!(matches!(*name, "t3_submit_output" | "t3_worktree_status" | "html_render" | "html_preview" | "send_to_user" | "create_threads" | "delegate_task" | "task_status" | "task_cancel") || preview_tabs::serves(name))
+            || principal.thread_id.is_some())
+            && (links_on || !(links::TOOLS.contains(name) || *name == "t3_thread_handoff"))
+            // A linked environment's handoff calls this; nothing else is offered it.
+            && (*name != "t3_thread_import" || principal.peer_link)
+            && crate::environment_cli::allowed_tool(principal,name,&json!({}))
+    ).map(|(name,description)|{
+        let mut tool = json!({"name":name,"description":description,"inputSchema":tool_schema(name)});
+        // Claude Code defers MCP tools behind ToolSearch; this one loads from the first request.
+        if matches!(*name, "send_to_user" | "request_secret") {
+            tool["_meta"] = json!({"anthropic/alwaysLoad":true});
+        }
+        tool
+    }).collect()
+}
+
+fn search_tools(
+    authority: &Authority,
+    principal: &McpPrincipal,
+    mode: Option<tool_search::Mode>,
+    args: &Value,
+) -> Result<Value, String> {
+    if principal.thread_id.is_none() {
+        let error = json!({"code":"thread_credential_required","message":"tool_search acts as the calling T3 thread, so it needs an agent running inside T3 Code. This MCP client signed in from outside a thread."});
+        return Ok(json!({"isError":true,"content":[{"type":"text","text":error.to_string()}]}));
+    }
+    let query = args["query"]
+        .as_str()
+        .filter(|query| query.encode_utf16().count() <= 500)
+        .ok_or("tool_search needs a `query` of at most 500 characters.")?;
+    if !principal.scopes.iter().any(|s| s == "orchestration:read") {
+        return Ok(json!({"isError":true,"content":[{"type":"text","text":"Access denied."}]}));
+    }
+    let data = tool_search::search(
+        &authority.tool_exposure,
+        &principal.session_id,
+        mode,
+        query,
+        &listed(authority.dir(), principal),
+    );
+    Ok(json!({"structuredContent":data,"content":[{"type":"text","text":data.to_string()}]}))
+}
+
+/// Where a search added tools to the session's list, Node says so ahead of the answer, on the
+/// same stream. A proxying client keeps its fixed list.
+fn search_reply(id: Value, mode: Option<tool_search::Mode>, result: Value) -> Response {
+    let listed = !matches!(mode, Some(tool_search::Mode::Proxy))
+        && result["structuredContent"]["tools"].as_array().is_some_and(|tools| !tools.is_empty());
+    let reply = json!({"jsonrpc":"2.0","id":id,"result":result});
+    if !listed {
+        return Json(reply).into_response();
+    }
+    let changed = json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"});
+    (
+        [("content-type", "text/event-stream")],
+        format!("data: {changed}\n\ndata: {reply}\n\n"),
+    )
+        .into_response()
+}
+
 fn rpc_error(id: Value, code: i32, message: &str) -> Response {
     Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})).into_response()
 }

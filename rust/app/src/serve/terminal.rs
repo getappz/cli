@@ -507,7 +507,35 @@ impl Manager {
         });
     }
 
+    /// A launch inside the thread's worktree carries it, and one whose folder is gone tries again
+    /// once the worktree is back.
+    fn recovering<T>(
+        &self,
+        input: &Value,
+        attempt: impl Fn(&Value) -> Result<T, Value>,
+    ) -> Result<T, Value> {
+        let Some(launch) = crate::provider_jobs::terminal_launch(&self.dir, input) else {
+            return attempt(input);
+        };
+        attempt(&launch).or_else(|error| {
+            if error["_tag"] == "TerminalCwdNotFoundError"
+                && crate::provider_jobs::recreate_for_terminal(&self.dir, &launch)
+            {
+                attempt(&launch)
+            } else {
+                Err(error)
+            }
+        })
+    }
+
     pub(super) fn rpc(&self, method: &str, input: &Value) -> Result<Value, Value> {
+        if method != "terminal.open" {
+            return self.apply(method, input);
+        }
+        self.recovering(input, |input| self.apply(method, input))
+    }
+
+    fn apply(&self, method: &str, input: &Value) -> Result<Value, Value> {
         if method == "terminal.close" {
             let thread = text(&input["threadId"]).ok_or_else(invalid)?;
             let terminal = optional(input, "terminalId", terminal_id).ok_or_else(invalid)?;
@@ -736,6 +764,13 @@ impl Manager {
     }
 
     pub(super) fn subscribe(&self, method: &str, input: &Value) -> Result<Output, Value> {
+        if method != "terminal.attach" {
+            return self.watch(method, input);
+        }
+        self.recovering(input, |input| self.watch(method, input))
+    }
+
+    fn watch(&self, method: &str, input: &Value) -> Result<Output, Value> {
         let key = Key::parse(input).ok_or_else(invalid)?;
         optional(input, "supportsSnapshotSequenceState", Value::as_bool).ok_or_else(invalid)?;
         let max_history = optional(input, "maxHistoryBytes", Value::as_u64)
@@ -1127,6 +1162,28 @@ mod tests {
             assert!(manager.running().is_empty(), "{method}");
         }
         manager.shutdown();
+    }
+
+    #[test]
+    fn a_terminal_on_a_removed_worktree_brings_it_back() {
+        for method in ["terminal.open", "terminal.attach"] {
+            let f = crate::provider_jobs::removed_worktree(Some("echo ran > setup-ran"));
+            let manager = Manager::new(&f.dir);
+            let input = json!({"threadId":"t", "terminalId":"term-1", "cwd": f.tree});
+            let result = if method == "terminal.open" {
+                manager.rpc(method, &input).map(|_| ())
+            } else {
+                manager.subscribe(method, &input).map(|_| ())
+            };
+            result.unwrap();
+            assert!(f.tree.join(".git").is_file(), "{method}");
+            // Setup belongs to the next turn, which finds it still owed.
+            assert!(!f.tree.join("setup-ran").exists(), "{method}");
+            assert!(f.dir.join("pending-worktree-setup").exists(), "{method}");
+            // The thread's worktree names the lease and the session.
+            assert_eq!(manager.running()[0].1.as_deref(), f.tree.to_str(), "{method}");
+            manager.shutdown();
+        }
     }
 
     #[test]

@@ -27,6 +27,7 @@ pub(crate) mod attachments;
 pub(crate) mod auth;
 pub(crate) mod acp_registry;
 mod agent_sessions;
+mod agent_tools;
 pub(crate) use agent_sessions::repository_identity;
 mod activity;
 pub(crate) mod html_preview_theme;

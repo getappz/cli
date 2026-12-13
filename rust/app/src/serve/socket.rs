@@ -1134,6 +1134,7 @@ async fn process(
                             | "subscribeResourceTelemetry"
                             | "orchestration.subscribeShell"
                             | "orchestration.subscribeThread"
+                            | "orchestration.subscribeCommandOutput"
                             | "scheduledTasks.subscribe"
                             | "pullRequests.subscribeRefreshes"
                             | "pullRequests.subscribeLinkedThreadRefreshes"
@@ -1340,6 +1341,28 @@ async fn process(
                         }
                         _ => exit(id, None),
                     }
+                } else if input["tag"] == "tools.list" {
+                    let a = authority.clone();
+                    let config = config.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, READ_SCOPE) {
+                            return read_denied(&request_id);
+                        }
+                        let state = rpc_config::state(a.dir(), false);
+                        let providers = rpc_config::snapshot(a.dir(), &config, state);
+                        match agent_tools::list(a.dir(), &providers["providers"], &payload) {
+                            Ok(tools) => exit(&request_id, Some(tools)),
+                            Err(message) => failure(
+                                &request_id,
+                                json!({"_tag":"AgentToolsListError","message":message}),
+                            ),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
                 } else if input["tag"] == "orchestration.getThreadProjection" {
                     if let Some(thread_id) = thread_id(&input) {
                         let a = authority.clone();

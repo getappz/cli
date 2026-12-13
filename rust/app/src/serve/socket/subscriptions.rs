@@ -5,6 +5,7 @@ use super::{
 use crate::mcp_server::WorkflowFeed;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+mod command_output;
 mod desktop;
 mod relay;
 mod vcs;
@@ -66,6 +67,7 @@ pub(super) struct Subscriptions {
     desktop: BTreeMap<RpcId, desktop::Subscription>,
     vcs: BTreeMap<RpcId, vcs::Watch>,
     setups: BTreeMap<RpcId, worktree_setup::Watch>,
+    outputs: BTreeMap<RpcId, command_output::Watch>,
     relays: relay::Relays,
     finds: BTreeMap<RpcId, Find>,
     lifecycle: tokio::sync::watch::Receiver<Arc<Value>>,
@@ -82,6 +84,7 @@ impl Subscriptions {
             desktop: BTreeMap::new(),
             vcs: BTreeMap::new(),
             setups: BTreeMap::new(),
+            outputs: BTreeMap::new(),
             relays: relay::Relays::new(),
             finds: BTreeMap::new(),
             lifecycle: lifecycle.subscribe(),
@@ -94,6 +97,7 @@ impl Subscriptions {
             || self.desktop.contains_key(id)
             || self.vcs.contains_key(id)
             || self.setups.contains_key(id)
+            || self.outputs.contains_key(id)
             || self.relays.contains(id)
             || self.finds.contains_key(id)
     }
@@ -189,6 +193,13 @@ impl Subscriptions {
             self.vcs.insert(id.clone(), watch);
             return true;
         }
+        if input["tag"] == "orchestration.subscribeCommandOutput" {
+            let Some(watch) = command_output::Watch::new(input) else {
+                return false;
+            };
+            self.outputs.insert(id.clone(), watch);
+            return true;
+        }
         if input["tag"] == "subscribeWorktreeSetup" {
             let Some(watch) = worktree_setup::Watch::new(input) else {
                 return false;
@@ -278,6 +289,9 @@ impl Subscriptions {
         if let Some(watch) = self.setups.get_mut(id) {
             watch.ack();
         }
+        if let Some(watch) = self.outputs.get_mut(id) {
+            watch.ack();
+        }
     }
 
     pub(super) fn has_threads(&self) -> bool {
@@ -296,6 +310,7 @@ impl Subscriptions {
         self.active.values().any(|stream| stream.dirty && !stream.waiting_for_ack)
             || self.vcs.values().any(vcs::Watch::is_new)
             || self.setups.values().any(worktree_setup::Watch::is_new)
+            || self.outputs.values().any(command_output::Watch::is_new)
     }
 
     fn mark_lifecycle_dirty(&mut self) {
@@ -309,6 +324,7 @@ impl Subscriptions {
             && self.desktop.remove(id).is_none()
             && self.vcs.remove(id).is_none()
             && self.setups.remove(id).is_none()
+            && self.outputs.remove(id).is_none()
             && !self.relays.interrupt(id)
             && self.finds.remove(id).is_none()
         {
@@ -334,6 +350,9 @@ impl Subscriptions {
             return false;
         }
         if !worktree_setup::update(&mut self.setups, authority, sid, socket).await {
+            return false;
+        }
+        if !dirty_only && !command_output::update(&mut self.outputs, authority, sid, socket).await {
             return false;
         }
         if self.active.is_empty() {

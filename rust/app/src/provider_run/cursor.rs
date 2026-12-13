@@ -425,7 +425,7 @@ fn run_updates(
     }
     Ok(Completed {
         session_id: agent.to_owned(),
-        cursor: None,
+        cursor: run,
         text,
         completed_at: None,
         context_tokens: None,

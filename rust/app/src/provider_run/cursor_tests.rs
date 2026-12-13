@@ -32,13 +32,14 @@ fn a_plan_turn_runs_the_agent_in_plan_mode_and_reports_its_plan() {
         instance: None,
     };
     let mut items = Vec::new();
-    crate::provider_run::run_exec(&turn, || true, |event| {
+    let completed = crate::provider_run::run_exec(&turn, || true, |event| {
         if let Event::Item(item) = event {
             items.push(item.clone());
         }
         Ok(())
     })
     .unwrap();
+    assert_eq!(completed.cursor.as_deref(), Some("run-1"));
     let sent: Vec<Value> = std::fs::read_to_string(dir.path().join("requests.ndjson"))
         .unwrap()
         .lines()

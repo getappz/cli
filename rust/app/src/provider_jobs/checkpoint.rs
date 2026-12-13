@@ -300,7 +300,7 @@ pub(super) fn capture(dir: &Path, rid: &str) -> Result<Option<Capture>> {
 pub(super) fn record_boundary(tx: &Transaction, rid: &str, turn: &provider_run::Completed) -> Result<()> {
     if let Some(cursor) = &turn.cursor {
         tx.execute(
-            "INSERT INTO native_provider_boundaries(run_id,session,cursor) VALUES (?1,?2,?3)",
+            "INSERT OR REPLACE INTO native_provider_boundaries(run_id,session,cursor) VALUES (?1,?2,?3)",
             params![rid, turn.session_id, cursor],
         )?;
     }
@@ -588,26 +588,19 @@ fn rewind_cursor(
     session: &str,
     instance: &str,
 ) -> Result<bool> {
-    let kept: Option<(String, String)> = tx.query_row(
+    let kept: Option<(Option<String>, String)> = tx.query_row(
         "SELECT b.cursor,r.payload_json FROM orchestration_v2_projection_runs r
-         JOIN native_provider_boundaries b ON b.run_id=r.run_id AND b.session=?2
+          LEFT JOIN native_provider_boundaries b ON b.run_id=r.run_id AND b.session=?2
          WHERE r.thread_id=?1 AND r.ordinal<=?3 AND r.status<>'rolled_back' AND r.provider_instance_id=?4
+            AND json_extract(r.payload_json,'$.providerThreadId')='provider-thread:provider:cursor:native-thread:'||?2
          ORDER BY r.ordinal DESC LIMIT 1",
         params![thread, session, ordinal, instance],
         |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
     let Some((run, payload)) = kept else {
-        // Turns from before boundaries were recorded: a new agent would silently forget them.
-        let unrecorded: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs
-             WHERE thread_id=?1 AND ordinal<=?2 AND status<>'rolled_back'
-               AND json_extract(payload_json,'$.providerThreadId')='provider-thread:provider:cursor:native-thread:'||?3)",
-            params![thread, ordinal, session], |row| row.get(0))?;
-        if unrecorded {
-            return Err("Grok Build did not record where this checkpoint ends in its conversation, so it cannot be rolled back.".into());
-        }
         tx.execute("UPDATE native_provider_threads SET native_session=NULL WHERE thread_id=?1", [thread])?;
         return Ok(false);
     };
+    let run = run.ok_or("Grok Build did not record where this checkpoint ends in its conversation, so it cannot be rolled back.")?;
     let selection = serde_json::from_str::<Value>(&payload)?["modelSelection"].clone();
     let settings_lock = crate::serve::provider_configuration::lock_settings();
     let policy = ExecutionPolicy::read(dir)?;
@@ -628,6 +621,24 @@ fn rewind_cursor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_repairs_or_repeats_the_streamed_boundary() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE native_provider_boundaries(run_id TEXT PRIMARY KEY,session TEXT NOT NULL,cursor TEXT NOT NULL)").unwrap();
+        let tx = db.transaction().unwrap();
+        let completed = provider_run::Completed {
+            session_id: "agent".into(), cursor: Some("run".into()), text: String::new(),
+            completed_at: None, context_tokens: None, prompt_cache_expires_at: None,
+        };
+        for _ in 0..2 {
+            record_boundary(&tx, "app-run", &completed).unwrap();
+            let boundary: (String, String) = tx.query_row(
+                "SELECT session,cursor FROM native_provider_boundaries WHERE run_id='app-run'", [],
+                |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+            assert_eq!(boundary, ("agent".into(), "run".into()));
+        }
+    }
 
     #[test]
     fn rollback_waits_out_whatever_holds_the_worktree() {
@@ -768,7 +779,7 @@ mod tests {
         }
         tx.execute("INSERT INTO native_provider_threads VALUES('thread','agent-1')", []).unwrap();
         tx.execute("INSERT INTO native_provider_owner VALUES('thread','grok')", []).unwrap();
-        for (run, native_run) in [("first", "run-1"), ("second", "run-2")] {
+        for (run, native_run) in [("first", "run-1"), ("second", "run-2"), ("third", "run-3")] {
             projection::create_run(&tx, "thread", run, &format!("{run}-message"), &selection, "cursor",
                 "completed", false, None, &at).unwrap();
             let native = provider_turn::start(&tx, run, Provider::Cursor, "grok", "agent-1", &at).unwrap();
@@ -780,11 +791,15 @@ mod tests {
                         &json!({"id":"call-1","type":"proposed_plan","status":status,"text":"# Plan"}), &at).unwrap();
                 }
             }
+            if run == "second" {
+                provider_turn::item(&tx, run, &native,
+                    &json!({"id":"call-2","type":"proposed_plan","status":"completed","text":"# Discard me"}), &at).unwrap();
+            }
         }
         tx.execute("INSERT INTO orchestration_v2_projection_checkpoint_scopes
             (scope_id,thread_id,node_id,kind,ordinal_within_parent,advances_app_run_count,created_at,payload_json)
             VALUES('scope','thread','node:first','root_run',0,1,?1,json_object('cwd',?2))", params![at, dir.to_str()]).unwrap();
-        for (checkpoint, ordinal) in [("after-first", 1), ("start", 0)] {
+        for (checkpoint, ordinal) in [("after-first", 1), ("after-second", 2), ("start", 0)] {
             tx.execute("INSERT INTO orchestration_v2_projection_checkpoints
                 (checkpoint_id,thread_id,scope_id,run_id,node_id,ordinal_within_scope,app_run_ordinal,status,captured_at,payload_json)
                 SELECT ?1,'thread','scope',(SELECT run_id FROM orchestration_v2_projection_runs WHERE ordinal=?2),
@@ -796,18 +811,18 @@ mod tests {
 
         let plan = || -> (String, String) {
             open(dir).unwrap().query_row(
-                "SELECT plan_id,status FROM orchestration_v2_projection_plans WHERE kind='proposed_plan'",
+                "SELECT plan_id,status FROM orchestration_v2_projection_plans WHERE plan_id='plan:first:call-1'",
                 [], |row| Ok((row.get(0)?, row.get(1)?))).unwrap()
         };
         assert_eq!(plan(), ("plan:first:call-1".to_owned(), "active".to_owned()));
-        let send = |command: &str| super::super::dispatch_browser_command(dir, &json!({
+        let send = |command: &str, plan: &str| super::super::dispatch_browser_command(dir, &json!({
             "type":"message.dispatch","commandId":command,"threadId":"implementer","messageId":command,
             "createdBy":"user","creationSource":"web","text":"Implement it","attachments":[],
             "dispatchMode":{"type":"start_immediately"},
-            "sourcePlanRef":{"threadId":"thread","planId":"plan:first:call-1"}}), || true);
-        send("implement").unwrap();
+            "sourcePlanRef":{"threadId":"thread","planId":plan}}), || true);
+        send("implement", "plan:first:call-1").unwrap();
         assert_eq!(plan().1, "completed");
-        assert_eq!(send("again").unwrap_err().to_string(), "Proposed plan plan:first:call-1 is not active.");
+        assert_eq!(send("again", "plan:first:call-1").unwrap_err().to_string(), "Proposed plan plan:first:call-1 is not active.");
 
         // A rollback waits for the project's queued work.
         open(dir).unwrap().execute("DELETE FROM native_provider_jobs", []).unwrap();
@@ -818,7 +833,26 @@ mod tests {
         let session = || open(dir).unwrap().query_row(
             "SELECT native_session FROM native_provider_threads WHERE thread_id='thread'", [],
             |row| row.get::<_, Option<String>>(0)).unwrap();
+        open(dir).unwrap().execute("DELETE FROM native_provider_boundaries WHERE run_id='second'", []).unwrap();
+        let missing = rollback(dir, &json!({"threadId":"thread","scopeId":"scope",
+            "checkpointId":"after-second","commandId":"missing-boundary","restoreFiles":false}), || true);
+        assert!(missing.unwrap_err().to_string().contains("did not record where this checkpoint ends"));
+        assert!(requests().is_empty());
+        assert_eq!(session().as_deref(), Some("agent-1"));
         restore("after-first");
+        let db = open(dir).unwrap();
+        let discarded: Value = serde_json::from_str(&db.query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_plans WHERE plan_id='plan:second:call-2'",
+            [], |row| row.get::<_, String>(0)).unwrap()).unwrap();
+        assert_eq!(discarded["status"], "superseded");
+        assert_eq!(plan().1, "completed");
+        assert_eq!(send("discarded", "plan:second:call-2").unwrap_err().to_string(),
+            "Proposed plan plan:second:call-2 is not active.");
+        let published: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM orchestration_events WHERE event_type='plan.updated'
+             AND json_extract(payload_json,'$.id')='plan:second:call-2'
+             AND json_extract(payload_json,'$.status')='superseded')", [], |row| row.get(0)).unwrap();
+        assert!(published);
         let sent = requests();
         assert_eq!(sent[0]["operation"], "resume");
         assert_eq!(sent[0]["agentId"], "agent-1");

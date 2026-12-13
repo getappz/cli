@@ -250,7 +250,17 @@ pub(super) fn rollback_run(tx: &Transaction, rid: &str, at: &str) -> Result<()> 
              payload_json=json_set(payload_json,'$.status','rolled_back')
          WHERE run_id=?1 RETURNING thread_id,payload_json",
         [rid], |row| Ok((row.get(0)?,row.get(1)?)))?;
-    event(tx,&thread,Some(rid),"run.updated",&serde_json::from_str(&raw)?,at)
+    event(tx,&thread,Some(rid),"run.updated",&serde_json::from_str(&raw)?,at)?;
+    let plans = tx.prepare(
+        "UPDATE orchestration_v2_projection_plans SET status='superseded',
+             payload_json=json_set(payload_json,'$.status','superseded')
+         WHERE run_id=?1 AND status<>'superseded' RETURNING payload_json",
+    )?.query_map([rid], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for plan in plans {
+        event(tx, &thread, Some(rid), "plan.updated", &serde_json::from_str(&plan)?, at)?;
+    }
+    Ok(())
 }
 /// Ends a run that a previous server left unfinished, as Node's provider runtime recovery does at
 /// startup: the run and its unfinished nodes and items are cancelled and a notice explains why.

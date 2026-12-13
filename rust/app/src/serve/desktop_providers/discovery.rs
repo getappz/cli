@@ -535,7 +535,10 @@ impl SourceControlDiscovery {
             return previous.value.clone();
         }
         let value = discover_source_control(hosts);
-        if snapshot.as_ref().is_some_and(|previous| previous.value != value) {
+        if snapshot
+            .as_ref()
+            .is_some_and(|previous| previous.value != value)
+        {
             crate::serve::forge_probe::forget();
         }
         *snapshot = Some(DiscoverySnapshot {

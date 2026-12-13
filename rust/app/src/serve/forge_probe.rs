@@ -93,8 +93,7 @@ fn refine(cwd: &Path, provider: &Value) -> (Option<Value>, bool) {
 /// Reads `glab auth status`: `None` when it says neither way.
 fn gitlab_signed_in(output: &str, host: &str) -> Option<bool> {
     static HOST: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)^(?:[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?|\[[a-f0-9:.]+\])(?::\d+)?$")
-            .unwrap()
+        Regex::new(r"(?i)^(?:[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?|\[[a-f0-9:.]+\])(?::\d+)?$").unwrap()
     });
     static ACCOUNT: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)Logged in to .+? as\s+[^\s(]+").unwrap());

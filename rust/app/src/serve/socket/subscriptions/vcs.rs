@@ -47,7 +47,9 @@ impl Drop for Demand {
 }
 
 fn totals_wanted(folder: &Path) -> bool {
-    TOTALS.lock().is_ok_and(|totals| totals.contains_key(folder))
+    TOTALS
+        .lock()
+        .is_ok_and(|totals| totals.contains_key(folder))
 }
 
 /// A call that may have changed a repository's status has finished.

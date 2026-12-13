@@ -765,6 +765,12 @@ fn page(
 
 /// `orchestration.getTurnItem`.
 pub(super) fn turn_item(dir: &Path, thread: &str, item: &str) -> Result<Value> {
+    let item = stored_item(dir, thread, item)?.map(wire::detail);
+    Ok(json!({"item":item}))
+}
+
+/// The item with its whole output, before the wire bounds it.
+pub(super) fn stored_item(dir: &Path, thread: &str, item: &str) -> Result<Option<Value>> {
     let db = shell::open(dir)?;
     crate::legacy_history::ensure_transcript(dir, &db, thread)?;
     let tx = db.unchecked_transaction()?;
@@ -784,9 +790,8 @@ pub(super) fn turn_item(dir: &Path, thread: &str, item: &str) -> Result<Value> {
     if let Some(item) = &mut item {
         restore_command_notice(&tx, thread, item)?;
     }
-    let item = item.map(wire::detail);
     tx.commit()?;
-    Ok(json!({"item":item}))
+    Ok(item)
 }
 
 fn restore_command_notice(db: &Connection, thread: &str, item: &mut Value) -> Result<()> {

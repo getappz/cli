@@ -1,5 +1,5 @@
-//! Node's `restoreMissingWorktree` at turn start: storage cleanup removes idle folders, and the
-//! thread's next turn puts them back.
+//! Node's `restoreMissingWorktree`: storage cleanup removes idle folders, and the thread's next
+//! send, terminal or turn puts them back. Only a turn runs the worktree's setup.
 use super::launch_worktree::{Worktree, primary_remote, relink_project, revision, submodules};
 use super::*;
 use sha2::{Digest, Sha256};
@@ -23,27 +23,118 @@ struct Restore<'a> {
     project: String,
     branch: String,
     authorized: &'a dyn Fn() -> bool,
+    setup: bool,
 }
 
+/// Turn start: the folder comes back and runs any setup it is still owed.
 pub(super) fn restore(
     db: &Connection,
     dir: &Path,
     thread: &str,
     authorized: &dyn Fn() -> bool,
 ) -> Result<()> {
-    let (project, worktree, branch): (String, Option<String>, Option<String>) = db.query_row(
-        "SELECT project_id, json_extract(payload_json,'$.worktreePath'),
-             json_extract(payload_json,'$.branch')
-         FROM orchestration_v2_projection_threads WHERE thread_id=?1",
-        [thread],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
-    let Some(path) = worktree
+    recreate(db, dir, thread, authorized, true)
+}
+
+/// Whether the thread's worktree, or possibly a piece of its task folder, needs putting back.
+pub(super) fn missing(db: &Connection, thread: &str) -> Result<bool> {
+    let Some(path) = worktree_of(db, thread)? else {
+        return Ok(false);
+    };
+    Ok(!path.exists()
+        || is_leftover(&path)
+        || admin_file(&path, PENDING_SUBMODULES).is_some_and(|mark| mark.exists())
+        || !crate::project_cli::task_folder(db, &path)?.is_null())
+}
+
+/// Puts the folder back for a send or a terminal, leaving its setup to the next turn. Returns
+/// without waiting when nothing is gone, so a running setup holds up neither.
+pub(super) fn checkout(
+    db: &Connection,
+    dir: &Path,
+    thread: &str,
+    authorized: &dyn Fn() -> bool,
+) -> Result<()> {
+    if !missing(db, thread)? {
+        return Ok(());
+    }
+    recreate(db, dir, thread, authorized, false)
+}
+
+/// The workspace lease of the thread's worktree, which cleanup removes it under. Not reentrant.
+pub(super) fn lease(
+    db: &Connection,
+    thread: &str,
+) -> Result<Option<crate::workspace_lease::Lease>> {
+    Ok(worktree_of(db, thread)?.map(|path| crate::workspace_lease::acquire(&path)))
+}
+
+/// Node's `makePrepareTerminalLaunch`: a terminal inside the thread's worktree is launched as that
+/// worktree's, which also names its lease. `None` leaves the launch as it is.
+pub(crate) fn terminal_launch(dir: &Path, input: &Value) -> Option<Value> {
+    let db = super::open(dir).ok()?;
+    let thread = input["threadId"].as_str()?.trim();
+    let worktree = worktree_of(&db, thread).ok()??;
+    let cwd = input["cwd"]
+        .as_str()
+        .map_or(worktree.as_path(), |cwd| Path::new(cwd.trim()));
+    let within = std::path::absolute(cwd)
+        .ok()?
+        .starts_with(std::path::absolute(&worktree).ok()?);
+    if !within {
+        return None;
+    }
+    let mut input = input.clone();
+    input["worktreePath"] = json!(worktree);
+    Some(input)
+}
+
+/// Puts the worktree back for a launch that found its folder gone. True when it can be tried again.
+pub(crate) fn recreate_for_terminal(dir: &Path, launch: &Value) -> bool {
+    let restore = || -> Result<()> {
+        let db = super::open(dir)?;
+        let thread = launch["threadId"].as_str().unwrap_or_default().trim();
+        let _lease = launch["worktreePath"]
+            .as_str()
+            .map(|path| crate::workspace_lease::acquire(Path::new(path)));
+        checkout(&db, dir, thread, &|| true)
+    };
+    restore()
+        .inspect_err(|error| eprintln!("failed to recreate missing worktree: {error}"))
+        .is_ok()
+}
+
+fn worktree_of(db: &Connection, thread: &str) -> Result<Option<PathBuf>> {
+    let path: Option<Option<String>> = db
+        .query_row(
+            "SELECT json_extract(payload_json,'$.worktreePath')
+             FROM orchestration_v2_projection_threads WHERE thread_id=?1",
+            [thread],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(path
+        .flatten()
         .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-    else {
+        .filter(|path| path.is_absolute()))
+}
+
+fn recreate(
+    db: &Connection,
+    dir: &Path,
+    thread: &str,
+    authorized: &dyn Fn() -> bool,
+    setup: bool,
+) -> Result<()> {
+    let Some(path) = worktree_of(db, thread)? else {
         return Ok(());
     };
+    let (project, branch): (String, Option<String>) = db.query_row(
+        "SELECT project_id, json_extract(payload_json,'$.branch')
+         FROM orchestration_v2_projection_threads WHERE thread_id=?1",
+        [thread],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
     let folder = FOLDERS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -65,16 +156,35 @@ pub(super) fn restore(
         project,
         branch,
         authorized,
+        setup,
     };
     restore.run(&path).map_err(|error| {
-        format!(
-            "Could not recreate the worktree for branch '{}' at {}. {error}",
-            restore.branch,
-            path.display()
-        )
+        Unrestored {
+            summary: format!(
+                "Could not recreate the worktree for branch '{}' at {}.",
+                restore.branch,
+                path.display()
+            ),
+            cause: error.to_string(),
+        }
         .into()
     })
 }
+
+/// A worktree that could not be put back. Node words a refused send with the summary alone.
+#[derive(Debug)]
+pub(super) struct Unrestored {
+    pub(super) summary: String,
+    cause: String,
+}
+
+impl std::fmt::Display for Unrestored {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "{} {}", self.summary, self.cause)
+    }
+}
+
+impl std::error::Error for Unrestored {}
 
 /// Cleanup also prunes idle No project folders, which have no branch to restore from. An empty
 /// folder, only directly inside the No project's own root, lets the thread run again.
@@ -170,7 +280,7 @@ impl Restore<'_> {
         } else {
             self.finish_submodules(path)?;
         }
-        if marker.exists() {
+        if self.setup && marker.exists() {
             super::setup_script::rerun(self.db, self.dir, &self.project, self.thread, path)?;
             fs::remove_file(marker)?;
         }
@@ -368,7 +478,7 @@ impl Restore<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::process::Command;
 
@@ -382,16 +492,16 @@ mod tests {
         assert!(output.status.success(), "{args:?}: {:?}", output.stderr);
     }
 
-    struct Fixture {
+    pub(crate) struct Fixture {
         _temp: tempfile::TempDir,
-        dir: PathBuf,
+        pub(crate) dir: PathBuf,
         repo: PathBuf,
-        tree: PathBuf,
+        pub(crate) tree: PathBuf,
         db: Connection,
     }
 
     /// Thread `t` of project `p`, bound to a worktree on `task` that cleanup has removed.
-    fn fixture(script: Option<&str>) -> Fixture {
+    pub(crate) fn fixture(script: Option<&str>) -> Fixture {
         let temp = tempfile::tempdir().unwrap();
         let home = fs::canonicalize(temp.path()).unwrap();
         let home = PathBuf::from(home.to_str().unwrap().trim_start_matches(r"\\?\"));
@@ -453,6 +563,78 @@ mod tests {
         assert!(f.tree.join(".git").is_file());
         let head = git_project_value(&f.tree, &["symbolic-ref", "--short", "HEAD"]).unwrap();
         assert_eq!(head, "task");
+    }
+
+    #[test]
+    fn a_send_waits_for_cleanup_to_finish_before_restoring() {
+        let f = fixture(None);
+        let dir = f.dir.with_file_name("send");
+        fs::create_dir_all(&dir).unwrap();
+        crate::migrations::startup::standalone(&dir.join("statev2.sqlite"), |_| Ok(())).unwrap();
+        let _workers = super::super::worker::prepare(&dir, None).unwrap();
+        let mut db = super::super::open(&dir).unwrap();
+        let at = super::super::now();
+        let tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at,tracked_folders_json)
+            VALUES('p','Project',?1,'[]',?2,?2,'[]')", params![f.repo.to_str(), at]).unwrap();
+        let selection = json!({"instanceId":"codex","model":"gpt-5","options":[]});
+        projection::create_thread(
+            &tx,
+            "t",
+            "p",
+            "Thread",
+            &selection,
+            "codex",
+            "approval-required",
+            "default",
+            "web",
+            None,
+            None,
+            None,
+            None,
+            &at,
+        )
+        .unwrap();
+        tx.execute(
+            "UPDATE orchestration_v2_projection_threads
+             SET payload_json=json_set(payload_json,'$.worktreePath',?1,'$.branch','task')",
+            [f.tree.to_str()],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        // Cleanup holds the lease and has not removed the folder yet.
+        git(
+            &f.repo,
+            &["worktree", "add", "-q", f.tree.to_str().unwrap(), "task"],
+        );
+        let lease = crate::workspace_lease::acquire(&f.tree);
+        let (done, wait) = std::sync::mpsc::channel();
+        let sending = std::thread::spawn(move || {
+            let args = json!({"threadId":"t","message":"go"});
+            let scopes = ["orchestration:operate".into()];
+            let sent = super::super::restore_for_send(
+                &mut db,
+                &dir,
+                "t3_thread_send",
+                &args,
+                &scopes,
+                "full-access",
+                None,
+                &|| true,
+            );
+            done.send(sent.map_err(|error| error.to_string())).unwrap();
+        });
+        assert!(
+            wait.recv_timeout(std::time::Duration::from_millis(500))
+                .is_err()
+        );
+        git(&f.repo, &["worktree", "remove", f.tree.to_str().unwrap()]);
+        drop(lease);
+        wait.recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap()
+            .unwrap();
+        sending.join().unwrap();
+        assert!(f.tree.join(".git").is_file());
     }
 
     #[test]

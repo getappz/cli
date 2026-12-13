@@ -2181,3 +2181,83 @@ fn reclaims_database_space_across_a_restart() {
     assert!(after["reclaimFailure"].is_null(), "{after}");
     assert!(!state.join("reclaim-requested").exists());
 }
+
+/// `cloud.getRelayClientStatus` probes executables off the socket loop: a slow probe leaves the
+/// socket answering other frames, then the status arrives; a session without `relay:read` is denied.
+#[test]
+fn relay_client_status_leaves_the_socket_answering() {
+    use tungstenite::{Message, connect};
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("home");
+    fs::create_dir_all(&base).unwrap();
+    let (name, script) = if cfg!(windows) {
+        ("cloudflared.cmd", "@echo off\r\nping -n 4 127.0.0.1 >nul\r\necho cloudflared version 2026.10.4\r\n")
+    } else {
+        ("cloudflared", "#!/bin/sh\nsleep 3\necho cloudflared version 2026.10.4\n")
+    };
+    let slow = temp.path().join(name);
+    fs::write(&slow, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&slow, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = reservation.local_addr().unwrap().port();
+    drop(reservation);
+    let _server = Server(
+        Command::new(env!("CARGO_BIN_EXE_appz-code"))
+            .args(["serve", "--port", &port.to_string(), "--base-dir"])
+            .arg(&base)
+            .args(["--host", "127.0.0.1", "--no-browser"])
+            .env("T3CODE_CLOUDFLARED_PATH", &slow)
+            .env("T3CODE_HOME", &base)
+            .env("HOME", &base)
+            .env("USERPROFILE", &base)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let end = Instant::now() + Duration::from_secs(30);
+    while !base.join("userdata/server-runtime.json").exists() {
+        assert!(Instant::now() < end, "server failed to publish readiness");
+        thread::sleep(Duration::from_millis(30));
+    }
+    let socket = |scope: &str| -> Socket {
+        let issued = Command::new(env!("CARGO_BIN_EXE_appz-code"))
+            .args(["auth", "session", "issue", "--token-only", "--scope", scope, "--base-dir"])
+            .arg(&base)
+            .env("HOME", &base)
+            .env("USERPROFILE", &base)
+            .output()
+            .unwrap();
+        assert!(issued.status.success(), "{}", String::from_utf8_lossy(&issued.stderr));
+        let token = std::str::from_utf8(&issued.stdout).unwrap().trim().to_owned();
+        let (status, _, ticket) = auth_request(port, "/api/auth/websocket-ticket/rpc", "POST", &format!("Authorization: Bearer {token}\r\n"), "");
+        assert_eq!(status, 200, "{ticket}");
+        let url = format!("ws://127.0.0.1:{port}/ws?orchestrationProtocol=2&wsTicket={}", ticket["ticket"].as_str().unwrap());
+        let (ws, _) = connect(url).unwrap();
+        if let tungstenite::stream::MaybeTlsStream::Plain(stream) = ws.get_ref() {
+            stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        }
+        ws
+    };
+    let mut ws = socket("relay:read");
+    let request = serde_json::json!({"_tag":"Request","id":"1","tag":"cloud.getRelayClientStatus","payload":{},"headers":[]});
+    ws.send(Message::Text(request.to_string().into())).unwrap();
+    let asked = Instant::now();
+    ws.send(Message::Text(r#"{"_tag":"Ping"}"#.into())).unwrap();
+    assert_eq!(ws.read().unwrap().to_text().unwrap(), r#"{"_tag":"Pong"}"#);
+    assert!(asked.elapsed() < Duration::from_secs(2), "the probe held the socket");
+    let reply: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(reply["requestId"], "1", "{reply}");
+    let client = &reply["exit"]["value"];
+    assert_eq!(client["status"], "available", "{reply}");
+    assert_eq!(client["source"], "override", "{reply}");
+    assert_eq!(client["version"], "2026.10.4", "{reply}");
+
+    let mut denied = socket("orchestration:read");
+    let reply = rpc(&mut denied, "2", "cloud.getRelayClientStatus", serde_json::json!({}));
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+}

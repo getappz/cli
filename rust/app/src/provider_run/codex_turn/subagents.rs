@@ -2,7 +2,7 @@
 //! `collabAgentToolCall` (multi-agent v1), `subAgentActivity` (v2) and the child threads' own
 //! notifications, as Node's `CodexAdapterV2` reads them.
 use super::{AppServer, Event, Value, json};
-use std::collections::{HashMap, HashSet};
+use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}};
 
 #[derive(Default)]
 pub(super) struct Subagents {
@@ -11,7 +11,7 @@ pub(super) struct Subagents {
     /// arrive before the parent names it.
     working: HashSet<String>,
     /// Pending model lookups: request id to child, and whether it is the `thread/resume` retry.
-    lookups: HashMap<u64, (String, bool)>,
+    lookups: HashMap<u64, (String, bool, Instant)>,
 }
 
 fn event(value: Value, emit: &mut impl FnMut(&Event) -> Result<(), String>) -> Result<(), String> {
@@ -19,8 +19,9 @@ fn event(value: Value, emit: &mut impl FnMut(&Event) -> Result<(), String>) -> R
 }
 
 impl Subagents {
-    pub(super) fn idle(&self) -> bool {
-        self.working.is_disjoint(&self.children)
+    pub(super) fn idle(&mut self) -> bool {
+        self.lookups.retain(|_, (_, _, deadline)| Instant::now() < *deadline);
+        self.lookups.is_empty() && self.working.is_disjoint(&self.children)
     }
 
     fn spawn(
@@ -40,7 +41,7 @@ impl Subagents {
         if !known {
             let id = server.next_id();
             server.send(json!({"id":id,"method":"thread/read","params":{"threadId":child,"includeTurns":false}}))?;
-            self.lookups.insert(id, (child.to_owned(), false));
+            self.lookups.insert(id, (child.to_owned(), false, Instant::now() + Duration::from_secs(5)));
         }
         Ok(())
     }
@@ -55,7 +56,7 @@ impl Subagents {
         if !frame["method"].is_null() {
             return Ok(false);
         }
-        let Some((child, resumed)) = frame["id"].as_u64().and_then(|id| self.lookups.remove(&id))
+        let Some((child, resumed, deadline)) = frame["id"].as_u64().and_then(|id| self.lookups.remove(&id))
         else {
             return Ok(false);
         };
@@ -76,7 +77,7 @@ impl Subagents {
         } else if !resumed {
             let id = server.next_id();
             server.send(json!({"id":id,"method":"thread/resume","params":{"threadId":child,"excludeTurns":true}}))?;
-            self.lookups.insert(id, (child, true));
+            self.lookups.insert(id, (child, true, deadline));
         }
         Ok(true)
     }
@@ -220,5 +221,20 @@ impl Subagents {
             _ => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finished_child_waits_for_model_only_until_lookup_deadline() {
+        let mut agents = Subagents::default();
+        agents.children.insert("child".into());
+        agents.lookups.insert(1, ("child".into(), false, Instant::now() + Duration::from_secs(5)));
+        assert!(!agents.idle());
+        agents.lookups.get_mut(&1).unwrap().2 = Instant::now();
+        assert!(agents.idle());
     }
 }

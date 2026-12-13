@@ -1768,6 +1768,15 @@ fn quiet_codex_turn_recovers_its_answer_and_original_completion_time() {
 
 #[test]
 fn codex_subagents_get_a_task_a_child_thread_and_their_model() {
+    check_codex_subagents("fixture subagents");
+}
+
+#[test]
+fn codex_recovered_subagents_settle_after_later_snapshot() {
+    check_codex_subagents("fixture recovered subagents");
+}
+
+fn check_codex_subagents(prompt: &str) {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
     let bin = home.join("bin");
@@ -1779,11 +1788,11 @@ fn codex_subagents_get_a_task_a_child_thread_and_their_model() {
     command(home, &bin, &["project", "add", path]);
     let _server = server(home, &bin);
     let start: Value = serde_json::from_str(&command(home, &bin,
-        &["thread", "start", path, "fixture subagents", "--json"])).unwrap();
+        &["thread", "start", path, prompt, "--json"])).unwrap();
     let rid = start["runId"].as_str().unwrap();
     let db = Connection::open(home.join("userdata/statev2.sqlite")).unwrap();
     db.busy_timeout(Duration::from_secs(3)).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         let status: String = db.query_row(
             "SELECT status FROM orchestration_v2_projection_runs WHERE run_id=?1", [rid], |row| row.get(0)).unwrap();

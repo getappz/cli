@@ -338,6 +338,9 @@ fn run_on(
     let mut finished = None::<Completed>;
     loop {
         let now = Instant::now();
+        if active() && subagents.idle() && let Some(completed) = finished.take() {
+            return Ok(completed);
+        }
         if !active() {
             if force_stopped() {
                 return Err("Provider turn canceled".into());
@@ -356,7 +359,7 @@ fn run_on(
         } else if now >= end || (turn_id.is_none() && !acknowledged && now >= startup) {
             return Err("Provider turn timed out".into());
         }
-        if cancel_deadline.is_none() && finished.is_none() && turn_id.is_some() && now >= next_read {
+        if cancel_deadline.is_none() && turn_id.is_some() && now >= next_read {
             let id = server.next_id();
             server.send(json!({"id":id,"method":"thread/read","params":{"threadId":session,"includeTurns":true}}))?;
             read_id = Some(id);
@@ -397,6 +400,9 @@ fn run_on(
             Err(error) => return finished.take().ok_or(error),
         };
         if subagents.response(server, &frame, &mut emit)? {
+            if subagents.idle() && let Some(completed) = finished.take() {
+                return Ok(completed);
+            }
             continue;
         }
         if frame["method"].is_null()
@@ -576,6 +582,9 @@ fn run_on(
             }
             let turn = &params["turn"];
             for item in turn["items"].as_array().into_iter().flatten() {
+                if matches!(item["type"].as_str(), Some("subAgentActivity" | "collabAgentToolCall")) {
+                    subagents.item(server, true, item, &mut emit)?;
+                }
                 if item["type"] == "agentMessage"
                     && let (Some(id), Some(text)) = (item["id"].as_str(), item["text"].as_str())
                 {
@@ -597,6 +606,7 @@ fn run_on(
                 context_tokens: tokens,
                 prompt_cache_expires_at: None,
             };
+            let completed = finished.take().unwrap_or(completed);
             if subagents.idle() {
                 return Ok(completed);
             }

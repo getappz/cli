@@ -767,6 +767,35 @@ fn hold_stopped_thread(
     Ok(())
 }
 
+/// Node's archive cancels the runs that have not started: the queued and the preparing ones.
+pub(super) fn cancel_unstarted(tx: &Transaction, thread_id: &str, at: &str) -> Result<()> {
+    let runs = tx
+        .prepare(
+            "SELECT run_id FROM orchestration_v2_projection_runs
+             WHERE thread_id=?1 AND status IN ('queued','preparing') ORDER BY ordinal",
+        )?
+        .query_map([thread_id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for run_id in runs {
+        tx.execute(
+            "UPDATE native_provider_jobs SET state='cancelled' WHERE run_id=?1 AND state='queued'",
+            [&run_id],
+        )?;
+        for table in [
+            "native_provider_rebase_waits",
+            "native_provider_setup_waits",
+        ] {
+            tx.execute(&format!("DELETE FROM {table} WHERE run_id=?1"), [&run_id])?;
+        }
+        tx.execute(
+            "DELETE FROM native_queued_steers WHERE queued_run_id=?1",
+            [&run_id],
+        )?;
+        projection::status(tx, &run_id, "cancelled", at)?;
+    }
+    Ok(())
+}
+
 pub(super) fn interrupt_run(tx: &Transaction, thread_id: &str, run_id: &str, at: &str) -> Result<()> {
     stop_native_job(tx, thread_id, run_id, true, None)?;
     projection::status(tx, run_id, "interrupted", at)

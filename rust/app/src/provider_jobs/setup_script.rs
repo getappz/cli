@@ -66,6 +66,8 @@ pub(super) struct Setup {
     worktree: PathBuf,
     command: String,
     holds: bool,
+    /// The launch made this worktree, so stopping its run stops the script, as in Node.
+    observed: bool,
     /// The worktree this launch made, while a cancel can still take it back.
     created: Option<launch_worktree::Created>,
 }
@@ -100,6 +102,7 @@ pub(super) fn plan(
         worktree: worktree.to_owned(),
         command: command.to_owned(),
         holds: observed && script["async"] == false,
+        observed,
         created: None,
     }))
 }
@@ -113,9 +116,24 @@ impl Setup {
                 "INSERT INTO native_provider_setup_waits(run_id,thread_id) VALUES(?1,?2)",
                 params![run, self.thread],
             )?;
-            self.run = Some(run.to_owned());
         }
+        self.run = Some(run.to_owned());
         Ok(())
+    }
+
+    /// Whether the run this script prepares was interrupted or cancelled, which Node treats as a
+    /// setup cancel, for an `async` script too.
+    fn run_stopped(&self, db: &Connection) -> bool {
+        let Some(run) = self.run.as_deref().filter(|_| self.observed) else {
+            return false;
+        };
+        db.query_row(
+            "SELECT status IN ('interrupted','cancelled') FROM orchestration_v2_projection_runs
+             WHERE run_id=?1",
+            [run],
+            |row| row.get(0),
+        )
+        .unwrap_or(false)
     }
 }
 
@@ -161,9 +179,14 @@ fn start(dir: &Path, setup: Setup) {
             let dir = dir.clone();
             move || {
                 let outcome = execute(&dir, &setup);
+                let stopped = open(&dir).is_ok_and(|db| setup.run_stopped(&db));
                 // A cancel that got in before the script's end stops the launch, as in Node.
-                if setup.holds && worktree_setup::seal(&setup.thread) {
+                if setup.holds && (worktree_setup::seal(&setup.thread) || stopped) {
                     abandon(&dir, setup);
+                    return;
+                }
+                if stopped {
+                    worktree_setup::finish(&setup.thread, "cancelled", None);
                     return;
                 }
                 if let Err(error) = &outcome {
@@ -221,7 +244,7 @@ fn report(setup: &Setup, outcome: Option<Option<Option<i32>>>, failure: Option<&
 /// A setup cancelled while its script ran, left as Node's `ThreadLaunchService` leaves it: the
 /// progress ends cancelled, the worktree this launch made goes, and the held run fails.
 fn abandon(dir: &Path, setup: Setup) {
-    worktree_setup::finish(&setup.thread, "failed", None);
+    worktree_setup::finish(&setup.thread, "cancelled", None);
     let thread = setup.thread;
     if let Err(error) = discard(dir, &thread, setup.run.as_deref(), setup.created) {
         eprintln!("Could not record the cancelled setup of thread {thread}: {error}");
@@ -254,12 +277,14 @@ fn discard(
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some(folder) = removed {
         tx.execute("DELETE FROM task_folders WHERE root=?1", [folder.to_str()])?;
-        let mut record = organize::read_thread(&tx, thread)?;
-        let at = now();
-        record["worktreePath"] = Value::Null;
-        record["branch"] = Value::Null;
-        record["updatedAt"] = at.clone().into();
-        organize::save_thread(&tx, thread, "thread.metadata-updated", &record, &at)?;
+        // A thread deleted while its script ran keeps no record to clear.
+        if let Ok(mut record) = organize::read_thread(&tx, thread) {
+            let at = now();
+            record["worktreePath"] = Value::Null;
+            record["branch"] = Value::Null;
+            record["updatedAt"] = at.clone().into();
+            organize::save_thread(&tx, thread, "thread.metadata-updated", &record, &at)?;
+        }
     }
     if let Some(run) = run {
         release_tx(&tx, run, Some(CANCELLED))?;
@@ -307,11 +332,10 @@ fn execute(dir: &Path, setup: &Setup) -> Result<Option<Option<i32>>> {
         )
         .optional()?
         .unwrap_or(true);
-    drop(db);
     if fenced {
         return Ok(None);
     }
-    if worktree_setup::cancelled(&setup.thread) {
+    if worktree_setup::cancelled(&setup.thread) || setup.run_stopped(&db) {
         return Ok(None);
     }
     let logs = dir.join("logs").join("setup-scripts");
@@ -345,7 +369,7 @@ fn execute(dir: &Path, setup: &Setup) -> Result<Option<Option<i32>>> {
                     if let Some(status) = ended {
                         return Ok(Some(status.code()));
                     }
-                    if worktree_setup::cancelled(&setup.thread) {
+                    if worktree_setup::cancelled(&setup.thread) || setup.run_stopped(&db) {
                         tree.stop();
                         return Ok(None);
                     }

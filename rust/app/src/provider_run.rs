@@ -128,6 +128,8 @@ pub(crate) struct AntigravityLaunch {
 pub(crate) enum Event {
     Started(String),
     AssistantText(String),
+    /// The model the provider says it ran the turn on.
+    Model(String),
     AssistantOutput { id: String, text: String, streaming: bool },
     /// A Codex work item (command, reasoning, file change, tool call, search or plan) or a
     /// Claude tool call as it starts, updates or completes.
@@ -777,6 +779,15 @@ impl Transcript {
                 .filter(|id| uuid::Uuid::parse_str(id).is_ok())
                 .map(str::to_owned);
         }
+        // CLI notices and API errors arrive as assistant messages from "<synthetic>".
+        if claude_root
+            && kind == "assistant"
+            && let Some(model) = row["message"]["model"].as_str()
+            && !model.is_empty()
+            && model != "<synthetic>"
+        {
+            emit(&Event::Model(crate::provider_jobs::claude_reported_slug(model)))?;
+        }
         if claude_root && matches!(kind, "assistant" | "user") {
             for item in self.claude_calls.record(&row) {
                 emit(&Event::Item(item))?;
@@ -1293,6 +1304,44 @@ mod tests {
     }
 
     #[test]
+    fn claude_reports_the_root_reply_model_as_its_catalog_slug() {
+        let session = "8d0dafab-45d3-45eb-abef-41b9e55d5ff9";
+        let mut state = Transcript {
+            session: Some(session.into()),
+            started: true,
+            cursor: None,
+            messages: Vec::new(),
+            final_text: None,
+            complete: false,
+            context_tokens: None,
+            claude_request_at: SystemTime::now(),
+            prompt_cache_expires_at: None,
+            claude_calls: Default::default(),
+        };
+        let mut models = Vec::new();
+        for (model, parent_tool) in [
+            ("claude-opus-4-6-20260205", None),
+            ("<synthetic>", None),
+            ("claude-haiku-4-5", Some("tool")),
+            ("someones-model", None),
+        ] {
+            let row = serde_json::json!({
+                "type":"assistant", "session_id":session,
+                "parent_tool_use_id":parent_tool, "message":{"model":model}
+            });
+            state
+                .record(Provider::Claude, row, &mut |event| {
+                    if let Event::Model(model) = event {
+                        models.push(model.clone());
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(models, ["claude-opus-4-6", "someones-model"]);
+    }
+
+    #[test]
     fn claude_cursor_uses_the_last_root_assistant_message() {
         let session = "8d0dafab-45d3-45eb-abef-41b9e55d5ff9";
         let cursor = "68baa075-b7d4-4689-866b-96bd51e570c3";
@@ -1393,6 +1442,7 @@ mod tests {
             || true,
             |event| {
                 events.push(match event {
+                    Event::Model(model) => serde_json::json!({"model":model}),
                     Event::Request { .. } | Event::SteerFinished { .. } => unreachable!("Only Codex app-server emits runtime requests"),
                     Event::Started(session) => serde_json::json!({"started":session}),
                     Event::AssistantText(text) | Event::AssistantOutput { text, .. } => serde_json::json!({"text":text}),
@@ -1494,6 +1544,7 @@ mod tests {
             || true,
             |event| {
                 events.push(match event {
+                    Event::Model(model) => serde_json::json!({"model":model}),
                     Event::Request { .. } | Event::SteerFinished { .. } => unreachable!("Only Codex app-server emits runtime requests"),
                     Event::Started(session) => serde_json::json!({"started":session}),
                     Event::AssistantText(text) | Event::AssistantOutput { text, .. } => serde_json::json!({"text":text}),
@@ -1636,7 +1687,7 @@ mod tests {
                         match e {
                             Event::Started(id) => events.push(id.clone()),
                             Event::AssistantText(text) => events.push(text.clone()),
-                            Event::Item(_) | Event::AssistantOutput { .. } | Event::Request { .. } | Event::SteerFinished { .. } => {}
+                            Event::Item(_) | Event::Model(_) | Event::AssistantOutput { .. } | Event::Request { .. } | Event::SteerFinished { .. } => {}
                         }
                         Ok(())
                     },
@@ -1674,6 +1725,15 @@ mod tests {
         }).unwrap();
         assert_eq!(large_items, 17);
         assert_eq!(completed.text, "Codex response");
+        turn.prompt = "fixture rerouted".into();
+        let mut rerouted = Vec::new();
+        run(&turn, (&pool, "codex", "fixture", 1), || true, || false, |_| Ok(None), || Ok(None), |event| {
+            if let Event::Model(model) = event {
+                rerouted.push(model.clone());
+            }
+            Ok(())
+        }).unwrap();
+        assert_eq!(rerouted, ["gpt-5.4-mini"]);
         // The app server idles in the pool after its turn, still running in the folder.
         let folder = fs::canonicalize(&turn.cwd).unwrap();
         let live = || crate::workspace_lease::any_live(|cwd| cwd == folder);

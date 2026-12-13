@@ -44,6 +44,14 @@ pub fn run(args: &[String]) {
                     {"id":"older","status":"completed","items":[]},turn]}}}));
             }
             Some("turn/start") => {
+                if params["input"][0]["text"] == "fixture rerouted" {
+                    println!("{}", json!({"id":id,"result":{"turn":{"id":TURN}}}));
+                    notification("turn/started", &session, json!({"turn":{"id":TURN}}));
+                    notification("model/rerouted", &session,
+                        json!({"turnId":TURN,"fromModel":"gpt-5","toModel":"gpt-5.4-mini","reason":"highRiskCyberActivity"}));
+                    notification("turn/completed", &session, json!({"turn":{"id":TURN,"status":"completed"}}));
+                    continue;
+                }
                 if params["input"][0]["text"] == "fixture missing completion" {
                     missing_completion = true;
                     println!("{}", json!({"id":id,"result":{"turn":{"id":TURN}}}));

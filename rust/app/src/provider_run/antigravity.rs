@@ -1241,6 +1241,7 @@ mod tests {
         let mut events = Vec::new();
         let result = run_exec(&turn, || true, |event| {
             events.push(match event {
+                Event::Model(model) => serde_json::json!({"model":model}),
                 Event::Request { .. } | Event::SteerFinished { .. } => unreachable!("Only Codex app-server emits runtime requests"),
                 Event::Started(session) => json!({"started":session}),
                 Event::AssistantText(text) | Event::AssistantOutput { text, .. } => json!({"text":text}),

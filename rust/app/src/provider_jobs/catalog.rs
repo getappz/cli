@@ -191,6 +191,34 @@ fn claude_entries(now_ms: i64) -> Vec<ClaudeModel> {
     models
 }
 
+/// Node's `resolveClaudeReportedModelSlug`: the catalog slug for the id Claude reports,
+/// with or without its date, else the id itself.
+pub(crate) fn claude_reported_slug(reported: &str) -> String {
+    let models = claude_models(0);
+    let undated = reported
+        .rsplit_once('-')
+        .filter(|(_, date)| date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()))
+        .map(|(id, _)| id);
+    [Some(reported), undated]
+        .into_iter()
+        .flatten()
+        .find_map(|id| {
+            models.iter().find(|model| model["slug"] == id).or_else(|| {
+                models.iter().find(|model| {
+                    model["aliases"].as_array().is_some_and(|aliases| {
+                        aliases
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .any(|alias| alias.eq_ignore_ascii_case(id))
+                    })
+                })
+            })
+        })
+        .and_then(|model| model["slug"].as_str())
+        .unwrap_or(reported)
+        .to_owned()
+}
+
 /// The capabilities and effort map Node's `scopeClaudeModelCatalog` holds for a slug or alias,
 /// with the instance's `customModels`; `None` for a model it does not describe.
 pub(crate) fn claude_model_options(custom: &Value, model: &str) -> Option<(Value, Value)> {

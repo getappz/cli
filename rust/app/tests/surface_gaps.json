@@ -95,7 +95,7 @@
     "status": "partially-implemented",
     "nodeSource": "apps/server/src/mcp/OrchestratorMcpService.ts",
     "rustSource": "rust/app/src/provider_jobs/delegation.rs",
-    "evidence": "delegation_parity.mjs pairs completed, cancelled and unknown tasks against Node. Rust leaves latestTerminalSummary and executedModel null and does not read linked-environment tasks.",
+    "evidence": "delegation_parity.mjs pairs completed, cancelled and unknown tasks against Node. Rust leaves latestTerminalSummary null and does not read linked-environment tasks.",
     "nodeDispatch": "Orchestrator toolkit task_status -> OrchestratorMcpService",
     "rustDispatch": "mcp_server::handle -> provider_jobs::task_status"
   },

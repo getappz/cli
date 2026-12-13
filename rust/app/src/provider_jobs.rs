@@ -29,7 +29,7 @@ mod context;
 mod create_threads;
 mod delegation;
 pub(crate) use create_threads::create_threads;
-pub(crate) use delegation::{delegate_task, task_cancel, task_status};
+pub(crate) use delegation::{delegate_task, remote::follow_up, task_cancel, task_status};
 pub(crate) mod thread_handoff;
 pub(crate) mod thread_import;
 pub(crate) use thread_import::thread_import;

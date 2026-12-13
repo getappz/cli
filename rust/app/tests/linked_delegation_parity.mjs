@@ -134,6 +134,35 @@ async function cases({ agent, db, ui }, peer) {
       .get(row(started).remoteChild.threadId).payload_json,
   ).delegatedFrom?.threadId;
 
+  // A send to a finished task's thread there is a new task here, once however often it is retried.
+  const followUp = async () =>
+    bodyOf(
+      await agent.call("t3_thread_send", {
+        environmentId: peer.environmentId,
+        threadId: row(started).remoteChild.threadId,
+        message: "Report again [answer]",
+        clientRequestId: "again",
+      }),
+    );
+  const sent = await followUp();
+  NodeAssert.ok(sent.taskId, JSON.stringify(sent));
+  await waitFor(
+    () => woken(sent.taskId),
+    () => "The parent was not woken: " + JSON.stringify(row(sent.taskId)),
+  );
+  seen.followed = {
+    delivery: sent.delivery,
+    ...outcome(await agent.call("task_status", { taskId: sent.taskId })),
+    childThreadId: undefined,
+    replayed: (await followUp()).taskId === sent.taskId,
+    task: (({ driver, title, prompt, completionWake }) => ({
+      driver,
+      title,
+      prompt,
+      completionWake,
+    }))(row(sent.taskId)),
+  };
+
   const running = (id) =>
     waitFor(
       () => runsThere(id).at(-1) === "running",

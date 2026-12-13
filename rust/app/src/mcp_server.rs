@@ -673,7 +673,13 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                         if !forward::FORWARDED.contains(&tool.as_str()) {
                             return Err("Linked environment routing is unavailable.".into());
                         }
-                        return forward::call(authority.dir(), &principal, &tool, &target, &args);
+                        let done = forward::call(authority.dir(), &principal, &tool, &target, &args)?;
+                        return if tool == "t3_thread_send" {
+                            let session = &principal.session_id;
+                            crate::provider_jobs::follow_up(authority.dir(), session, &target, &args, done)
+                        } else {
+                            Ok(done)
+                        };
                     }
                 }
                 // Naming this environment is the same as naming none.

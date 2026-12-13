@@ -181,6 +181,154 @@ pub(super) fn delegate(
     follow_open(dir).map_err(broken)
 }
 
+/// Node's `followUpOwnerRun`: the newest active run, else the one that ran last.
+fn owner_run(runs: &[Value]) -> Option<&Value> {
+    let ordinal = |run: &Value| run["ordinal"].as_i64();
+    let active = |run: &&Value| {
+        matches!(
+            text_of(run, "status"),
+            "preparing" | "starting" | "running" | "waiting"
+        )
+    };
+    let executed = |run: &&Value| match text_of(run, "status") {
+        "queued" => false,
+        "cancelled" => !run["startedAt"].is_null(),
+        _ => true,
+    };
+    runs.iter()
+        .filter(active)
+        .max_by_key(|run| ordinal(run))
+        .or_else(|| {
+            // Held queues can end out of ordinal order; an unfinished run counts as latest.
+            runs.iter().filter(executed).max_by_key(|run| {
+                let at = run["completedAt"].as_str();
+                (at.is_none(), at, ordinal(run))
+            })
+        })
+}
+
+/// Node's `RemoteDelegation.followUp`: there the thread's parent is here, so a send that starts
+/// or queues a run on a thread a finished task ran in makes that run a task of the caller's.
+pub(crate) fn follow_up(
+    dir: &Path,
+    session: &str,
+    environment: &str,
+    args: &Value,
+    mut sent: Value,
+) -> std::result::Result<Value, String> {
+    // A steer joins a run that is already some task's, or no one's.
+    if !matches!(sent["delivery"].as_str(), Some("started" | "queued")) {
+        return Ok(sent);
+    }
+    match record_follow_up(dir, session, environment, args, &sent) {
+        Ok(Some(task_id)) => {
+            sent["taskId"] = task_id.into();
+            Ok(sent)
+        }
+        Ok(None) => Ok(sent),
+        Err(error) => {
+            eprintln!("remote follow-up was not recorded: {error}");
+            let next = if args["clientRequestId"].is_string() {
+                "send it again with the same clientRequestId to record it."
+            } else {
+                "read the thread for its answer instead of sending it again."
+            };
+            Err(json!({"code":"orchestration_error",
+                "message":format!("The message was sent, but its task was not recorded; {next}")})
+            .to_string())
+        }
+    }
+}
+
+/// The new task's id, when the send follows a finished task up.
+fn record_follow_up(
+    dir: &Path,
+    session: &str,
+    environment: &str,
+    args: &Value,
+    sent: &Value,
+) -> Result<Option<String>> {
+    let db = open(dir)?;
+    let Some(caller) = crate::serve::scheduled_tasks::mcp::caller(&db, session)? else {
+        return Ok(None);
+    };
+    let thread = text_of(&caller, "threadId");
+    let there = text_of(sent, "threadId");
+    let finished = rows(
+        &db,
+        "SELECT payload_json FROM orchestration_v2_projection_subagents
+         WHERE thread_id=?1 ORDER BY rowid",
+        [thread],
+    )?
+    .into_iter()
+    .find(|task| {
+        task["remoteChild"]["environmentId"] == environment
+            && task["remoteChild"]["threadId"] == there
+            && !task["result"].is_null()
+    });
+    let runs = rows(
+        &db,
+        "SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id=?1",
+        [thread],
+    )?;
+    let (Some(finished), Some(run_record), Some(record)) =
+        (finished, owner_run(&runs), thread_record(&db, thread)?)
+    else {
+        return Ok(None);
+    };
+    if !finished["model"].is_string() || !run_record["rootNodeId"].is_string() {
+        return Ok(None);
+    }
+    // The message id there is the send's, so a retry that reached the same send records once.
+    let suffix = [
+        "remote-followup",
+        thread,
+        environment,
+        text_of(sent, "messageId"),
+    ]
+    .map(|part| part.replace(':', "%3A"))
+    .join(":");
+    let task_id = format!("node:delegated-task:{suffix}");
+    if task_record(&db, thread, &task_id)?.is_none() {
+        let run = text_of(run_record, "id");
+        let stopping: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_turn_items
+             WHERE thread_id=?1 AND run_id=?2 AND type='run_interrupt_request'
+               AND status<>'cancelled')",
+            [thread, run],
+            |row| row.get(0),
+        )?;
+        if stopping {
+            return Err(format!("Parent run {run} is stopping.").into());
+        }
+        let mut remote = json!({"environmentId":environment,"threadId":there,
+            "label":finished["remoteChild"]["label"]});
+        if sent["runId"].is_string() {
+            remote["runId"] = sent["runId"].clone();
+        }
+        let request = Request {
+            target: &Value::Null,
+            task_id: &task_id,
+            suffix: &suffix,
+            key: "",
+            task: text_of(args, "message"),
+            title: finished["title"].as_str(),
+            waiting: false,
+            runtime: None,
+            interaction: None,
+        };
+        let selection =
+            json!({"instanceId":finished["providerInstanceId"],"model":finished["model"]});
+        drop(db);
+        record_task(
+            dir, thread, &record, run, run_record, &request, &selection, &remote,
+        )?;
+        publish_projection(thread);
+    }
+    follow_open(dir)?;
+    Ok(Some(task_id))
+}
+
 /// The project there with this thread's repository.
 fn remote_project(
     dir: &Path,
@@ -609,9 +757,20 @@ pub(super) fn read(task: &Value, timed_out: bool) -> Value {
         "running"
     };
     let title = text_of(remote, "title").replace(['[', ']', '\\', '\r', '\n'], " ");
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let href = format!(
+        "t3-thread://v2/{}/{}",
+        text_of(remote, "environmentId"),
+        text_of(remote, "threadId")
+    );
+    // Node links a thread it has no title for, as after a follow-up, as an autolink.
+    let link = if title.is_empty() {
+        format!("<{href}>")
+    } else {
+        format!("[{title}]({href})")
+    };
     let mut result = json!({"taskId":task["id"],"childThreadId":null,"remoteChild":remote,
-        "link":format!("[{}](t3-thread://v2/{}/{})", title.split_whitespace().collect::<Vec<_>>().join(" "),
-            text_of(remote, "environmentId"), text_of(remote, "threadId")),
+        "link":link,
         "childRunId":null,"childNodeId":task["id"],"status":status,
         "workState":if done { "result_available" } else { "working" },"hasPendingChildRuns":false,
         "providerInstanceId":task["providerInstanceId"],"model":task["model"],"executedModel":null,

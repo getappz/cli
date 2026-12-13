@@ -1323,7 +1323,7 @@ fn spawn_task(
     if let Some(setup) = setup.as_mut() {
         setup.hold(tx, &rid)?;
     }
-    launch.setup = setup;
+    launch.ready(setup)?;
     Ok(launch)
 }
 

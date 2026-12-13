@@ -2234,6 +2234,7 @@
       "commands": [
         "cursor"
       ],
+      "baseArgs": ["--classic"],
       "launchStyle": "goto"
     },
     {
@@ -2250,6 +2251,7 @@
       "commands": [
         "kiro"
       ],
+      "baseArgs": ["ide"],
       "launchStyle": "goto"
     },
     {

@@ -28,26 +28,60 @@ fn asset(platform: &str, arch: &str) -> Option<(&'static str, &'static str)> {
     })
 }
 
-fn download(mut response: impl Read, mut file: fs::File, checksum: &str) -> Result<()> {
+const RELEASES: &str = "https://github.com/cloudflare/cloudflared/releases/download";
+
+/// Node's `RelayClientInstallError`: a contract `reason` and the message shown for it.
+#[derive(Debug)]
+pub(crate) struct Failure {
+    pub(crate) reason: &'static str,
+    pub(crate) message: String,
+}
+
+fn fail(reason: &'static str, message: impl Into<String>) -> Failure {
+    Failure {
+        reason,
+        message: message.into(),
+    }
+}
+
+fn download(
+    mut response: impl Read,
+    mut file: fs::File,
+    checksum: &str,
+    report: &mut dyn FnMut(&'static str),
+) -> std::result::Result<(), Failure> {
+    let written = |_| fail("write_failed", "Could not write the relay client download.");
     let mut digest = Sha256::new();
     let mut buffer = [0; 32 * 1024];
     let mut total = 0;
     loop {
-        let size = response.read(&mut buffer)?;
+        let size = response.read(&mut buffer).map_err(|_| {
+            fail(
+                "download_failed",
+                "Could not read the downloaded relay client binary.",
+            )
+        })?;
         if size == 0 {
             break;
         }
         total += size;
         if total > 128 * 1024 * 1024 {
-            return Err("The relay client download exceeded 128 MiB.".into());
+            return Err(fail(
+                "download_failed",
+                "The relay client download exceeded 128 MiB.",
+            ));
         }
         digest.update(&buffer[..size]);
-        file.write_all(&buffer[..size])?;
+        file.write_all(&buffer[..size]).map_err(written)?;
     }
+    report("verifying");
     if format!("{:x}", digest.finalize()) != checksum {
-        return Err("Downloaded relay client checksum did not match the pinned release.".into());
+        return Err(fail(
+            "invalid_checksum",
+            "Downloaded relay client checksum did not match the pinned release.",
+        ));
     }
-    file.sync_all()?;
+    file.sync_all().map_err(written)?;
     Ok(())
 }
 
@@ -80,34 +114,103 @@ pub(super) fn acquire(dir: &Path, ask: bool) -> Result<Option<Value>> {
 }
 
 pub(super) fn pinned(dir: &Path) -> Result<Value> {
+    install_pinned(dir, RELEASES, &mut |stage| match stage {
+        "downloading" => println!("Relay client: Downloading..."),
+        "installing" => println!("Relay client: Installing..."),
+        _ => {}
+    })
+    .map_err(|failure| failure.message.into())
+}
+
+/// `cloud.installRelayClient`, as Node's `installWithProgress`: the override when one is set,
+/// else the pinned managed client, downloaded when it is not installed yet.
+pub(crate) fn install_with_progress(
+    dir: &Path,
+    report: &mut dyn FnMut(&'static str),
+) -> std::result::Result<Value, Failure> {
+    install_from(
+        dir,
+        configured_value("T3CODE_CLOUDFLARED_PATH", None),
+        RELEASES,
+        report,
+    )
+}
+
+fn install_from(
+    dir: &Path,
+    override_path: Option<String>,
+    releases: &str,
+    report: &mut dyn FnMut(&'static str),
+) -> std::result::Result<Value, Failure> {
+    report("checking");
+    if let Some(path) = override_path {
+        return probe_relay_executable(PathBuf::from(path), "override", Duration::from_secs(10))
+            .ok_or_else(|| {
+                fail(
+                    "override_missing",
+                    "T3CODE_CLOUDFLARED_PATH must point to cloudflared 2026.10.3 or newer.",
+                )
+            });
+    }
+    install_pinned(dir, releases, report)
+}
+
+fn install_pinned(
+    dir: &Path,
+    releases: &str,
+    report: &mut dyn FnMut(&'static str),
+) -> std::result::Result<Value, Failure> {
     let (platform, arch) = relay_platform();
-    let (asset, checksum) = asset(platform, arch)
-        .ok_or_else(|| format!("Managed cloudflared is unsupported on {platform}-{arch}."))?;
     let managed = dir
         .parent()
         .unwrap_or(dir)
         .join("tools/cloudflared")
         .join(PINNED)
         .join(format!("{platform}-{arch}"));
-    fs::create_dir_all(&managed)?;
-    let lock = fs::OpenOptions::new()
+    let destination = managed.join(relay_executable_name());
+    let installed = || {
+        probe_relay_executable(destination.clone(), "managed", Duration::from_secs(45))
+            .filter(|client| client["version"] == PINNED)
+    };
+    if let Some(client) = installed() {
+        return Ok(client);
+    }
+    let (asset, checksum) = asset(platform, arch).ok_or_else(|| {
+        fail(
+            "unsupported_platform",
+            format!(
+                "T3 Code does not provide a managed relay client binary for {platform}-{arch}."
+            ),
+        )
+    })?;
+    fs::create_dir_all(&managed).map_err(|_| {
+        fail(
+            "write_failed",
+            "Could not create the relay client tool directory.",
+        )
+    })?;
+    report("waiting_for_lock");
+    let _lock = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(managed.join(".native-install.lock"))?;
-    lock.lock()?;
-    let destination = managed.join(relay_executable_name());
-    let validate = |path| {
-        probe_relay_executable(path, "managed", Duration::from_secs(45))
-            .filter(|client| client["version"] == PINNED)
-    };
-    if let Some(client) = validate(destination.clone()) {
+        .open(managed.join(".native-install.lock"))
+        .and_then(|lock| lock.lock().map(|()| lock))
+        .map_err(|_| {
+            fail(
+                "write_failed",
+                "Could not acquire the relay client installation lock.",
+            )
+        })?;
+    if let Some(client) = installed() {
         return Ok(client);
     }
 
+    let install_failed = |_| fail("write_failed", "Could not install the relay client.");
     let staged = tempfile::Builder::new()
         .prefix(".install-")
-        .tempdir_in(&managed)?;
+        .tempdir_in(&managed)
+        .map_err(install_failed)?;
     let executable = staged.path().join(relay_executable_name());
     let archive = asset.ends_with(".tgz");
     let download_path = if archive {
@@ -115,44 +218,63 @@ pub(super) fn pinned(dir: &Path) -> Result<Value> {
     } else {
         executable.clone()
     };
-    println!("Relay client: Downloading...");
-    let url = format!(
-        "https://github.com/cloudflare/cloudflared/releases/download/{PINNED}/cloudflared-{asset}"
-    );
+    report("downloading");
     let response = ureq::AgentBuilder::new()
         .redirects(5)
         .timeout(Duration::from_secs(120))
         .build()
-        .get(&url)
+        .get(&format!("{releases}/{PINNED}/cloudflared-{asset}"))
         .call()
-        .map_err(|_| "Could not download the relay client.")?;
-    download(
-        response.into_reader(),
-        fs::File::create_new(&download_path)?,
-        checksum,
-    )?;
-    println!("Relay client: Installing...");
+        .map_err(|_| fail("download_failed", "Could not download the relay client."))?;
+    let file = fs::File::create_new(&download_path).map_err(install_failed)?;
+    download(response.into_reader(), file, checksum, report)?;
+    report("installing");
     if archive {
-        let path = download_path
-            .to_str()
-            .ok_or("The archive path is not valid UTF-8.")?;
-        let status = std::process::Command::new("/usr/bin/tar")
+        let extracted = std::process::Command::new("/usr/bin/tar")
             .current_dir(staged.path())
-            .args(["-xzf", path, "cloudflared"])
+            .arg("-xzf")
+            .arg(&download_path)
+            .arg("cloudflared")
             .stdin(Stdio::null())
-            .status()?;
-        if !status.success() {
-            return Err("Could not extract the relay client.".into());
+            .status()
+            .is_ok_and(|status| status.success());
+        if !extracted {
+            return Err(fail("write_failed", "Could not extract the relay client."));
         }
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).map_err(|_| {
+            fail(
+                "write_failed",
+                "Could not make the relay client executable.",
+            )
+        })?;
     }
-    let mut client = validate(executable.clone())
-        .ok_or("The downloaded relay client did not report the pinned version.")?;
-    fs::rename(executable, &destination)?;
+    report("validating");
+    let mut client =
+        match probe_relay_executable(executable.clone(), "managed", Duration::from_secs(45)) {
+            Some(client) if client["version"] == PINNED => client,
+            Some(client) => {
+                return Err(fail(
+                    "validation_failed",
+                    format!(
+                        "The downloaded relay client reports version {}, not {PINNED}.",
+                        client["version"].as_str().unwrap_or_default()
+                    ),
+                ));
+            }
+            None => {
+                return Err(fail(
+                    "validation_failed",
+                    "The downloaded relay client binary did not run.",
+                ));
+            }
+        };
+    report("activating");
+    fs::rename(executable, &destination)
+        .map_err(|_| fail("write_failed", "Could not activate the relay client."))?;
     client["executablePath"] = json!(destination);
     Ok(client)
 }
@@ -166,8 +288,100 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("download");
         let checksum = format!("{:x}", Sha256::digest(b"fixture"));
-        download(&b"fixture"[..], fs::File::create(&path).unwrap(), &checksum).unwrap();
+        let file = || fs::File::create(&path).unwrap();
+        download(&b"fixture"[..], file(), &checksum, &mut |_| {}).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"fixture");
-        assert!(download(&b"changed"[..], fs::File::create(&path).unwrap(), &checksum).is_err());
+        let changed = download(&b"changed"[..], file(), &checksum, &mut |_| {});
+        assert_eq!(changed.unwrap_err().reason, "invalid_checksum");
+    }
+
+    /// A release host that answers one request with `response`.
+    fn releases(response: &'static str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = stream.write_all(response.as_bytes());
+        });
+        format!("http://{address}")
+    }
+
+    fn install(
+        override_path: Option<String>,
+        releases: &str,
+    ) -> (Vec<&'static str>, std::result::Result<Value, Failure>) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("userdata");
+        let mut stages = Vec::new();
+        let result = install_from(&state, override_path, releases, &mut |stage| {
+            stages.push(stage)
+        });
+        (stages, result)
+    }
+
+    #[test]
+    fn relay_install_uses_a_compatible_override_like_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let (name, script) = if cfg!(windows) {
+            (
+                "cloudflared.cmd",
+                "@echo off\r\necho cloudflared version 2026.10.4\r\n",
+            )
+        } else {
+            (
+                "cloudflared",
+                "#!/bin/sh\necho cloudflared version 2026.10.4\n",
+            )
+        };
+        let path = dir.path().join(name);
+        fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let (stages, client) = install(Some(path.to_string_lossy().into()), "http://127.0.0.1:1");
+        assert_eq!(stages, ["checking"]);
+        let client = client.unwrap();
+        assert_eq!(client["status"], "available");
+        assert_eq!(client["source"], "override");
+        assert_eq!(client["version"], PINNED);
+        assert_eq!(client["executablePath"], json!(path));
+    }
+
+    #[test]
+    fn relay_install_fails_on_an_unusable_override_like_node() {
+        let (stages, failure) = install(Some("missing-cloudflared".into()), "http://127.0.0.1:1");
+        assert_eq!(stages, ["checking"]);
+        assert_eq!(failure.unwrap_err().reason, "override_missing");
+    }
+
+    #[test]
+    fn relay_install_reports_node_stages_and_rejects_unpinned_bytes() {
+        let host =
+            releases("HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nfixture");
+        let (stages, failure) = install(None, &host);
+        assert_eq!(
+            stages,
+            ["checking", "waiting_for_lock", "downloading", "verifying"]
+        );
+        let failure = failure.unwrap_err();
+        assert_eq!(failure.reason, "invalid_checksum");
+        assert_eq!(
+            failure.message,
+            "Downloaded relay client checksum did not match the pinned release."
+        );
+    }
+
+    #[test]
+    fn relay_install_reports_a_failed_download_like_node() {
+        let host =
+            releases("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let (stages, failure) = install(None, &host);
+        assert_eq!(stages, ["checking", "waiting_for_lock", "downloading"]);
+        let failure = failure.unwrap_err();
+        assert_eq!(failure.reason, "download_failed");
+        assert_eq!(failure.message, "Could not download the relay client.");
     }
 }

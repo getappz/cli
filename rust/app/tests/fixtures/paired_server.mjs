@@ -153,41 +153,37 @@ export async function withServer(native, { scratch, settings }, run) {
   });
   const command = native ?? process.execPath;
   const prefix = native ? [] : [source];
-  const child = NodeChildProcess.spawn(
-    command,
-    [
-      ...prefix,
-      "serve",
-      "--host",
-      "127.0.0.1",
-      "--port",
-      String(port),
-      "--base-dir",
-      home,
-      "--no-browser",
-      "--dev-url",
-      "http://127.0.0.1:1",
-    ],
-    { cwd: root, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
-  );
-  const closed = NodeEvents.once(child, "close");
-  void closed.catch(() => {});
+  let child;
+  let closed;
   let logs = "";
-  for (const stream of [child.stdout, child.stderr]) {
-    stream.setEncoding("utf8").on("data", (chunk) => {
-      logs = (logs + chunk).slice(-4096);
-    });
-  }
-  const cli = (...args) =>
-    NodeChildProcess.execFileSync(command, [...prefix, ...args, "--base-dir", home], {
-      cwd: root,
-      env,
-      encoding: "utf8",
-      timeout: 60_000,
-      windowsHide: true,
-    });
-  try {
-    await waitFor(
+  const spawn = () => {
+    child = NodeChildProcess.spawn(
+      command,
+      [
+        ...prefix,
+        "serve",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        String(port),
+        "--base-dir",
+        home,
+        "--no-browser",
+        "--dev-url",
+        "http://127.0.0.1:1",
+      ],
+      { cwd: root, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
+    );
+    closed = NodeEvents.once(child, "close");
+    void closed.catch(() => {});
+    for (const stream of [child.stdout, child.stderr]) {
+      stream.setEncoding("utf8").on("data", (chunk) => {
+        logs = (logs + chunk).slice(-4096);
+      });
+    }
+  };
+  const ready = () =>
+    waitFor(
       async () => {
         NodeAssert.equal(child.exitCode, null, logs);
         const response = await fetch(origin + "/.well-known/t3/environment", {
@@ -198,13 +194,33 @@ export async function withServer(native, { scratch, settings }, run) {
       },
       () => "Server did not start\n" + logs,
     );
+  const stop = async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await closed.catch(() => {});
+  };
+  /** Ends the server as a crash would and starts it again over the same home. */
+  const restart = async () => {
+    await stop();
+    spawn();
+    await ready();
+  };
+  const cli = (...args) =>
+    NodeChildProcess.execFileSync(command, [...prefix, ...args, "--base-dir", home], {
+      cwd: root,
+      env,
+      encoding: "utf8",
+      timeout: 60_000,
+      windowsHide: true,
+    });
+  spawn();
+  try {
+    await ready();
     cli("project", "add", workspace);
-    await run({ origin, home, state, workspace, env, mcpFile, cli, logs: () => logs });
+    await run({ origin, home, state, workspace, env, mcpFile, cli, restart, logs: () => logs });
     if (native) {
       NodeAssert.equal(await NodeFSP.readFile(fallback, "utf8").catch(() => ""), "");
     }
   } finally {
-    if (child.exitCode === null && child.signalCode === null) child.kill();
-    await closed.catch(() => {});
+    await stop();
   }
 }

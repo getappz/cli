@@ -94,6 +94,7 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
                 return Err(format!("Thread {thread_id} has running delegated tasks. Wait for them or cancel them before archiving.").into());
             }
             archive(&mut next, &at);
+            control::cancel_unstarted(&tx, thread_id, &at)?;
             super::link_request::close_pending(&tx, thread_id, &at)?;
             "thread.archived"
         }
@@ -296,6 +297,7 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
             }
             if event == "thread.archived" {
                 archive(&mut chat, &at);
+                control::cancel_unstarted(&tx, &side, &at)?;
             } else {
                 chat["archivedAt"] = Value::Null;
                 chat["updatedAt"] = at.clone().into();

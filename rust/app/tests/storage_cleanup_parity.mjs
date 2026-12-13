@@ -506,7 +506,7 @@ async function removalRules(context, success) {
     });
   }
   {
-    // The Rust server takes no thread.delete yet, so both databases are marked alike.
+    // Marked directly rather than by thread.delete, so both databases are marked alike.
     using db = new NodeSqlite.DatabaseSync(NodePath.join(context.state, "statev2.sqlite"), {
       timeout: 5000,
     });

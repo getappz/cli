@@ -24,7 +24,8 @@ struct Restore<'a> {
     project: String,
     branch: String,
     authorized: &'a dyn Fn() -> bool,
-    setup: bool,
+    /// The run whose turn start this is, which runs any setup still owed.
+    setup: Option<&'a str>,
 }
 
 /// Turn start: the folder comes back and runs any setup it is still owed.
@@ -32,9 +33,10 @@ pub(super) fn restore(
     db: &Connection,
     dir: &Path,
     thread: &str,
+    run: &str,
     authorized: &dyn Fn() -> bool,
 ) -> Result<()> {
-    recreate(db, dir, thread, authorized, true)
+    recreate(db, dir, thread, authorized, Some(run))
 }
 
 /// Whether the thread's worktree, or possibly a piece of its task folder, needs putting back.
@@ -59,7 +61,7 @@ pub(super) fn checkout(
     if !missing(db, thread)? {
         return Ok(());
     }
-    recreate(db, dir, thread, authorized, false)
+    recreate(db, dir, thread, authorized, None)
 }
 
 /// The workspace lease of the thread's worktree, which cleanup removes it under. Not reentrant.
@@ -125,7 +127,7 @@ fn recreate(
     dir: &Path,
     thread: &str,
     authorized: &dyn Fn() -> bool,
-    setup: bool,
+    setup: Option<&str>,
 ) -> Result<()> {
     let Some(path) = worktree_of(db, thread)? else {
         return Ok(());
@@ -281,8 +283,10 @@ impl Restore<'_> {
         } else {
             self.finish_submodules(path)?;
         }
-        if self.setup && marker.exists() {
-            super::setup_script::rerun(self.db, self.dir, &self.project, self.thread, path)?;
+        if let Some(run) = self.setup
+            && marker.exists()
+        {
+            super::setup_script::rerun(self.db, self.dir, &self.project, self.thread, path, run)?;
             fs::remove_file(marker)?;
         }
         Ok(())
@@ -600,7 +604,7 @@ pub(crate) mod tests {
 
     impl Fixture {
         fn restore(&self) -> Result<()> {
-            restore(&self.db, &self.dir, "t", &|| true)
+            restore(&self.db, &self.dir, "t", "r", &|| true)
         }
     }
 
@@ -702,6 +706,21 @@ pub(crate) mod tests {
         assert!(failure.contains("Setup script exited with 3"), "{failure}");
         assert!(f.restore().is_err());
         f.db.execute("UPDATE projection_projects SET scripts_json='[]'", [])
+            .unwrap();
+        f.restore().unwrap();
+    }
+
+    #[test]
+    fn a_stopped_run_leaves_its_setup_owed() {
+        let f = fixture(Some("exit 0"));
+        f.db.execute_batch(
+            "CREATE TABLE orchestration_v2_projection_runs(run_id,status);
+             INSERT INTO orchestration_v2_projection_runs VALUES('r','interrupted');",
+        )
+        .unwrap();
+        let error = f.restore().unwrap_err().to_string();
+        assert!(error.contains("Could not recreate"), "{error}");
+        f.db.execute_batch("UPDATE orchestration_v2_projection_runs SET status='running';")
             .unwrap();
         f.restore().unwrap();
     }

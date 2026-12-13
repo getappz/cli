@@ -35,7 +35,7 @@ fn fenced(thread: &Value) -> bool {
 }
 
 /// One tool call in the linked environment as the thread's agent, under the thread's modes.
-fn ask(
+pub(super) fn ask(
     dir: &Path,
     thread: &Value,
     environment: &str,
@@ -58,7 +58,7 @@ fn ask(
 }
 
 /// Node's `inspectRemoteProject`: the one project there with this thread's repository.
-fn inspect(
+pub(super) fn inspect(
     dir: &Path,
     thread: &Value,
     repository: Option<&str>,
@@ -112,7 +112,7 @@ fn inspect(
 }
 
 /// The repository of the thread's project, which the project there must share.
-fn repository(db: &Connection, thread: &Value) -> Option<String> {
+pub(super) fn repository(db: &Connection, thread: &Value) -> Option<String> {
     let root: String = db
         .query_row(
             "SELECT workspace_root FROM projection_projects WHERE project_id=?1",

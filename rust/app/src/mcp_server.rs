@@ -33,6 +33,7 @@ mod requests;
 mod search;
 pub(crate) mod tool_search;
 mod threads;
+pub(crate) use threads::text_boundary;
 mod transfer;
 mod project;
 mod worktree;
@@ -529,6 +530,10 @@ pub(crate) fn may_receive_move(principal: &McpPrincipal) -> bool {
 pub(crate) const READ_ONLY_ATTACHMENT: &str =
     "This tool changes the environment, and this MCP client was approved for read-only access.";
 
+/// A moved thread's import is the largest call: 4 MiB of conversation, then its prompt, which
+/// escaping can take near 1 MiB. Node sets no limit here.
+const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
+
 /// `environment` is this server's descriptor.
 pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, environment: Value, request: Request) -> Response {
     let dir = authority.dir();
@@ -549,7 +554,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
     let exposure = tool_search::Mode::parse(
         request.headers().get("t3-tool-exposure").and_then(|h| h.to_str().ok()),
     );
-    let Ok(bytes) = to_bytes(request.into_body(), 4 * 1024 * 1024).await else {
+    let Ok(bytes) = to_bytes(request.into_body(), MAX_REQUEST_BYTES).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
     let Ok(msg) = serde_json::from_slice::<Value>(&bytes) else {
@@ -692,7 +697,13 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                         if !forward::FORWARDED.contains(&tool.as_str()) {
                             return Err("Linked environment routing is unavailable.".into());
                         }
-                        return forward::call(authority.dir(), &principal, &tool, &target, &args);
+                        let done = forward::call(authority.dir(), &principal, &tool, &target, &args)?;
+                        return if tool == "t3_thread_send" {
+                            let session = &principal.session_id;
+                            crate::provider_jobs::follow_up(authority.dir(), session, &target, &args, done)
+                        } else {
+                            Ok(done)
+                        };
                     }
                 }
                 // Naming this environment is the same as naming none.
@@ -1986,6 +1997,27 @@ mod workflow_tests {
         let response: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(response["result"]["structuredContent"]["run"]["status"], "cancelled", "{response}");
         assert_eq!(workflow_run_detail(dir.path(), "run").unwrap()["run"]["detail"], "superseded");
+    }
+
+    /// A moved thread's import carries 4 MiB of conversation and a 120,000-unit prompt on top,
+    /// which escaping can make six times as long.
+    #[tokio::test]
+    async fn a_full_thread_import_is_not_too_large() {
+        let (dir, _db) = state();
+        let body = json!({
+            "id": 1, "jsonrpc": "2.0", "method": "ping",
+            "params": {"messages": "a".repeat(4 * 1024 * 1024), "continuationPrompt": "\u{1}".repeat(120_000)}
+        });
+        let request = Request::builder()
+            .method(Method::POST)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let authority = Arc::new(
+            Authority::new(dir.path(), "test".into(), "http://127.0.0.1".into()).unwrap(),
+        );
+        let response = handle(authority, operator(), json!({}), request).await;
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     fn ids(value: &Value) -> Vec<&str> {

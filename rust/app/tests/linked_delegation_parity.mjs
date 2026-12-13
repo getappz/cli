@@ -250,6 +250,39 @@ async function cases(parent, peer) {
     }))(row(sent.taskId)),
   };
 
+  // A cancel of a finished task still stops its thread there, and leaves its result.
+  seen.cancelFinished = outcome(await agent.call("task_cancel", { taskId: started }));
+
+  // A follow-up still queued there shares the thread with the running one, so cancelling it
+  // cancels only its own run.
+  const send = async (message, extra) => {
+    const body = bodyOf(
+      await agent.call("t3_thread_send", {
+        environmentId: peer.environmentId,
+        threadId: row(started).remoteChild.threadId,
+        message,
+        clientRequestId: message,
+        ...extra,
+      }),
+    );
+    NodeAssert.ok(body.taskId, JSON.stringify(body));
+    return body.taskId;
+  };
+  const lastRuns = (id, expected) =>
+    waitFor(
+      () => runsThere(id).slice(-expected.length).join() === expected.join(),
+      () => "Expected " + expected.join() + ": " + JSON.stringify([row(id), runsThere(id)]),
+    );
+  const busy = await send("Hold the thread");
+  await running(busy);
+  const waiting = await send("Never runs", { mode: "queue" });
+  await lastRuns(waiting, ["running", "queued"]);
+  seen.cancelQueued = outcome(await agent.call("task_cancel", { taskId: waiting }));
+  await lastRuns(waiting, ["running", "cancelled"]);
+  seen.busy = outcome(await agent.call("task_status", { taskId: busy })).status;
+  await agent.call("task_cancel", { taskId: busy });
+  await lastRuns(busy, ["interrupted", "cancelled"]);
+
   // With the linked machine out of reach, a task ends here at once and is stopped there later.
   const held = taskId(await delegate({ task: "Hold", clientRequestId: "held" }));
   await running(held);
@@ -341,8 +374,8 @@ async function restartCases(parent, peer) {
   const ending = (id) => ({
     status: row(id).status,
     result: row(id).result?.split(" It could not")[0],
-    // Both wake the parent. While that turn runs Node still reads `claimed` and Rust already
-    // `delivered`, as for a task run here.
+    // Both wake the parent. Rust steers the wake into the turn this fixture has running, so it has
+    // landed there, where Node queues a turn for it and still reads `claimed`.
     delivery: row(id).completionDelivery?.state.replace(/^(claimed|delivered)$/, "woken"),
     stoppedThere: row(id).remoteChild.stoppedThere,
     there: runsThere(id),

@@ -436,8 +436,14 @@ fn dispatch_command(
     if let Some(hold) = hold {
         set_queue_held(&tx, thread_id, hold, &at)?;
     }
+    // A thread waiting to move, moving or moved starts nothing here: the run stays queued,
+    // where the worker's own fence holds it.
     if let Command::Start { run_id, .. } = command
         && !worker::is_load_gated()
+        && matches!(
+            organize::read_thread(&tx, thread_id)?["handoff"]["state"].as_str(),
+            None | Some("failed")
+        )
     {
         projection::status(&tx, run_id, "preparing", &at)?;
     }
@@ -1129,6 +1135,58 @@ mod tests {
         };
         assert_eq!(status("changed-run"), "interrupted");
         assert_eq!(status("other-run"), "running");
+    }
+
+    #[test]
+    fn send_now_starts_nothing_on_a_moving_or_moved_thread() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        crate::migrations::startup::standalone(&dir.join("statev2.sqlite"), |_| Ok(())).unwrap();
+        let _workers = worker::prepare(dir, None).unwrap();
+        let mut db = open(dir).unwrap();
+        let at = now();
+        let tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at,tracked_folders_json)
+            VALUES('project','Project',?1,'[]',?2,?2,'[]')", params![dir.to_str(), at]).unwrap();
+        let selection = json!({"instanceId":"codex","model":"gpt-5","options":[]});
+        for state in ["pending", "departing", "departed", "failed"] {
+            projection::create_thread(
+                &tx, state, "project", "Thread", &selection, "codex", "approval-required",
+                "default", "web", None, None, None, None, &at,
+            )
+            .unwrap();
+            let run = format!("{state}-run");
+            projection::create_run(
+                &tx, state, &run, &format!("{state}-message"), &selection, "codex", "queued",
+                false, None, &at,
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO native_provider_jobs(run_id,thread_id,project_id,selection,mode,prompt,state)
+                 VALUES(?1,?2,'project','{}','default','go','queued')",
+                params![run, state],
+            )
+            .unwrap();
+            tx.execute(
+                "UPDATE orchestration_v2_projection_threads
+                 SET payload_json=json_set(payload_json,'$.handoff',json_object('state',?1,'label','Laptop'))
+                 WHERE thread_id=?1",
+                [state],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+
+        for state in ["pending", "departing", "departed", "failed"] {
+            let run = format!("{state}-run");
+            let input = json!({"type":"queued-run.start","commandId":format!("start-{state}"),
+                "threadId":state,"runId":run});
+            dispatch(dir, &input, || true).unwrap();
+            let status: String = db
+                .query_row("SELECT status FROM orchestration_v2_projection_runs WHERE run_id=?1", [&run], |row| row.get(0))
+                .unwrap();
+            assert_eq!(status, if state == "failed" { "preparing" } else { "queued" }, "{state}");
+        }
     }
 
     #[test]

@@ -243,10 +243,21 @@ pub(crate) fn submit(
         if tool == "t3_thread_launch" && args["modelSelection"].is_null() && args["message"].is_string() {
             // Read usage before taking the write lock, then recheck settings and receipts in the transaction.
             let _ = prepare_submission(
-                &db, dir, tool, args, &principal.scopes, &principal.runtime_mode_ceiling, None, true,
+                &db, dir, tool, args, &principal.scopes, &principal.runtime_mode_ceiling, principal.plan_only, None, true,
             );
         }
-        restore_for_send(&mut db, dir, tool, args, &principal.scopes, &principal.runtime_mode_ceiling, None, &|| true)
+        // Node's `refuseAgentModePick`: such an option can skip the approvals the ceiling asks for.
+        let ceiling = principal.runtime_mode_ceiling.as_str();
+        if principal.peer_link && tool == "t3_thread_launch" && ceiling != "full-access"
+            && let Some(picked) = args["modelSelection"].as_object()
+        {
+            let provider = create_threads::snapshot(dir).into_iter()
+                .find(|p| Some(&p["instanceId"]) == picked.get("instanceId"))
+                .unwrap_or(Value::Null);
+            create_threads::agent_mode_pick(&provider, &args["modelSelection"]["options"], ceiling)
+                .map_err(|(code, message)| json!({"code":code,"message":message}).to_string())?;
+        }
+        restore_for_send(&mut db, dir, tool, args, &principal.scopes, &principal.runtime_mode_ceiling, principal.plan_only, None, &|| true)
             .map_err(|error| match error.downcast::<SendRefused>() {
                 Ok(refused) => json!({"code":"thread_not_sendable","message":refused.0}).to_string().into(),
                 Err(error) => error,
@@ -254,7 +265,7 @@ pub(crate) fn submit(
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut claimed = ClaimedAttachments::default();
         let mut workspace = setup_script::Launch::default();
-        let result=submit_tx(&tx,dir,tool,args,&principal.scopes,&principal.runtime_mode_ceiling,None,&mut claimed,Some(&mut workspace), Some(principal), &|| true)?;
+        let result=submit_tx(&tx,dir,tool,args,&principal.scopes,&principal.runtime_mode_ceiling,principal.plan_only,None,&mut claimed,Some(&mut workspace), Some(principal), &|| true)?;
         if tool == "t3_thread_launch"
             && let Some(thread) = result["threadId"].as_str()
             && let Some(origin) = crate::mcp_server::link_origin::caller(&tx, principal)?
@@ -593,7 +604,7 @@ pub(crate) fn project_submission(
         agent: None,
     };
     let scopes = ["orchestration:operate".into()];
-    match prepare_submission(tx, dir, tool, args, &scopes, "auto-accept-edits", Some(&browser), false)? {
+    match prepare_submission(tx, dir, tool, args, &scopes, "auto-accept-edits", false, Some(&browser), false)? {
         PreparedSubmission::Replay(result) => return Ok(result),
         PreparedSubmission::New(_) => (),
     }
@@ -602,7 +613,7 @@ pub(crate) fn project_submission(
             [args["projectId"].as_str()], |row| row.get(0))?;
         create_project_worktree(Path::new(&root), path, branch, base)?;
     }
-    submit_tx(tx, dir, tool, args, &scopes, "auto-accept-edits", Some(&browser),
+    submit_tx(tx, dir, tool, args, &scopes, "auto-accept-edits", false, Some(&browser),
         &mut ClaimedAttachments::default(), None, None, &|| true)
 }
 
@@ -883,7 +894,7 @@ fn submit_browser(
         || browser.scheduled.is_some()
         || browser.workflow_origin.is_some();
     if own_send && authorized() {
-        restore_for_send(&mut db, dir, tool, args, &scopes, ceiling, Some(browser), &authorized)?;
+        restore_for_send(&mut db, dir, tool, args, &scopes, ceiling, false, Some(browser), &authorized)?;
     }
     if !browser.attachments.is_empty() {
         if !authorized() {
@@ -891,7 +902,7 @@ fn submit_browser(
         }
         let mut prepare = || -> Result<PreparedSubmission> {
             let read = db.transaction_with_behavior(TransactionBehavior::Deferred)?;
-            let result = prepare_submission(&read, dir, tool, args, &scopes, ceiling, Some(browser), false)?;
+            let result = prepare_submission(&read, dir, tool, args, &scopes, ceiling, false, Some(browser), false)?;
             read.commit()?;
             Ok(result)
         };
@@ -920,7 +931,7 @@ fn submit_browser(
     }
     let mut workspace = setup_script::Launch::default();
     let result = submit_tx(
-        &tx, dir, tool, args, &scopes, ceiling, Some(browser), &mut claimed,
+        &tx, dir, tool, args, &scopes, ceiling, false, Some(browser), &mut claimed,
         Some(&mut workspace), None, &authorized,
     )?;
     tx.commit()?;
@@ -949,7 +960,7 @@ impl std::error::Error for SendRefused {}
 #[allow(clippy::too_many_arguments)]
 fn restore_for_send(
     db: &mut Connection, dir: &Path, tool: &str, args: &Value, scopes: &[String], ceiling: &str,
-    browser: Option<&BrowserIds>, authorized: &dyn Fn() -> bool,
+    plan_only: bool, browser: Option<&BrowserIds>, authorized: &dyn Fn() -> bool,
 ) -> Result<()> {
     let Some(thread) = args["threadId"].as_str().filter(|_| tool == "t3_thread_send") else {
         return Ok(());
@@ -960,7 +971,7 @@ fn restore_for_send(
         return Ok(());
     }
     let read = db.transaction_with_behavior(TransactionBehavior::Deferred)?;
-    let prepared = prepare_submission(&read, dir, tool, args, scopes, ceiling, browser, false)?;
+    let prepared = prepare_submission(&read, dir, tool, args, scopes, ceiling, plan_only, browser, false)?;
     read.commit()?;
     if let PreparedSubmission::New(plan) = prepared {
         worktree_restore::checkout(db, dir, &plan.thread, authorized).map_err(|error| {
@@ -988,6 +999,8 @@ struct SubmitPlan {
     prompt: Option<String>,
     active: bool,
     request_key: Option<String>,
+    /// A launch's interaction mode, resolved against the caller's.
+    interaction: &'static str,
 }
 
 enum PreparedSubmission {
@@ -997,7 +1010,7 @@ enum PreparedSubmission {
 
 fn prepare_submission(
     db: &Connection, dir: &Path, tool: &str, args: &Value, scopes: &[String], ceiling: &str,
-    browser: Option<&BrowserIds>, refresh_limits: bool,
+    plan_only: bool, browser: Option<&BrowserIds>, refresh_limits: bool,
 ) -> Result<PreparedSubmission> {
     if !scopes.iter().any(|s| s == "orchestration:operate") {
         return Err("Missing orchestration:operate permission".into());
@@ -1023,6 +1036,8 @@ fn prepare_submission(
                         | "runtimeMode"
                         | "interactionMode"
                         | "workspaceStrategy"
+                        // Kept only on a thread a link starts, as in Node.
+                        | "delegatedFrom"
                 ))
             || (!launch && matches!(k.as_str(), "threadId" | "mode" | "freshContext"));
         if !supported {
@@ -1046,9 +1061,15 @@ fn prepare_submission(
         launch_worktree::validate(&args["workspaceStrategy"])?;
     }
     let interaction = match args.get("interactionMode").filter(|value| !value.is_null()) {
+        None if plan_only => "plan",
         None => "default",
-        Some(value) => value.as_str().filter(|mode| matches!(*mode, "default" | "plan"))
-            .ok_or("Unknown interaction mode")?,
+        Some(value) => match value.as_str() {
+            Some("plan") => "plan",
+            Some("default") if !plan_only => "default",
+            Some("default") => return Err(json!({"code":"interaction_mode_escalation_denied",
+                "message":"Child interaction mode default is broader than parent mode plan."}).to_string().into()),
+            _ => return Err("Unknown interaction mode".into()),
+        },
     };
     let attachments = browser.map_or(&[][..], |browser| browser.attachments);
     let prompt = match args.get("message").filter(|v| !v.is_null()) {
@@ -1155,12 +1176,17 @@ fn prepare_submission(
         }
         let mode = match args["runtimeMode"].as_str() {
             Some(mode) => mode,
-            None => policy.default_mode(overrides["defaultRuntimeMode"].as_str()
-                .or(settings["defaultRuntimeMode"].as_str()).unwrap_or("full-access"))?,
+            // An omitted mode never exceeds the caller's: a broader default steps down to it.
+            None => {
+                let default = policy.default_mode(overrides["defaultRuntimeMode"].as_str()
+                    .or(settings["defaultRuntimeMode"].as_str()).unwrap_or("full-access"))?;
+                if rank(default)? > rank(ceiling)? { ceiling } else { default }
+            }
         };
         policy.check_mode(mode)?;
         if rank(mode)? > rank(ceiling)? {
-            return Err("Requested runtime mode exceeds the credential ceiling".into());
+            return Err(json!({"code":"runtime_mode_escalation_denied",
+                "message":format!("Child runtime mode {mode} is broader than parent mode {ceiling}.")}).to_string().into());
         }
         let tid = browser.and_then(|b|b.thread).map(str::to_owned).unwrap_or_else(id);
         if db.query_row("SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id=?1)",
@@ -1179,10 +1205,16 @@ fn prepare_submission(
         }
         (tid, target.to_owned(), Some(title.to_owned()), sel, mode.to_owned(), provider.driver())
     } else {
-        let (project,raw,mode):(String,String,String)=db.query_row("SELECT t.project_id,t.payload_json,t.runtime_mode FROM orchestration_v2_projection_threads t JOIN projection_projects p ON p.project_id=t.project_id WHERE t.thread_id=?1 AND t.deleted_at IS NULL AND t.archived_at IS NULL AND p.deleted_at IS NULL AND p.archived_at IS NULL",[target],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        let (project,raw,mode,thread_interaction):(String,String,String,String)=db.query_row("SELECT t.project_id,t.payload_json,t.runtime_mode,t.interaction_mode FROM orchestration_v2_projection_threads t JOIN projection_projects p ON p.project_id=t.project_id WHERE t.thread_id=?1 AND t.deleted_at IS NULL AND t.archived_at IS NULL AND p.deleted_at IS NULL AND p.archived_at IS NULL",[target],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
         policy.check_mode(&mode)?;
-        if rank(&mode)? > rank(ceiling)? {
-            return Err("Thread mode exceeds the credential ceiling".into());
+        let above = if rank(&mode)? > rank(ceiling)? {
+            Some("runtime_mode_escalation_denied")
+        } else {
+            (plan_only && thread_interaction != "plan").then_some("interaction_mode_escalation_denied")
+        };
+        if let Some(code) = above {
+            let limit = if plan_only { "plan" } else { "default" };
+            return Err(json!({"code":code,"message":format!("Thread \"{target}\" runs in {mode}/{thread_interaction}, above this caller's {ceiling}/{limit} limit. For linked calls, this limit is also capped by the link's approved access. This call does not create an approval request. Have the user act directly in the target thread through an authorized client.")}).to_string().into());
         }
         let payload: Value = serde_json::from_str(&raw)?;
         // One copy stays live: a thread moving or moved takes no turns here.
@@ -1232,7 +1264,7 @@ fn prepare_submission(
     }
     Ok(PreparedSubmission::New(SubmitPlan {
         thread, project, title, selection, mode, provider, prompt: prompt.map(str::to_owned),
-        active, request_key,
+        active, request_key, interaction,
     }))
 }
 
@@ -1363,15 +1395,15 @@ fn records(context: Option<&Value>) -> &[Value] {
 
 fn submit_tx(
     tx: &Transaction, dir: &Path, tool: &str, args: &Value, scopes: &[String], ceiling: &str,
-    browser: Option<&BrowserIds>, claimed: &mut ClaimedAttachments,
+    plan_only: bool, browser: Option<&BrowserIds>, claimed: &mut ClaimedAttachments,
     mut workspace: Option<&mut setup_script::Launch>, principal: Option<&McpPrincipal>,
     authorized: &dyn Fn() -> bool,
 ) -> Result<Value> {
-    let plan = match prepare_submission(tx, dir, tool, args, scopes, ceiling, browser, false)? {
+    let plan = match prepare_submission(tx, dir, tool, args, scopes, ceiling, plan_only, browser, false)? {
         PreparedSubmission::Replay(result) => return Ok(result),
         PreparedSubmission::New(plan) => plan,
     };
-    let SubmitPlan { thread: tid, project, title, selection, mode, provider, prompt, active, request_key } = plan;
+    let SubmitPlan { thread: tid, project, title, selection, mode, provider, prompt, active, request_key, interaction } = plan;
     let at = now();
     let mut setup = None;
     if let Some(title) = &title {
@@ -1392,7 +1424,7 @@ fn submit_tx(
         if existing.is_none() && strategy["type"] == "worktree" {
             let launch = workspace.as_deref_mut().ok_or("Missing project launch worktree")?;
             let asked = launch_worktree::asked(
-                tx, dir, principal, browser, &mode, args["interactionMode"].as_str().unwrap_or("default"),
+                tx, dir, principal, browser, &mode, interaction,
             )?;
             launch.tracked = Some(tid.clone());
             launch.checkout = Some(launch_worktree::Checkout::create(
@@ -1434,7 +1466,6 @@ fn submit_tx(
         if let Some(path) = worktree.filter(|_| ceiling == "full-access") {
             setup = setup_script::plan(tx, dir, &project, &tid, path, observed)?;
         }
-        let interaction = args["interactionMode"].as_str().unwrap_or("default");
         projection::create_thread(tx, &tid, &project, title, &selection, provider, &mode,
             interaction,
             browser.map_or("mcp", |b| b.source),

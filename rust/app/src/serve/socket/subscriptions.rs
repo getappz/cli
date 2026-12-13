@@ -247,7 +247,11 @@ impl Subscriptions {
                     after_sequence,
                 }
             }
-            Some("pullRequests.subscribeRefreshes" | "pullRequests.subscribeLinkedThreadRefreshes") => Kind::Idle,
+            Some(
+                "pullRequests.subscribeRefreshes"
+                | "pullRequests.subscribeLinkedThreadRefreshes"
+                | "orchestration.subscribePromptSuggestion",
+            ) => Kind::Idle,
             _ => Kind::Runs { changes },
         };
         let thread_encoding = thread_detail::Encoding {

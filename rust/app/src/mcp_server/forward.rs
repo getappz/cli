@@ -20,6 +20,7 @@ pub(crate) const FORWARDED: &[&str] = &[
     "t3_thread_launch",
     "t3_thread_send",
     "t3_thread_interrupt",
+    "orchestrator_capabilities",
 ];
 const RUNTIME_MODES: [&str; 4] = [
     "approval-required",

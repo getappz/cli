@@ -166,6 +166,22 @@ async function cases(parent, peer) {
   const { row, runsThere, woken, outcome, delegate, taskId, running, ended, recorded } =
     await linkPeer(parent, peer, there);
 
+  // The linked environment lists its own providers, and a driver there is picked from that list.
+  const listed = bodyOf(
+    await agent.call("orchestrator_capabilities", { environmentId: peer.environmentId }),
+  );
+  seen.capabilities = (listed.providers ?? [])
+    .filter((provider) => provider.driverKind === "codex")
+    .map(({ providerInstanceId, canRunChildTask }) => ({ providerInstanceId, canRunChildTask }));
+  seen.byDriver = outcome(
+    await delegate({
+      task: "Report back [answer]",
+      target: { environmentId: peer.environmentId, driverKind: "codex" },
+      mode: "wait",
+      timeoutMs: 45_000,
+      clientRequestId: "by-driver",
+    }),
+  );
   seen.worktree = outcome(await delegate({ task: "x", isolation: "worktree" }));
   seen.unlinked = outcome(
     await agent.call("delegate_task", { task: "x", target: { environmentId: "elsewhere" } }),
@@ -365,6 +381,8 @@ await withServer(peerBinary, { scratch, settings }, async (server) => {
         outcomes.set(name, seen);
         if (selected || process.env.DUMP) console.log("SEEN " + JSON.stringify(seen));
         NodeAssert.equal(seen.waited.summary, "the report");
+        NodeAssert.ok(seen.capabilities.length > 0, "No providers listed for the linked machine");
+        NodeAssert.equal(seen.byDriver.summary, "the report");
         NodeAssert.equal(seen.later.status, "completed");
         NodeAssert.equal(seen.followed.delivery, "started");
         NodeAssert.equal(seen.cancelled.status, "cancelled");

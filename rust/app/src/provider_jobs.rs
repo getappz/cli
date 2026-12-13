@@ -26,6 +26,8 @@ mod checkpoint;
 pub(crate) mod checkpoint_diff;
 mod citations;
 mod context;
+mod capabilities;
+pub(crate) use capabilities::orchestrator_capabilities;
 mod create_threads;
 mod delegation;
 pub(crate) use create_threads::create_threads;

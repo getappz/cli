@@ -60,28 +60,38 @@ async function cases({ db, server }) {
       id: project.id,
       deleted: project.deletedAt != null,
     }));
+  // Setup that failed alike on both servers would leave the delete nothing to clean up.
+  const succeeds = async (answered, expected = "ok") => {
+    const value = await answered;
+    NodeAssert.deepEqual(value, expected);
+    return value;
+  };
   const other = NodePath.join(home, "other");
   const tree = NodePath.join(home, "trees", "other", "three");
   await NodeFSP.mkdir(other);
   git(other, "init", "-q", "-b", "main");
   git(other, "commit", "-q", "--allow-empty", "-m", "base");
   git(other, "worktree", "add", "-q", "-b", "three", tree);
-  seen.create = await answer("projects.mutate", {
-    type: "project.create",
-    commandId: "create-other",
-    projectId: "other",
-    title: "Other",
-    workspaceRoot: other,
-  });
+  seen.create = await succeeds(
+    answer("projects.mutate", {
+      type: "project.create",
+      commandId: "create-other",
+      projectId: "other",
+      title: "Other",
+      workspaceRoot: other,
+    }),
+  );
   seen.duplicate = await mutate("project.create", "create-again", {
     projectId: "again",
     title: "Again",
     workspaceRoot: other,
   });
   // Set once the project exists: a server drops the overrides of unknown projects as it starts.
-  seen.override = await answer("server.updateSettings", {
-    patch: { projectSettingsOverrides: { other: { enableAgentBrowserAccess: false } } },
-  });
+  seen.override = await succeeds(
+    answer("server.updateSettings", {
+      patch: { projectSettingsOverrides: { other: { enableAgentBrowserAccess: false } } },
+    }),
+  );
   const { project_id: firstProject } = db
     .prepare("SELECT project_id FROM projection_projects WHERE project_id<>'other'")
     .get();
@@ -155,37 +165,45 @@ async function cases({ db, server }) {
         bytes: Buffer.from("abc"),
       }),
     ];
-    seen[thread + " attached"] = await command("message.dispatch", "files-" + thread, {
-      threadId: thread,
-      messageId: "files-" + thread,
-      text: "Go [answer]",
-      attachments,
-      createdBy: "user",
-      creationSource: "web",
-      dispatchMode: { type: "start_immediately" },
-    });
+    seen[thread + " attached"] = await succeeds(
+      command("message.dispatch", "files-" + thread, {
+        threadId: thread,
+        messageId: "files-" + thread,
+        text: "Go [answer]",
+        attachments,
+        createdBy: "user",
+        creationSource: "web",
+        dispatchMode: { type: "start_immediately" },
+      }),
+    );
     await settled(thread);
-    seen[thread + " tab"] = await answer("preview.open", { threadId: thread });
+    seen[thread + " tab"] = await succeeds(answer("preview.open", { threadId: thread }));
   }
   // A fork shows its source's files, and goes with it.
-  seen.fork = await command("thread.fork", "fork-one", {
-    sourceThreadId: "one",
-    targetThreadId: "one-side",
-    sideChat: true,
-    sourcePoint: { type: "latest_stable" },
-    createdBy: "user",
-    creationSource: "web",
-  });
+  seen.fork = await succeeds(
+    command("thread.fork", "fork-one", {
+      sourceThreadId: "one",
+      targetThreadId: "one-side",
+      sideChat: true,
+      sourcePoint: { type: "latest_stable" },
+      createdBy: "user",
+      creationSource: "web",
+    }),
+  );
   const terminals = { one: other, two: other, three: tree };
   for (const [threadId, cwd] of Object.entries(terminals)) {
-    seen["terminal " + threadId] = await answer("terminal.open", {
-      threadId,
-      terminalId: "term-1",
-      cwd,
-    });
+    // A shell that failed to start still opens, in the error state.
+    seen["terminal " + threadId] = await succeeds(
+      answer(
+        "terminal.open",
+        { threadId, terminalId: "term-1", cwd },
+        (snapshot) => snapshot.status,
+      ),
+      "running",
+    );
   }
   // Archived threads are the project's too.
-  seen.archive = await command("thread.archive", "archive-two", { threadId: "two" });
+  seen.archive = await succeeds(command("thread.archive", "archive-two", { threadId: "two" }));
 
   const storedFiles = async () => {
     const names = await NodeFSP.readdir(NodePath.join(server.state, "attachments"));

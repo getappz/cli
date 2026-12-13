@@ -1,5 +1,6 @@
 // Paired Node/Rust cases for the sending side of a thread move: `threadHandoff.options` and the
-// MCP `t3_thread_handoff` request card, against one linked Node environment. Needs git and rustc.
+// MCP `t3_thread_handoff` request card, against one linked environment: Node, or the Rust binary
+// with PEER=rust. Needs git and rustc.
 //
 //   node rust/app/tests/handoff_send_parity.mjs <Rust binary> [node|rust]
 import * as NodeAssert from "node:assert/strict";
@@ -188,7 +189,8 @@ async function cases({ agent, state, ui, endTurn }, peer, name) {
   return seen;
 }
 
-await withServer(undefined, { scratch, settings }, async (server) => {
+const peerBinary = process.env.PEER === "rust" ? NodePath.resolve(binary) : undefined;
+await withServer(peerBinary, { scratch, settings }, async (server) => {
   const descriptor = await (await fetch(server.origin + "/.well-known/t3/environment")).json();
   using db = new NodeSqlite.DatabaseSync(NodePath.join(server.state, "statev2.sqlite"), {
     readOnly: true,

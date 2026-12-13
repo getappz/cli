@@ -4,6 +4,7 @@ use super::*;
 use crate::mcp_server::forward::decode;
 use crate::serve::auth::McpPrincipal;
 
+pub(super) mod arrival;
 pub(crate) mod departure;
 
 type Failure = (&'static str, String);

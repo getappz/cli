@@ -68,7 +68,7 @@ fn step(cwd: &Path, index: Option<&Path>, args: &[&str]) -> std::result::Result<
     Ok(String::from_utf8_lossy(&done.stdout).trim().to_owned())
 }
 
-fn require_portable(cwd: &Path, tree: &str) -> std::result::Result<(), String> {
+pub(super) fn require_portable(cwd: &Path, tree: &str) -> std::result::Result<(), String> {
     if step(
         cwd,
         None,
@@ -763,6 +763,65 @@ mod tests {
         assert_eq!(git(dir, &["status", "--porcelain"]), before);
         assert_eq!(git(dir, &["for-each-ref", "refs/t3code"]), "");
         assert!(!dir.join(".git/t3-handoff-index-abc").exists());
+    }
+
+    #[test]
+    fn a_moved_checkout_arrives_with_its_uncommitted_work_and_leaves_nothing_on_failure() {
+        use super::super::arrival::{Bundle, apply};
+        let tmp = checkout();
+        let source = tmp.path();
+        let remote = tempfile::tempdir().unwrap();
+        git(remote.path(), &["init", "--quiet", "--bare"]);
+        git(source, &["remote", "add", "origin", &remote.path().to_string_lossy()]);
+        git(source, &["push", "--quiet", "origin", "work"]);
+        // The other machine has what `origin` has, and nothing else.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let target = elsewhere.path().join("repo");
+        git(elsewhere.path(), &["clone", "--quiet", &remote.path().to_string_lossy(), "repo"]);
+        git(&target, &["config", "core.autocrlf", "false"]);
+        git(&target, &["checkout", "--quiet", "-b", "other"]);
+        fs::write(source.join("committed"), "unpushed").unwrap();
+        git(source, &["add", "committed"]);
+        git(source, &["commit", "--quiet", "-m", "unpushed"]);
+        fs::write(source.join("note"), "unfinished").unwrap();
+        let packed = pack(source, "abc").unwrap().unwrap();
+        let file = elsewhere.path().join("work.bundle");
+        fs::write(&file, &packed.bundle).unwrap();
+        let worktrees = elsewhere.path().join("worktrees");
+        let bundle = |snapshot| Bundle {
+            attachment: "",
+            branch: Some("work"),
+            tip: &packed.tip,
+            snapshot,
+        };
+        let heads = || git(&target, &["for-each-ref", "--format=%(refname) %(objectname)"]);
+        let before = heads();
+
+        let refused = apply(&target, &worktrees, "abc", &file, &bundle(packed.tip.as_str()));
+        assert_eq!(
+            refused.err().unwrap(),
+            "The bundle does not hold the snapshot it was sent with."
+        );
+        assert_eq!(heads(), before);
+
+        // Not kept: the checkout and the branch move are taken back.
+        let applied = apply(&target, &worktrees, "abc", &file, &bundle(&packed.snapshot)).unwrap();
+        let checkout = PathBuf::from(&applied.worktree);
+        assert_eq!(applied.branch.as_deref(), Some("work"));
+        assert_eq!(fs::read_to_string(checkout.join("note")).unwrap(), "unfinished");
+        drop(applied);
+        assert!(!checkout.exists());
+        assert_eq!(heads(), before);
+
+        let applied = apply(&target, &worktrees, "abc", &file, &bundle(&packed.snapshot)).unwrap();
+        applied.keep();
+        assert_eq!(checkout, worktrees.join("repo").join("work"));
+        assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), packed.tip);
+        assert_eq!(git(&checkout, &["status", "--porcelain"]), "?? note");
+        assert_eq!(
+            fs::read_to_string(checkout.join("committed")).unwrap(),
+            "unpushed"
+        );
     }
 
     #[test]

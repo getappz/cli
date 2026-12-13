@@ -56,8 +56,10 @@ $env:T3CODE_TAURI_RUST_SERVER = (Resolve-Path rust/app/target/debug/t3.exe).Path
 
 The standalone Rust server listens on loopback and uses the existing T3 home
 (`T3CODE_HOME` if set, or `%USERPROFILE%\.t3`). Quit the previous T3 Code app
-before opening this app on the same home. Put the web client in a `client`
-directory beside `t3.exe` when running it manually.
+before opening this app on the same home. If a standalone Rust server, such as
+`appz-code serve`, already owns the home, the app connects to it and leaves it
+running on quit; the built-in Preview is not wired into that server. Put the web
+client in a `client` directory beside `t3.exe` when running it manually.
 
 Project actions marked **Run on settle** run in the thread's worktree through
 the standalone Rust server. The scripts use a non-interactive shell and write

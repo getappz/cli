@@ -13,6 +13,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Manager};
+#[cfg(windows)]
+use tauri_plugin_dialog::DialogExt;
 
 const BOOTSTRAP_WINDOW_MS: u128 = 12 * 60 * 60 * 1000;
 const READINESS_TIMEOUT: Duration = Duration::from_secs(120);
@@ -456,6 +458,20 @@ fn home_owned_message(runtime: &std::path::Path) -> String {
     }
 }
 
+/// The server already running on this home, if Studio can use it as its own.
+#[cfg(windows)]
+fn running_server(userdata: &std::path::Path) -> Option<(u16, String)> {
+    let ready: Value =
+        serde_json::from_slice(&std::fs::read(userdata.join("server-runtime.json")).ok()?).ok()?;
+    let port = native_port(&ready, u32::try_from(ready["pid"].as_u64()?).ok()?)?;
+    let (status, body) = http_request(port, "GET", "/.well-known/t3/environment", None, None)?;
+    let descriptor: Value = serde_json::from_str(&body).ok()?;
+    let id = descriptor["environmentId"].as_str()?;
+    let home_id = std::fs::read_to_string(userdata.join("environment-id")).ok()?;
+    (status == 200 && descriptor["orchestrationProtocolVersion"] == 2 && id == home_id.trim())
+        .then(|| (port, id.to_owned()))
+}
+
 #[cfg(windows)]
 fn native_port(ready: &Value, pid: u32) -> Option<u16> {
     let port = u16::try_from(ready["port"].as_u64()?).ok()?;
@@ -506,12 +522,12 @@ fn start_native(
     };
     let mut child = spawn()?;
 
-    let mut initialize = || -> Result<ServerRuntime, Box<dyn std::error::Error>> {
+    let mut initialize = || -> Result<(ServerRuntime, bool), Box<dyn std::error::Error>> {
         let path = home.join("userdata/server-runtime.json");
         // A quitting app's server holds the lock until it exits; wait for it like Node does.
         let release = Instant::now() + HOME_OWNERSHIP_RELEASE_GRACE;
         let deadline = Instant::now() + READINESS_TIMEOUT;
-        let (port, environment_id) = loop {
+        let (port, environment_id, attached) = loop {
             if child.try_wait()?.is_some() {
                 let owned = std::fs::read_to_string(home.join("tauri-server.err"))
                     .is_ok_and(|err| err.contains("already owns"));
@@ -519,7 +535,11 @@ fn start_native(
                     return Err("The standalone Rust server exited during startup".into());
                 }
                 if Instant::now() >= release {
-                    return Err(home_owned_message(&path).into());
+                    // Not a quitting app's server, so use it rather than start a second one.
+                    match running_server(&home.join("userdata")) {
+                        Some((port, id)) => break (port, id, true),
+                        None => return Err(home_owned_message(&path).into()),
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(250));
                 child = spawn()?;
@@ -534,7 +554,7 @@ fn start_native(
                 && let Ok(descriptor) = serde_json::from_str::<Value>(&body)
                 && let Some(id) = descriptor["environmentId"].as_str()
             {
-                break (port, id.to_owned());
+                break (port, id.to_owned(), false);
             }
             if Instant::now() >= deadline {
                 return Err("Timed out waiting for the standalone Rust server".into());
@@ -558,7 +578,7 @@ fn start_native(
         if !output.status.success() || token.is_empty() || token.chars().any(char::is_whitespace) {
             return Err("The standalone Rust server could not issue a desktop session".into());
         }
-        Ok(ServerRuntime {
+        let runtime = ServerRuntime {
             port,
             http_base_url: format!("http://127.0.0.1:{port}/"),
             ws_base_url: format!("ws://127.0.0.1:{port}"),
@@ -567,10 +587,22 @@ fn start_native(
             preview_relay: false,
             native_rust: true,
             environment_id: Some(environment_id),
-        })
+        };
+        Ok((runtime, attached))
     };
     match initialize() {
-        Ok(runtime) => {
+        // Someone else's server: keep no child, so quitting Studio leaves it running.
+        Ok((runtime, true)) => {
+            sidecar_debug(
+                home,
+                &format!("attached to the running server port={}", runtime.port),
+            );
+            if let Ok(mut guard) = app.state::<DesktopState>().server.lock() {
+                *guard = Some(runtime.clone());
+            }
+            Ok(runtime)
+        }
+        Ok((runtime, false)) => {
             sidecar_debug(
                 home,
                 &format!("standalone Rust server ready port={}", runtime.port),
@@ -609,6 +641,11 @@ pub fn start_blocking(app: &AppHandle, home: &PathBuf) -> Option<ServerRuntime> 
                     home,
                     &format!("standalone Rust server startup failed: {error}"),
                 );
+                // Otherwise the window only reports that it has no local bearer token.
+                app.dialog()
+                    .message(error.to_string())
+                    .title("Appz Studio could not start its server")
+                    .show(|_| {});
                 None
             }
         };
@@ -759,5 +796,50 @@ mod tests {
         let mut other = ready;
         other["origin"] = json!("http://localhost:43210");
         assert_eq!(native_port(&other, 41), None);
+    }
+
+    /// A userdata directory recording a server that answers with `served` as its environment.
+    fn recorded_server(name: &str, served: &str, native: bool) -> (PathBuf, u16) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = json!({"environmentId": served, "orchestrationProtocolVersion": 2}).to_string();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let _ = stream.read(&mut [0; 1024]);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let dir = env::temp_dir().join(format!("studio-attach-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("environment-id"), "env-1\n").unwrap();
+        let ready = json!({"pid":41,"host":"127.0.0.1","port":port,
+            "origin":format!("http://127.0.0.1:{port}"),"nativeLocalPairing":native});
+        std::fs::write(dir.join("server-runtime.json"), ready.to_string()).unwrap();
+        (dir, port)
+    }
+
+    #[test]
+    fn attaches_to_the_running_server_of_this_home() {
+        let (dir, port) = recorded_server("same", "env-1", true);
+        assert_eq!(running_server(&dir), Some((port, "env-1".to_owned())));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn does_not_attach_to_a_server_of_another_home() {
+        let (dir, _) = recorded_server("other", "env-2", true);
+        assert_eq!(running_server(&dir), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn does_not_attach_to_a_server_that_cannot_pair_locally() {
+        let (dir, _) = recorded_server("node", "env-1", false);
+        assert_eq!(running_server(&dir), None);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

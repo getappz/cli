@@ -12,6 +12,67 @@ pub(super) struct Subagents {
     working: HashSet<String>,
     /// Pending model lookups: request id to child, and whether it is the `thread/resume` retry.
     lookups: HashMap<u64, (String, bool, Instant)>,
+    selections: HashMap<String, Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn child_selection_before_registration_survives_a_late_lookup() {
+        let mut children = Subagents::default();
+        let mut events = Vec::new();
+        let mut emit = |event: &Event| {
+            if let Event::Subagent(value) = event {
+                events.push(value.clone());
+            }
+            Ok(())
+        };
+        children
+            .notification(
+                "thread/settings/updated",
+                &json!({"threadId":"child",
+            "threadSettings":{"model":"first","effort":"high","serviceTier":"fast"}}),
+                &mut emit,
+            )
+            .unwrap();
+        children
+            .notification(
+                "model/rerouted",
+                &json!({"threadId":"child","toModel":"latest"}),
+                &mut emit,
+            )
+            .unwrap();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.arg("--help");
+        let mut server = AppServer::spawn(command).unwrap();
+        children
+            .spawn(
+                &mut server,
+                "child",
+                json!({"type":"spawn","thread":"child","model":"stale"}),
+                &mut emit,
+            )
+            .unwrap();
+        children.lookups.insert(42, ("child".into(), false, Instant::now() + Duration::from_secs(5)));
+        assert!(
+            children
+                .response(
+                    &mut server,
+                    &json!({"id":42,"result":{"thread":{"id":"child","model":"stale"}}}),
+                    &mut emit
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            events,
+            vec![
+                json!({"type":"spawn","thread":"child","model":"latest","effort":"high","tier":"fast"})
+            ]
+        );
+        assert!(children.lookups.is_empty());
+    }
 }
 
 fn event(value: Value, emit: &mut impl FnMut(&Event) -> Result<(), String>) -> Result<(), String> {
@@ -28,13 +89,18 @@ impl Subagents {
         &mut self,
         server: &mut AppServer,
         child: &str,
-        spawn: Value,
+        mut spawn: Value,
         emit: &mut impl FnMut(&Event) -> Result<(), String>,
     ) -> Result<(), String> {
         if !self.children.insert(child.to_owned()) {
             return Ok(());
         }
         self.working.insert(child.to_owned());
+        if let Some(selection) = self.selections.get(child) {
+            for field in ["model", "effort", "tier"] {
+                spawn[field] = selection[field].clone();
+            }
+        }
         let known = spawn["model"].is_string();
         event(spawn, emit)?;
         // Multi-agent v2 does not say which model the child runs.
@@ -60,6 +126,10 @@ impl Subagents {
         else {
             return Ok(false);
         };
+        // Notifications are newer than the snapshot returned by a model lookup.
+        if self.selections.contains_key(&child) {
+            return Ok(true);
+        }
         let result = &frame["result"];
         let thread = &result["thread"];
         let source = if resumed { result } else { thread };
@@ -159,30 +229,38 @@ impl Subagents {
         };
         let known = self.children.contains(thread);
         match method {
-            "thread/settings/updated" if known => {
+            "thread/settings/updated" => {
                 let settings = &params["threadSettings"];
                 if let Some(model) = settings["model"]
                     .as_str()
                     .map(str::trim)
                     .filter(|model| !model.is_empty())
                 {
-                    event(
-                        json!({"type":"model","thread":thread,"model":model,
-                        "effort":settings["effort"],"tier":settings["serviceTier"]}),
-                        emit,
-                    )?;
+                    let selection = json!({"type":"model","thread":thread,"model":model,
+                        "effort":settings["effort"],"tier":settings["serviceTier"]});
+                    self.selections.insert(thread.to_owned(), selection.clone());
+                    if known {
+                        event(selection, emit)?;
+                    }
                 }
             }
-            "model/rerouted" if known => {
+            "model/rerouted" => {
                 if let Some(model) = params["toModel"]
                     .as_str()
                     .map(str::trim)
                     .filter(|model| !model.is_empty())
                 {
-                    event(
-                        json!({"type":"model","thread":thread,"model":model,"preserveOptions":true}),
-                        emit,
-                    )?;
+                    let selection = self
+                        .selections
+                        .entry(thread.to_owned())
+                        .or_insert_with(|| json!({"type":"model","thread":thread}));
+                    selection["model"] = model.into();
+                    if known {
+                        event(
+                            json!({"type":"model","thread":thread,"model":model,"preserveOptions":true}),
+                            emit,
+                        )?;
+                    }
                 }
             }
             "turn/started" => {

@@ -100,7 +100,8 @@ impl Client {
                             let _ = request.reply.send(Err("No dialog is pending.".into()));
                             continue;
                         }
-                        if request.method == "Fetch.continueWithAuth" && (request.params["requestId"] != state.borrow().1["requestId"] || request.auth_challenge_id.as_ref() != state.borrow().1.get("authChallengeId")) {
+                        if (request.method == "Page.handleJavaScriptDialog" && state.borrow().1["type"] == "auth")
+                            || (request.method == "Fetch.continueWithAuth" && (request.params["requestId"] != state.borrow().1["requestId"] || request.auth_challenge_id.as_ref() != state.borrow().1.get("authChallengeId"))) {
                             let _ = request.reply.send(Err("The browser dialog has changed. Read its current status before responding.".into()));
                             continue;
                         }
@@ -478,6 +479,17 @@ mod tests {
         tokio::time::timeout(BUDGET, client.wait_for_dialog())
             .await
             .unwrap();
+        assert_eq!(client.dialog().1["type"], "auth");
+        let stale_reply = tokio::time::timeout(
+            BUDGET,
+            client.command("Page.handleJavaScriptDialog", json!({"accept":true})),
+        )
+        .await
+        .expect("a stale JavaScript reply must not reach the auth challenge");
+        assert_eq!(
+            stale_reply.unwrap_err().to_string(),
+            "The browser dialog has changed. Read its current status before responding."
+        );
         assert_eq!(client.dialog().1["type"], "auth");
         open.send(()).unwrap();
         tokio::time::timeout(

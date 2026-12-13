@@ -27,6 +27,7 @@ pub(crate) mod attachments;
 pub(crate) mod auth;
 pub(crate) mod acp_registry;
 mod agent_sessions;
+pub(crate) use agent_sessions::repository_identity;
 mod activity;
 pub(crate) mod html_preview_theme;
 mod connect_activity;
@@ -1477,6 +1478,7 @@ async fn run(config: Config) -> Result<()> {
         () = connect_activity::run(&dir, &id) => Ok(()),
         () = storage_cleanup::run(dir.clone()), if local_pairing => Ok(()),
         () = crate::provider_jobs::pull_request_sync::run(dir.clone()), if local_execution => Ok(()),
+        () = crate::provider_jobs::thread_handoff::departure::run(dir.clone()), if local_execution => Ok(()),
         () = async {
             match crate::legacy_history::import_pending_transcripts(&dir).await {
                 Ok(0) => {}

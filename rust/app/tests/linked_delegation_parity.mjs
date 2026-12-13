@@ -151,7 +151,8 @@ async function cases({ agent, db, ui }, peer) {
     () => "The parent was not woken: " + JSON.stringify(row(sent.taskId)),
   );
   seen.followed = {
-    delivery: sent.delivery,
+    // The thread there starts or queues the message by how far its last turn got; both count.
+    delivery: ["started", "queued"].includes(sent.delivery),
     ...outcome(await agent.call("task_status", { taskId: sent.taskId })),
     childThreadId: undefined,
     replayed: (await followUp()).taskId === sent.taskId,

@@ -1,6 +1,6 @@
 mod discovery;
-pub(in crate::serve) use discovery::{host_settings, tanstack_source_enabled};
 pub(super) use discovery::{SourceControlDiscovery, capture};
+pub(in crate::serve) use discovery::{host_settings, tanstack_source_enabled};
 
 use super::{keybindings::parse_lenient_json, rpc_config::effective_saved_settings, usage};
 use serde_json::{Value, json};

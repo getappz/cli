@@ -227,10 +227,13 @@ pub(super) fn github_token(dir: &Path, host: &str) -> Result<String, Value> {
             }
         }
     }
-    let env_keys: &[&str] = if host == "github.com" {
+    // As in Node, the enterprise token goes to GH_HOST only, so a remote URL cannot draw it out.
+    let env_keys: &[&str] = if host == "github.com" || host.ends_with(".ghe.com") {
         &["GH_TOKEN", "GITHUB_TOKEN"]
-    } else {
+    } else if std::env::var("GH_HOST").is_ok_and(|named| named.trim().eq_ignore_ascii_case(host)) {
         &["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]
+    } else {
+        &[]
     };
     for key in env_keys {
         if let Ok(val) = std::env::var(key) {

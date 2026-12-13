@@ -1008,7 +1008,7 @@ async fn process(
                                 &agent_sessions::Host::current(a.dir()),
                                 &payload,
                             ),
-                            "server.runStorageCleanup" => Ok(super::storage_cleanup::sweep(a.dir(), "manual")),
+                            "server.runStorageCleanup" => Ok(super::storage_cleanup::sweep(a.dir(), "manual", &a.terminals)),
                             _ => Ok(a.source_control_discovery.read(a.dir())),
                         };
                         if !a.has_scope(&session, scope) { return scope_denied(&request_id, scope); }

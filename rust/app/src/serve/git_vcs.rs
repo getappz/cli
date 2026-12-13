@@ -467,7 +467,7 @@ pub(super) fn vcs_refresh_status(cwd: &Path, with_changes: bool) -> std::result:
                 .or_else(|| remote_url(cwd, "origin"))
         })
         .flatten()
-        .and_then(|url| crate::forge_urls::provider_info(&url));
+        .and_then(|url| super::forge_probe::provider_info(cwd, &url));
 
     let mut status = json!({
         "isRepo": true,

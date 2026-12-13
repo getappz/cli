@@ -192,6 +192,26 @@ fn load(cwd: &Path, lookup: &Lookup, key: &str) -> Found {
     found
 }
 
+/// Node's `branchPullRequest` for storage cleanup: asked now, never from the cache, with the
+/// head commit. Null when the branch has none.
+pub(super) fn branch_pull_request(
+    cwd: &Path,
+    branch: &str,
+    default: &str,
+) -> Result<Value, String> {
+    let upstream = format!("{branch}@{{upstream}}");
+    let lookup = Lookup {
+        branch: branch.to_owned(),
+        upstream: output(cwd, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", &upstream]),
+        default: Some(default.to_owned()),
+    };
+    let Found { mut pr, head_sha } = find(cwd, &lookup)?;
+    if let Some(head) = head_sha {
+        pr["headSha"] = head.into();
+    }
+    Ok(pr)
+}
+
 /// A remote URL as `host`, the repository path and whether it goes over SSH.
 fn split_remote(url: &str) -> Option<(String, String, bool)> {
     let (authority, path, ssh) = match url.split_once("://") {
@@ -227,7 +247,8 @@ fn api_host(url: &str) -> Option<String> {
             return Some("github.com".to_owned());
         }
     }
-    (crate::forge_urls::provider_info(url)?["kind"] == "github").then_some(host)
+    // The status read before this has asked `gh` about an unknown host.
+    (super::forge_probe::known(url)?["kind"] == "github").then_some(host)
 }
 
 #[derive(Clone, PartialEq, Debug)]

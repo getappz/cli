@@ -117,7 +117,6 @@ impl Plan {
             return Err("Missing orchestration permission".into());
         }
         let folder = checkout.path.clone();
-        fs::create_dir(&folder)?;
         let offset = self.root.strip_prefix(&self.anchor)?;
         if !offset.as_os_str().is_empty() {
             checkout.path = folder.join(offset);
@@ -189,6 +188,34 @@ impl Plan {
         }
         Ok(())
     }
+}
+
+pub(super) fn relink(
+    tx: &Transaction,
+    project: &str,
+    root: &Path,
+    target: &Path,
+    recorded: &[PathBuf],
+) -> Result<()> {
+    let root = fs::canonicalize(root)?;
+    let mut plan = Plan::read(tx, project, &root, &json!({}))?.unwrap_or_else(|| Plan {
+        root: root.clone(),
+        anchor: root.clone(),
+        project_is_repository: false,
+        tracked: Vec::new(),
+        selected: Vec::new(),
+    });
+    // A recorded repository the project no longer tracks still gets its worktree, never a link.
+    plan.tracked.extend(
+        recorded
+            .iter()
+            .filter_map(|path| fs::canonicalize(path).ok())
+            .map(|path| Repository {
+                name: String::new(),
+                path,
+            }),
+    );
+    plan.link_project(&root, target)
 }
 
 fn repository_base(root: &Path, strategy: &Value) -> Value {

@@ -43,6 +43,7 @@ pub(crate) mod editors;
 mod gc;
 mod git_branch;
 mod git_branch_name;
+mod forge_probe;
 mod git_create_pr;
 mod git_fetch;
 mod git_message;
@@ -89,7 +90,7 @@ pub(crate) mod provider_secret_reference;
 pub(crate) mod scheduled_tasks;
 pub(crate) mod shell;
 mod share;
-mod storage_cleanup;
+pub(crate) mod storage_cleanup;
 mod socket;
 mod terminal;
 mod thread_detail;
@@ -1476,7 +1477,7 @@ async fn run(config: Config) -> Result<()> {
         () = database_storage::run(dir.clone()), if local_pairing => Ok(()),
         () = terminal::Manager::reap(authority.as_ref()) => Ok(()),
         () = connect_activity::run(&dir, &id) => Ok(()),
-        () = storage_cleanup::run(dir.clone()), if local_pairing => Ok(()),
+        () = storage_cleanup::run(dir.clone(), authority.clone()), if local_pairing => Ok(()),
         () = crate::provider_jobs::pull_request_sync::run(dir.clone()), if local_execution => Ok(()),
         () = crate::provider_jobs::thread_handoff::departure::run(dir.clone()), if local_execution => Ok(()),
         () = async {

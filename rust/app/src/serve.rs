@@ -1206,6 +1206,7 @@ async fn run(config: Config) -> Result<()> {
     let dir = config.state_dir;
     let _ownership = ownership(&dir)?;
     observability::init(&dir);
+    git_pr::configure(&dir);
     let trial = trial::Trial::open(&dir).await?;
     if trial.is_none()
         && dir.file_name().is_some_and(|name| name == "userdata")

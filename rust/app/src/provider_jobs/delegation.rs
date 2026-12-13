@@ -348,6 +348,128 @@ fn accept(tx: &Transaction, parent: &str, mut run: Value, at: &str) -> Result<bo
     Ok(true)
 }
 
+/// Node's `reportLabel`: a task's first line, cut to 80 UTF-16 units.
+fn report_label(label: &str) -> Option<String> {
+    let line = label.trim().split('\n').next().unwrap_or_default().trim();
+    if line.is_empty() {
+        return None;
+    }
+    if line.encode_utf16().count() <= 80 {
+        return Some(line.to_owned());
+    }
+    let mut units = 0;
+    let cut: String = line
+        .chars()
+        .take_while(|c| {
+            units += c.len_utf16();
+            units <= 79
+        })
+        .collect();
+    Some(format!("{cut}…"))
+}
+
+/// Node's `delegatedCompletionNotification`: the line a wake shows instead of its text.
+fn wake_notification(db: &Connection, parent: &str, completion: &Value) -> Result<Value> {
+    let ids: Vec<&str> = completion["taskIds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut reports = Vec::new();
+    for id in &ids {
+        let task = task_record(db, parent, id)?.unwrap_or(Value::Null);
+        let outcome = match task["status"].as_str() {
+            Some("failed") => "failed",
+            Some("cancelled" | "interrupted") => "cancelled",
+            Some("completed") => "completed",
+            _ => "unknown",
+        };
+        let title = task["title"].as_str().map(str::trim).filter(|t| !t.is_empty());
+        let label = title.or_else(|| task["prompt"].as_str()).and_then(report_label);
+        reports.push((label, outcome, task["childThreadId"].as_str().map(str::to_owned)));
+    }
+    let outcome = if reports.iter().any(|r| r.1 == "failed") {
+        "failed"
+    } else if reports.iter().any(|r| r.1 == "cancelled") {
+        "cancelled"
+    } else if !reports.is_empty() && reports.iter().all(|r| r.1 == "completed") {
+        "completed"
+    } else {
+        "unknown"
+    };
+    let verb = match outcome {
+        "failed" => "failed",
+        "cancelled" => "stopped",
+        _ => "finished",
+    };
+    let mut source = json!({"kind":"delegated_task","taskIds":ids});
+    let summary = if let [(label, _, child)] = reports.as_slice() {
+        if let Some(child) = child {
+            source["childThreadId"] = child.as_str().into();
+        }
+        let named = label.as_ref().map(|l| format!(" \"{l}\"")).unwrap_or_default();
+        format!("Delegated task{named} {verb}")
+    } else {
+        let delegated: i64 = db.query_row(
+            "SELECT count(*) FROM orchestration_v2_projection_subagents
+             WHERE thread_id=?1 AND origin='app_owned' AND run_id=?2",
+            params![parent, completion["parentRunId"].as_str()],
+            |row| row.get(0),
+        )?;
+        let count = if delegated > ids.len() as i64 {
+            format!("{} of {delegated}", ids.len())
+        } else {
+            ids.len().to_string()
+        };
+        let labels: Vec<&str> = reports.iter().filter_map(|r| r.0.as_deref()).collect();
+        let listed = if labels.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", labels.join(", "))
+        };
+        format!("{count} delegated tasks {verb}{listed}")
+    };
+    Ok(json!({"source":source,"outcome":outcome,"summary":summary}))
+}
+
+/// Node's `notificationTurnItem`: a wake's turn item is a notification, not a user message.
+/// Safe to repeat, so a path that rewrites the item calls it again.
+pub(super) fn show_wake(tx: &Transaction, parent: &str, message: &str, at: &str) -> Result<()> {
+    let completion: Option<String> = tx.query_row(
+        "SELECT json_extract(payload_json,'$.delegatedCompletion')
+         FROM orchestration_v2_projection_messages WHERE message_id=?1",
+        [message],
+        |row| row.get(0),
+    )?;
+    let Some(completion) = completion else {
+        return Ok(());
+    };
+    let notification = wake_notification(tx, parent, &serde_json::from_str(&completion)?)?;
+    let item_id = format!("item:{message}");
+    let raw: String = tx.query_row(
+        "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE turn_item_id=?1",
+        [&item_id],
+        |row| row.get(0),
+    )?;
+    let mut item: Value = serde_json::from_str(&raw)?;
+    if let Some(fields) = item.as_object_mut() {
+        for key in ["messageId", "inputIntent", "text", "attachments", "createdBy", "creationSource", "scheduledTaskId", "modelSwitch"] {
+            fields.remove(key);
+        }
+        fields.insert("type".into(), "notification".into());
+        for (key, value) in notification.as_object().into_iter().flatten() {
+            fields.insert(key.clone(), value.clone());
+        }
+    }
+    tx.execute(
+        "UPDATE orchestration_v2_projection_turn_items SET type='notification',payload_json=?2 WHERE turn_item_id=?1",
+        params![item_id, item.to_string()],
+    )?;
+    let run = item["runId"].as_str().map(str::to_owned);
+    projection::event(tx, parent, run.as_deref(), "turn-item.updated", &item, at)
+}
+
 /// Sends the parent one message for every finished task of one of its runs that is owed a wake:
 /// steered into a running turn when all of them wake `always`, queued otherwise.
 fn wake(tx: &Transaction, dir: &Path, parent: &str, run_id: &str, at: &str) -> Result<bool> {
@@ -465,6 +587,7 @@ fn wake(tx: &Transaction, dir: &Path, parent: &str, run_id: &str, at: &str) -> R
             params![rid, parent, text_of(&record, "projectId"), selection.to_string(), text_of(&record, "runtimeMode"), prompt],
         )?;
     }
+    show_wake(tx, parent, &mid, at)?;
     for task in &mut tasks {
         delivery_state(tx, task, "claimed", at)?;
     }
@@ -746,6 +869,7 @@ fn withdraw(tx: &Transaction, task: &mut Value, state: &str, at: &str) -> Result
         tx.execute("UPDATE orchestration_v2_projection_messages SET payload_json=json_set(payload_json,'$.text',?2,
             '$.delegatedCompletion.taskIds',json(?3)) WHERE message_id=?1",
             params![text_of(&delivery, "messageId"), body, json!(ids).to_string()])?;
+        show_wake(tx, &parent, text_of(&delivery, "messageId"), at)?;
         tx.execute(
             "UPDATE native_provider_jobs SET prompt=?2 WHERE run_id=?1",
             params![rid, context::provider_text(&body, &[])],

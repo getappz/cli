@@ -81,6 +81,8 @@ async function cases({ agent, db, ui, endTurn }) {
 
   const file = await ask({ delivery: "file", url: "https://example.com/token" }, [
     { type: "save", values: { other: "x" } },
+    // No such secret provider: the card stays open.
+    { type: "reference", reference: { provider: "nowhere", reference: "op://v/i/f" } },
     { type: "save", secret: " hunter2 " },
     { type: "decline" },
   ]);

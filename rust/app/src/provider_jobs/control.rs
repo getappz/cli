@@ -553,6 +553,7 @@ pub(super) fn recover_steers(tx: &Transaction, tid: &str, rid: &str, at: &str) -
             params![format!("item:{mid}"), followup, node, at], |row| row.get(0),
         )?;
         projection::event(tx, tid, Some(&followup), "turn-item.updated", &serde_json::from_str(&item)?, at)?;
+        super::delegation::show_wake(tx, tid, &mid, at)?;
         tx.execute("DELETE FROM native_provider_steers WHERE message_id=?1", [&mid])?;
     }
     Ok(())

@@ -277,7 +277,8 @@ pub(super) fn cancel_after_restart(tx: &Transaction, rid: &str, at: &str) -> Res
         WHERE run_id=?1 AND status IN ('pending','running','waiting')
           AND type NOT IN ('link_request','feedback_request','handoff_request')
           AND NOT (type='user_message' AND status='pending'
-            AND json_extract(payload_json,'$.inputIntent') IN ('steer','promoted_queued_to_steer'))")? {
+            AND json_extract(payload_json,'$.inputIntent') IN ('steer','promoted_queued_to_steer'))
+          AND NOT (type='notification' AND status='pending')")? {
         let mut payload: Value = serde_json::from_str(&raw)?;
         if payload["type"] == "secret_request" && payload["secretStatus"] == "pending" {
             payload["secretStatus"] = "cancelled".into();

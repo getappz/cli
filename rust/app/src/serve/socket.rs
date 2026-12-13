@@ -2042,6 +2042,14 @@ async fn process(
                         if !a.has_scope(&session, scope) {
                             return scope_denied(&request_id, scope);
                         }
+                        // A reference has the server read a secret the caller names, as a saved
+                        // reference does.
+                        if tag == "secrets.answerRequest"
+                            && payload["answer"]["type"] == "reference"
+                            && !a.has_scope(&session, "providers:manage")
+                        {
+                            return scope_denied(&request_id, "providers:manage");
+                        }
                         let reply = match tag.as_str() {
                             "peerLinks.list" => crate::environment_cli::rpc::list(a.dir()),
                             "peerLinks.link" => crate::environment_cli::rpc::link(a.dir(), &payload),

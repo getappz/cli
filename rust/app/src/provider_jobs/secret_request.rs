@@ -160,23 +160,66 @@ fn refused(reason: &str) -> Value {
     json!({"_tag":"SecretRequestError","reason":reason})
 }
 
-fn record_answer(dir: &Path, thread: &str, id: &str, values: Option<&Value>) -> std::result::Result<(), &'static str> {
+/// The card an answer is for, still open with its run live.
+fn pending_card(db: &Connection, thread: &str, id: &str) -> std::result::Result<Value, &'static str> {
+    let item = card(db, thread, id)
+        .map_err(|_| "load_failed")?
+        .ok_or("not_found")?;
+    if item["secretStatus"] != "pending" {
+        return Err("already_answered");
+    }
+    let (status, _) = run(db, item["runId"].as_str().ok_or("not_found")?).map_err(|_| "load_failed")?;
+    if ended(&status) {
+        return Err("agent_stopped");
+    }
+    Ok(item)
+}
+
+/// A secret provider reference answering a card: read once, then saved as a typed value is,
+/// except untrimmed. The read may wait on an unlock, so no transaction is held across it.
+/// `None` is a reference Node's schema would refuse.
+fn by_reference(dir: &Path, thread: &str, id: &str, secret: &Value) -> Option<std::result::Result<Value, Value>> {
+    use crate::serve::provider_secret_reference::{label, read_fresh};
+    let provider = secret["provider"].as_str()?.trim();
+    let reference = secret["reference"].as_str()?.trim();
+    let slug = provider.len() <= 64
+        && provider.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && provider.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+    if !slug || reference.is_empty() || reference.len() > 1024 || reference.contains(['\r', '\n']) {
+        return None;
+    }
+    let wanted = open(dir)
+        .map_err(|_| "load_failed")
+        .and_then(|db| pending_card(&db, thread, id))
+        .and_then(|item| match item["fields"].is_array() {
+            true => Err("fields_mismatch"),
+            false => Ok(()),
+        });
+    if let Err(reason) = wanted {
+        return Some(Err(refused(reason)));
+    }
+    let value = read_fresh(dir, &json!({"provider":provider,"reference":reference}))
+        .filter(|value| !value.trim().is_empty());
+    let Some(value) = value else {
+        let mut error = refused("reference_unreadable");
+        error["provider"] = label(dir, provider).into();
+        return Some(Err(error));
+    };
+    Some(
+        record_answer(dir, thread, id, Some(&json!({"secret":value})), true)
+            .map(|()| Value::Null)
+            .map_err(refused),
+    )
+}
+
+fn record_answer(dir: &Path, thread: &str, id: &str, values: Option<&Value>, exact: bool) -> std::result::Result<(), &'static str> {
     let _held = lock();
     sweep(dir);
     let mut db = open(dir).map_err(|_| "load_failed")?;
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| "load_failed")?;
-    let item = card(&tx, thread, id)
-        .map_err(|_| "load_failed")?
-        .ok_or("not_found")?;
-    if item["secretStatus"] != "pending" {
-        return Err("already_answered");
-    }
-    let (status, _) = run(&tx, item["runId"].as_str().ok_or("not_found")?).map_err(|_| "load_failed")?;
-    if ended(&status) {
-        return Err("agent_stopped");
-    }
+    let item = pending_card(&tx, thread, id)?;
     let mut saved = Vec::new();
     if let Some(answer) = values {
         let project: String = tx
@@ -199,7 +242,9 @@ fn record_answer(dir: &Path, thread: &str, id: &str, values: Option<&Value>) -> 
         let values = wanted
             .iter()
             .map(|field| {
-                let value = given(*field).map(str::trim).filter(|value| !value.is_empty());
+                let value = given(*field)
+                    .map(|value| if exact { value } else { value.trim() })
+                    .filter(|value| !value.is_empty());
                 value.map(|value| (*field, value)).ok_or("fields_mismatch")
             })
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -234,12 +279,11 @@ pub(crate) fn answer(dir: &Path, input: &Value) -> Option<std::result::Result<Va
     let values = match answer["type"].as_str()? {
         "decline" => None,
         "save" => Some(answer),
-        // This server has no secret providers, and advertises no `secretRequestReferences`.
-        "reference" => return Some(Err(refused("reference_unreadable"))),
+        "reference" => return by_reference(dir, thread, id, &answer["reference"]),
         _ => return None,
     };
     Some(
-        record_answer(dir, thread, id, values)
+        record_answer(dir, thread, id, values, false)
             .map(|()| Value::Null)
             .map_err(refused),
     )

@@ -100,6 +100,28 @@ async function cases({ agent, db }) {
     .replaceAll(taskId(started), "<task>")
     .replaceAll(row(taskId(started)).childThreadId, "<child>");
   seen.settled = outcome(await agent.call("task_status", { taskId: taskId(started) }));
+  // What the transcript shows for the wake: a notification, never the message's text.
+  // A notification drops its message id, so it is found by the run it joined.
+  const shown = JSON.parse(
+    db
+      .prepare(
+        `SELECT payload_json FROM orchestration_v2_projection_turn_items
+          WHERE thread_id='parent' AND run_id=?
+            AND (type='notification' OR json_extract(payload_json,'$.messageId')=?)`,
+      )
+      .get(wake.runId, wake.id).payload_json,
+  );
+  seen.wakeItem = {
+    type: shown.type,
+    text: shown.text,
+    outcome: shown.outcome,
+    summary: shown.summary,
+    source: shown.source && {
+      ...shown.source,
+      taskIds: shown.source.taskIds.length,
+      childThreadId: Boolean(shown.source.childThreadId),
+    },
+  };
   const task = row(taskId(started));
   seen.row = {
     status: task.status,

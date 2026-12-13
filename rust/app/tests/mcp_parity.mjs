@@ -177,7 +177,7 @@ async function credential(state, access, thread) {
   return payload + "." + NodeCrypto.createHmac("sha256", key).update(payload).digest("base64url");
 }
 
-async function mcp(request, token, method, params, sessionId, headers) {
+async function mcp(request, token, method, params, sessionId, headers, notified = []) {
   const response = await request("/mcp", {
     method: "POST",
     headers: {
@@ -192,21 +192,22 @@ async function mcp(request, token, method, params, sessionId, headers) {
   });
   const text = await response.text();
   NodeAssert.equal(response.status, 200, text);
-  const data = response.headers.get("content-type").startsWith("text/event-stream")
-    ? JSON.parse(
-        text
-          .split("\n")
-          .find((line) => line.startsWith("data: "))
-          .slice(6),
-      )
-    : JSON.parse(text);
+  const messages = response.headers.get("content-type").startsWith("text/event-stream")
+    ? text
+        .split("\n")
+        .filter((line) => line.startsWith("data: "))
+        .map((line) => JSON.parse(line.slice(6)))
+    : [JSON.parse(text)];
+  notified.push(...messages.filter((message) => !("id" in message)).map(({ method }) => method));
+  const data = messages.find((message) => "id" in message);
   if (data.error) return { rpcError: data.error };
   return method === "initialize" ? response.headers.get("mcp-session-id") : data.result;
 }
 
 async function client(request, token, headers) {
+  const notified = [];
   const send = (method, params, sessionId) =>
-    mcp(request, token, method, params, sessionId, headers);
+    mcp(request, token, method, params, sessionId, headers, notified);
   const sessionId = await send("initialize", {
     protocolVersion: "2025-06-18",
     capabilities: {},
@@ -215,6 +216,7 @@ async function client(request, token, headers) {
   return {
     tools: async () => (await send("tools/list", {}, sessionId)).tools,
     call: (name, args) => send("tools/call", { name, arguments: args }, sessionId),
+    notified,
   };
 }
 

@@ -209,4 +209,6 @@ paired("tool search, tool call, tool listing and command output", async (context
   NodeAssert.equal(loaded.tools[0].name, "t3_queue");
   NodeAssert.equal(loaded.tools[0].inputSchema, undefined);
   NodeAssert.ok((await listedNames(deferred)).includes("t3_queue"));
+  NodeAssert.deepEqual(deferred.notified, ["notifications/tools/list_changed"]);
+  NodeAssert.deepEqual(proxy.notified, []);
 });

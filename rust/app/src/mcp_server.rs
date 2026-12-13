@@ -566,7 +566,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
     let params = &msg["params"];
     let result = match method {
         "initialize" => {
-            let result = json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"t3-code","version":env!("CARGO_PKG_VERSION")}});
+            let result = json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"t3-code","version":env!("CARGO_PKG_VERSION")}});
             if principal.peer_link {
                 let mut response = Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response();
                 if let Ok(session) = principal.session_id.parse() {
@@ -607,7 +607,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
             if params["name"] == tool_search::SEARCH {
                 let result = search_tools(&authority, &principal, exposure, &params["arguments"]);
                 return match result {
-                    Ok(result) => Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response(),
+                    Ok(result) => search_reply(id, exposure, result),
                     Err(message) => rpc_error(id, -32602, &message),
                 };
             }
@@ -1044,6 +1044,23 @@ fn search_tools(
         &listed(authority.dir(), principal),
     );
     Ok(json!({"structuredContent":data,"content":[{"type":"text","text":data.to_string()}]}))
+}
+
+/// Where a search added tools to the session's list, Node says so ahead of the answer, on the
+/// same stream. A proxying client keeps its fixed list.
+fn search_reply(id: Value, mode: Option<tool_search::Mode>, result: Value) -> Response {
+    let listed = !matches!(mode, Some(tool_search::Mode::Proxy))
+        && result["structuredContent"]["tools"].as_array().is_some_and(|tools| !tools.is_empty());
+    let reply = json!({"jsonrpc":"2.0","id":id,"result":result});
+    if !listed {
+        return Json(reply).into_response();
+    }
+    let changed = json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"});
+    (
+        [("content-type", "text/event-stream")],
+        format!("data: {changed}\n\ndata: {reply}\n\n"),
+    )
+        .into_response()
 }
 
 fn rpc_error(id: Value, code: i32, message: &str) -> Response {

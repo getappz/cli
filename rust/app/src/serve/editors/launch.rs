@@ -247,11 +247,15 @@ impl Host<'_> {
                     r"{}\System32\WindowsPowerShell\v1.0\powershell.exe",
                     windows_root(self)
                 );
-                powershell(
-                    target,
-                    shell,
-                    &reveal_source(&windows, &parent(&windows, true)),
-                )
+                // A detached Windows PowerShell exits 0 without running the command.
+                Launch {
+                    detached: false,
+                    ..powershell(
+                        target,
+                        shell,
+                        &reveal_source(&windows, &parent(&windows, true)),
+                    )
+                }
             }
             _ => {
                 if command == "explorer.exe"
@@ -669,6 +673,12 @@ mod tests {
             plan(&m, missing).unwrap_err()["_tag"],
             "ExternalLauncherRevealTargetMissingError"
         );
+    }
+
+    #[test]
+    fn windows_reveal_does_not_detach_powershell() {
+        let m = machine(Platform::Win32, &[("PATH", "/bin")]);
+        assert!(!m.host().reveal_launch("/w/a.ts", "explorer.exe").detached);
     }
 
     #[test]

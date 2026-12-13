@@ -146,3 +146,16 @@ fn an_ssh_remote_is_served_by_the_login_that_names_its_host_or_alias() {
     assert_eq!(served("git@nowhere.test:group/project.git"), None);
     assert!(parse_git_remote("git://git.test/group/project").is_none());
 }
+
+#[test]
+fn an_ssh_remote_on_an_ipv6_address_finds_the_login_on_that_server() {
+    let served = |url: &str| {
+        let logins = [login("a", url, false)];
+        let remote = parse_git_remote("ssh://git@[2001:db8::1]/group/project.git").unwrap();
+        match_login(&logins, &remote, false).map(|login| login.url)
+    };
+    for url in ["https://[2001:db8::1]", "https://[2001:db8::1]:3000"] {
+        assert_eq!(served(url), Some(url.to_owned()));
+    }
+    assert_eq!(served("https://[2001:db8::2]"), None);
+}

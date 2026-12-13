@@ -275,6 +275,12 @@ fn dispatch_command(
         crate::provider_jobs::settlement::dispatch(authority.dir(), payload, authorized, |thread| {
             authority.terminals.close_on_settle(thread);
         })
+    } else if command_type == "thread.delete" {
+        crate::provider_jobs::delete::dispatch(authority.dir(), payload, authorized, |thread| {
+            let _ = authority
+                .terminals
+                .rpc("terminal.close", &json!({"threadId":thread,"deleteHistory":true}));
+        })
     } else {
         crate::provider_jobs::dispatch_browser_command(authority.dir(), payload, authorized)
     };
@@ -810,6 +816,25 @@ async fn process(
                     });
                     continue;
                 }
+                // Probing candidate executables can take seconds each: the socket keeps reading.
+                if input["tag"] == "cloud.getRelayClientStatus" {
+                    actions.insert(id.clone());
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.clone();
+                    let frames = action_frames.clone();
+                    let span = std::mem::take(&mut rpc);
+                    tokio::task::spawn_blocking(move || {
+                        let reply = if a.has_scope(&session, "relay:read") {
+                            exit(&request_id, Some(crate::connect_cli::relay_client(a.dir())))
+                        } else {
+                            scope_denied(&request_id, "relay:read")
+                        };
+                        span.finish(observability::reply_exit(&reply));
+                        let _ = frames.send((request_id, reply, true));
+                    });
+                    continue;
+                }
                 // A launch can spend a while fetching and checking out: the socket keeps reading
                 // frames and sending `subscribeWorktreeSetup` snapshots meanwhile.
                 if input["tag"] == "orchestration.launchThread" && pending.is_none() {
@@ -1198,6 +1223,7 @@ async fn process(
                             | "subscribeResourceTelemetry"
                             | "orchestration.subscribeShell"
                             | "orchestration.subscribeThread"
+                            | "orchestration.subscribeCommandOutput"
                             | "scheduledTasks.subscribe"
                             | "pullRequests.subscribeRefreshes"
                             | "pullRequests.subscribeLinkedThreadRefreshes"
@@ -1404,6 +1430,28 @@ async fn process(
                         }
                         _ => exit(id, None),
                     }
+                } else if input["tag"] == "tools.list" {
+                    let a = authority.clone();
+                    let config = config.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, READ_SCOPE) {
+                            return read_denied(&request_id);
+                        }
+                        let state = rpc_config::state(a.dir(), false);
+                        let providers = rpc_config::snapshot(a.dir(), &config, state);
+                        match agent_tools::list(a.dir(), &providers["providers"], &payload) {
+                            Ok(tools) => exit(&request_id, Some(tools)),
+                            Err(message) => failure(
+                                &request_id,
+                                json!({"_tag":"AgentToolsListError","message":message}),
+                            ),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
                 } else if input["tag"] == "orchestration.getThreadProjection" {
                     if let Some(thread_id) = thread_id(&input) {
                         let a = authority.clone();
@@ -1995,18 +2043,6 @@ async fn process(
                             return scope_denied(&request_id, required_scope);
                         }
                         exit(&request_id, Some(value))
-                    })
-                    .await
-                    .unwrap_or_else(|_| exit(id, None))
-                } else if input["tag"] == "cloud.getRelayClientStatus" {
-                    let a = authority.clone();
-                    let session = sid.clone();
-                    let request_id = id.clone();
-                    tokio::task::spawn_blocking(move || {
-                        if !a.has_scope(&session, "relay:read") {
-                            return scope_denied(&request_id, "relay:read");
-                        }
-                        exit(&request_id, Some(crate::connect_cli::relay_client(a.dir())))
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))

@@ -11,8 +11,8 @@ enum Command<'a> {
         run_id: &'a str,
         #[serde(default)]
         hold_queue: bool,
-        #[serde(rename = "reason")]
-        _reason: Option<&'a str>,
+        // Owned: an agent's reason can hold escapes a borrowed `&str` cannot decode.
+        reason: Option<String>,
     },
     #[serde(rename = "queue.resume")]
     Resume {
@@ -167,7 +167,7 @@ pub(crate) fn stop_instance_sessions(
     Ok(())
 }
 
-fn stop_native_job(
+pub(super) fn stop_native_job(
     tx: &Transaction,
     thread_id: &str,
     run_id: &str,
@@ -332,7 +332,7 @@ fn dispatch_command(
     let mut stopped = vec![thread_id.to_owned()];
     let hold = match command {
         Command::Interrupt {
-            run_id, hold_queue, ..
+            run_id, hold_queue, ref reason, ..
         } => {
             let interruptible: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM native_provider_jobs AS job
@@ -348,8 +348,15 @@ fn dispatch_command(
             } else {
                 return Err("Run is not interruptible in this thread".into());
             }
+            request_interrupt(&tx, thread_id, run_id, reason.as_deref(), &at)?;
             if hold_queue {
-                hold_stopped_thread(&tx, thread_id, &at, &mut stopped)?;
+                hold_stopped_thread(
+                    &tx,
+                    thread_id,
+                    reason.as_deref().unwrap_or("Stopped by user"),
+                    &at,
+                    &mut stopped,
+                )?;
             } else {
                 delegation::drop_wakes(&tx, thread_id, Some(run_id), &at)?;
             }
@@ -496,6 +503,16 @@ pub(super) fn cancel_steers(tx: &Transaction, tid: &str, rid: &str, at: &str) ->
 }
 
 pub(super) fn recover_steers(tx: &Transaction, tid: &str, rid: &str, at: &str) -> Result<()> {
+    // A deleted thread takes no more turns, so what it had not read goes with it.
+    if !tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_threads
+                       WHERE thread_id=?1 AND deleted_at IS NULL)",
+        [tid],
+        |row| row.get::<_, bool>(0),
+    )? {
+        cancel_steers(tx, tid, rid, at)?;
+        return Ok(());
+    }
     let steers = tx.prepare(
         "SELECT message_id,prompt,after_ordinal FROM native_provider_steers
          WHERE run_id=?1 ORDER BY rowid",
@@ -566,6 +583,7 @@ pub(crate) fn stop_thread(
     dir: &Path,
     command_id: &str,
     thread_id: &str,
+    reason: &str,
     authorized: impl Fn() -> bool,
 ) -> Result<Option<String>> {
     if !valid_browser_id(command_id) || !valid_browser_id(thread_id) {
@@ -583,7 +601,7 @@ pub(crate) fn stop_thread(
     }
     let at = now();
     let mut stopped = Vec::new();
-    let run = stop_tree(&tx, thread_id, &at, &mut stopped)?;
+    let run = stop_tree(&tx, thread_id, reason, &at, &mut stopped)?;
     save_receipt(&tx, &key, &input, &json!({"runId": run}))?;
     tx.commit()?;
     for thread in &stopped {
@@ -596,6 +614,7 @@ pub(crate) fn stop_thread(
 fn stop_tree(
     tx: &Transaction,
     thread_id: &str,
+    reason: &str,
     at: &str,
     stopped: &mut Vec<String>,
 ) -> Result<Option<String>> {
@@ -627,8 +646,66 @@ fn stop_tree(
             run
         }
     };
-    hold_stopped_thread(tx, thread_id, at, stopped)?;
+    if let Some(run) = &run {
+        request_interrupt(tx, thread_id, run, Some(reason), at)?;
+    }
+    hold_stopped_thread(tx, thread_id, reason, at, stopped)?;
     Ok(run)
+}
+
+/// Node's `agentStopReason`: what a Stop an agent asked for says.
+pub(crate) fn agent_stop_reason(reason: Option<&str>) -> String {
+    match reason {
+        Some(reason) => format!("Stopped by an agent: {reason}"),
+        None => "Stopped by an agent".into(),
+    }
+}
+
+/// Node's `run_interrupt_request` item: the transcript's record of a Stop and why. A run keeps
+/// the first one, as Node's `markStoppedRun` does.
+fn request_interrupt(
+    tx: &Transaction,
+    thread_id: &str,
+    run_id: &str,
+    reason: Option<&str>,
+    at: &str,
+) -> Result<()> {
+    use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+    // `encodeURIComponent`, as Node's `IdAllocator` joins id parts.
+    const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
+        .remove(b'-').remove(b'_').remove(b'.').remove(b'!').remove(b'~')
+        .remove(b'*').remove(b'\'').remove(b'(').remove(b')');
+    let item = format!(
+        "turn-item:run:{}:signal:interrupt-request",
+        utf8_percent_encode(run_id, COMPONENT)
+    );
+    let (run, turn, ordinal): (String, Option<String>, i64) = tx.query_row(
+        "SELECT run.payload_json,
+            (SELECT turn.provider_turn_id FROM orchestration_v2_projection_provider_turns AS turn
+             WHERE turn.thread_id=run.thread_id
+               AND turn.run_attempt_id=json_extract(run.payload_json,'$.activeAttemptId')
+             ORDER BY turn.ordinal DESC LIMIT 1),
+            (SELECT coalesce(max(ordinal),0)+1 FROM orchestration_v2_projection_turn_items WHERE thread_id=?2)
+         FROM orchestration_v2_projection_runs AS run WHERE run.run_id=?1",
+        params![run_id, thread_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let run: Value = serde_json::from_str(&run)?;
+    let node = run["rootNodeId"].as_str().map_or_else(|| format!("node:{run_id}"), str::to_owned);
+    let payload = json!({"id":item,"threadId":thread_id,"runId":run_id,"nodeId":node,
+        "providerThreadId":run["providerThreadId"],"providerTurnId":turn,"nativeItemRef":null,
+        "parentItemId":null,"ordinal":ordinal,"status":"completed","title":"Interrupt requested",
+        "startedAt":at,"completedAt":at,"updatedAt":at,"type":"run_interrupt_request",
+        "message":reason.unwrap_or("Stopped by user")});
+    let inserted = tx.execute(
+        "INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json)
+         VALUES (?1,?2,?3,?4,?5,'run_interrupt_request','completed',?6,?7) ON CONFLICT(turn_item_id) DO NOTHING",
+        params![item, thread_id, run_id, node, ordinal, at, payload.to_string()],
+    )?;
+    if inserted > 0 {
+        projection::event(tx, thread_id, Some(run_id), "turn-item.updated", &payload, at)?;
+    }
+    Ok(())
 }
 
 /// The completed latest turn of a thread whose delegated tasks still run. Node's Stop reaches it
@@ -651,6 +728,7 @@ fn delegating_run(tx: &Transaction, thread_id: &str) -> Result<Option<String>> {
 fn hold_stopped_thread(
     tx: &Transaction,
     thread_id: &str,
+    reason: &str,
     at: &str,
     stopped: &mut Vec<String>,
 ) -> Result<()> {
@@ -683,7 +761,7 @@ fn hold_stopped_thread(
         .query_map([thread_id], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     for child in children {
-        stop_tree(tx, &child, at, stopped)?;
+        stop_tree(tx, &child, reason, at, stopped)?;
     }
     Ok(())
 }
@@ -910,7 +988,7 @@ mod tests {
         .unwrap();
         tx.commit().unwrap();
 
-        assert_eq!(stop_thread(dir, "stop-1", "parent", || true).unwrap().as_deref(), Some("parent-run"));
+        assert_eq!(stop_thread(dir, "stop-1", "parent", "Stopped by an agent: done", || true).unwrap().as_deref(), Some("parent-run"));
 
         let status = |run: &str| -> String {
             db.query_row("SELECT status FROM orchestration_v2_projection_runs WHERE run_id=?1", [run], |row| row.get(0))
@@ -926,8 +1004,25 @@ mod tests {
             )
             .unwrap();
         assert_eq!(link, r#"{"number":1,"endedWatch":{"since":"x"}}"#);
+        let stops: Vec<(String, String)> = db
+            .prepare(
+                "SELECT turn_item_id,json_extract(payload_json,'$.message') FROM orchestration_v2_projection_turn_items
+                 WHERE type='run_interrupt_request' ORDER BY turn_item_id",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            stops,
+            [
+                ("turn-item:run:child-run:signal:interrupt-request".into(), "Stopped by an agent: done".into()),
+                ("turn-item:run:parent-run:signal:interrupt-request".into(), "Stopped by an agent: done".into()),
+            ]
+        );
         // The turn has ended, so only a retry of the same stop still names the run.
-        assert_eq!(stop_thread(dir, "stop-1", "parent", || true).unwrap().as_deref(), Some("parent-run"));
-        assert_eq!(stop_thread(dir, "stop-2", "parent", || true).unwrap(), None);
+        assert_eq!(stop_thread(dir, "stop-1", "parent", "Stopped by an agent: done", || true).unwrap().as_deref(), Some("parent-run"));
+        assert_eq!(stop_thread(dir, "stop-2", "parent", "Stopped by an agent", || true).unwrap(), None);
     }
 }

@@ -6,6 +6,7 @@ const DEFAULTS: &str = "defaultProjectScripts";
 const OVERRIDES: &str = "projectSettingsOverrides";
 const LEGACY: &str = "projectScriptOverrides";
 const FOLDED: &str = "projectSettingsFolded";
+const MCP_SERVERS: &str = "mcpServers";
 pub(crate) const LEGACY_OVERRIDES: [(&str, &str); 3] = [
     (LEGACY, DEFAULTS),
     ("projectAutoPullOverrides", "defaultAutoPull"),
@@ -68,6 +69,7 @@ pub(crate) fn normalize_worktree_setting(key: &str, value: &Value) -> Option<Val
 fn override_field(key: &str, value: &Value) -> Option<Value> {
     match key {
         DEFAULTS => scripts(value),
+        MCP_SERVERS => crate::mcp_server::mcp_servers::settings::project_servers(value),
         DEFAULT_MODEL_SELECTION
         | "sourceControlWriterModelSelection"
         | "reviewGuideModelSelection" => normalize_default(value),
@@ -83,7 +85,7 @@ fn override_field(key: &str, value: &Value) -> Option<Value> {
 }
 
 fn known_override(key: &str) -> bool {
-    matches!(key, DEFAULTS | DEFAULT_MODEL_SELECTION)
+    matches!(key, DEFAULTS | DEFAULT_MODEL_SELECTION | MCP_SERVERS)
         || WORKTREE_SETTINGS.contains(&key)
         || EXTRA_OVERRIDES.contains(&key)
 }

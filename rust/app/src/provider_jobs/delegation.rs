@@ -1401,11 +1401,7 @@ pub(crate) fn task_cancel(dir: &Path, principal: &McpPrincipal, args: &Value) ->
     let mut touched = vec![thread.to_owned()];
     if !done {
         task["cancelledRunId"] = latest_run(&tx, &child).map_err(broken)?.into();
-        task["cancelReason"] = match args["reason"].as_str() {
-            Some(reason) => format!("Stopped by an agent: {reason}"),
-            None => "Stopped by an agent".into(),
-        }
-        .into();
+        task["cancelReason"] = control::agent_stop_reason(args["reason"].as_str()).into();
         stop_child(&tx, &child, 0, &at, &mut touched).map_err(broken)?;
     }
     if task["completionDelivery"]["state"] != "disposed" {

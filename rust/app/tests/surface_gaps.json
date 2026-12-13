@@ -364,7 +364,6 @@
       "link_pull_request",
       "link_pull_requests",
       "list_thread_pull_requests",
-      "orchestrator_capabilities",
       "preview_dialog",
       "preview_recording_start",
       "preview_recording_stop",
@@ -547,5 +546,15 @@
       "provider.mcpSignIn.complete",
       "orchestration.subscribePromptSuggestion"
     ]
+  },
+  {
+    "surface": "mcp",
+    "name": "orchestrator_capabilities",
+    "status": "partially-implemented",
+    "nodeSource": "apps/server/src/mcp/McpHttpServer.ts",
+    "nodeDispatch": "Toolkit registration -> orchestrator capabilities from the provider registry, settings and the caller's thread",
+    "rustSource": "rust/app/src/provider_jobs/capabilities.rs",
+    "rustDispatch": "mcp_server.rs -> provider_jobs::orchestrator_capabilities",
+    "evidence": "Ported from Node's capability listing: constraints, short model lists with favourites and inherited model pinned, search, option defaults, inherited options and features. Every Rust provider has a runner, so the missing-adapter constraint never appears. Unit tests cover listing, search, inheritance and a project-disabled instance; there is no paired run against Node yet."
   }
 ]

@@ -85,7 +85,7 @@ pub(crate) use source_control::handle as handle_source_control;
 pub(crate) mod rpc_config;
 pub(crate) use rpc_config::{idle_compaction_mode, save_project_settings};
 pub(crate) mod provider_configuration;
-mod provider_secret_reference;
+pub(crate) mod provider_secret_reference;
 pub(crate) mod scheduled_tasks;
 pub(crate) mod shell;
 mod share;
@@ -1308,6 +1308,7 @@ async fn run(config: Config) -> Result<()> {
     let session = json!({"authenticated":false,"auth":{"policy":if remote {"remote-reachable"}else{"loopback-browser"},"bootstrapMethods":["one-time-token"],"sessionMethods":["browser-session-cookie","bearer-access-token","dpop-access-token"],"sessionCookieName":cookie,"serverUpdateScope":"environment:maintain"}});
     descriptor["capabilities"]["htmlPreviewTheme"] = true.into();
     descriptor["capabilities"]["usageLimitSources"] = true.into();
+    descriptor["capabilities"]["secretRequestReferences"] = true.into();
     descriptor["capabilities"]["linkThreadStream"] = true.into();
     descriptor["capabilities"]["linkClientPairing"] = true.into();
     descriptor["capabilities"]["linkPairingForLink"] = true.into();

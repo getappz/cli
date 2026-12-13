@@ -131,7 +131,7 @@ pub(super) fn read(dir: &Path, secret: &Value) -> Option<String> {
 
 /// Node's `SecretResolver.read(..., {fresh: true})`: asks the provider again and returns its
 /// answer. An unreadable answer does not replace a value that is already held.
-pub(super) fn read_fresh(dir: &Path, secret: &Value) -> Option<String> {
+pub(crate) fn read_fresh(dir: &Path, secret: &Value) -> Option<String> {
     let (key, plan) = plan(dir, secret)?;
     let mut cache = CACHE.lock().ok()?;
     let value = plan.read_value();
@@ -157,7 +157,7 @@ pub(crate) fn invalidate(dir: &Path, references: Option<&[(String, String)]>) {
 }
 
 /// The name the user gave a secret provider, or its id when it has none or is gone.
-pub(super) fn label(dir: &Path, provider: &str) -> String {
+pub(crate) fn label(dir: &Path, provider: &str) -> String {
     let saved = saved_settings(dir);
     saved["secretProviders"][provider]["label"]
         .as_str()

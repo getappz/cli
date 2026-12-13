@@ -30,7 +30,7 @@ mod create_threads;
 mod delegation;
 pub(crate) use create_threads::create_threads;
 pub(crate) use delegation::{delegate_task, task_cancel, task_status};
-mod thread_import;
+pub(crate) mod thread_import;
 pub(crate) use thread_import::thread_import;
 mod edit;
 mod fork;
@@ -77,6 +77,7 @@ pub(crate) use catalog::{
 };
 mod launch_worktree;
 pub(crate) mod link_request;
+pub(crate) mod secret_request;
 mod worktree_freshness;
 mod worktree_restore;
 pub(crate) use launch_worktree::scheduled_workspace_strategy;

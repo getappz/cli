@@ -383,8 +383,9 @@ pub(super) fn api_account(spec: &Probe, settings: &Value, item: &mut Value) {
     item["auth"] = answer;
 }
 
-pub(super) fn bitbucket(settings: &Value) -> Value {
-    let host = Some("bitbucket.org");
+/// The `Authorization` header Bitbucket is called with, and the email when it is an API token:
+/// saved settings first, else the environment.
+pub(in crate::serve) fn bitbucket_credential(settings: &Value) -> Option<(String, Option<String>)> {
     let select = |access: Option<String>, email: Option<String>, api: Option<String>| {
         if let Some(t) = access.filter(|s| !s.trim().is_empty()) {
             Some((format!("Bearer {t}"), None))
@@ -397,18 +398,23 @@ pub(super) fn bitbucket(settings: &Value) -> Value {
             ))
         }
     };
-    let mut credential = select(
+    let saved = select(
         nonempty(&settings["accessToken"]).map(str::to_owned),
         nonempty(&settings["email"]).map(str::to_owned),
         nonempty(&settings["apiToken"]).map(str::to_owned),
     );
-    if credential.is_none() {
-        credential = select(
+    saved.or_else(|| {
+        select(
             env::var("T3CODE_BITBUCKET_ACCESS_TOKEN").ok(),
             env::var("T3CODE_BITBUCKET_EMAIL").ok(),
             env::var("T3CODE_BITBUCKET_API_TOKEN").ok(),
-        );
-    }
+        )
+    })
+}
+
+pub(super) fn bitbucket(settings: &Value) -> Value {
+    let host = Some("bitbucket.org");
+    let credential = bitbucket_credential(settings);
     let Some((token, email)) = credential else {
         return auth(
             "unauthenticated",

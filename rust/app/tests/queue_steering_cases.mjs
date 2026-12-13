@@ -472,6 +472,14 @@ export async function checkQueuePromotion(context) {
     await turnStart("past compaction");
     await waitFor(() => status(compact.runId) === "interrupted", "Compaction was not stopped");
     NodeAssert.equal(status(waiting.runId), "queued");
+    const skipped = db
+      .prepare(
+        `SELECT json_extract(payload_json,'$.message') AS message
+           FROM orchestration_v2_projection_turn_items
+          WHERE run_id=? AND type='run_interrupt_request'`,
+      )
+      .get(compact.runId);
+    NodeAssert.equal(skipped?.message, "Skipped compaction to send a queued message");
     changed(await queue(compaction, "cancel", { queuedRunId: waiting.runId }));
     console.log("Compaction skip passed");
 

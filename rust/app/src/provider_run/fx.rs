@@ -252,13 +252,14 @@ impl Session<'_> {
     /// MCP servers only when setup asks for them (`FX_SESSION_META`).
     fn open(&mut self, turn: &Turn) -> Result<(), String> {
         let setup_failure = |method: &str, error: Failure| failure_text(method, &error);
-        self.call("initialize", initialize(), false)
+        let initialized = self.call("initialize", initialize(), false)
             .map_err(|error| setup_failure("initialize", error))?;
         let cwd = turn.cwd.display().to_string();
+        let mcp_servers = super::user_mcp::acp_session(&turn.user_mcp_servers, Vec::new(), &initialized, false);
         let meta = json!({"fx":{"profileMcpServers":true}});
         match &turn.resume {
             Some(session) => {
-                let params = json!({"sessionId":session,"cwd":cwd,"mcpServers":[],"_meta":meta});
+                let params = json!({"sessionId":session,"cwd":cwd,"mcpServers":mcp_servers,"_meta":meta});
                 self.setup.session = session.clone();
                 let loaded = self
                     .call("session/load", params, false)
@@ -266,7 +267,7 @@ impl Session<'_> {
                 self.setup.note(&loaded);
             }
             None => {
-                let params = json!({"cwd":cwd,"mcpServers":[],"_meta":meta});
+                let params = json!({"cwd":cwd,"mcpServers":mcp_servers,"_meta":meta});
                 let created = self
                     .call("session/new", params, false)
                     .map_err(|error| setup_failure("session/new", error))?;

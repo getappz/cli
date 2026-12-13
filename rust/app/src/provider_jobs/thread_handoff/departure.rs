@@ -708,16 +708,18 @@ fn unsettled(dir: &Path, restart: bool, retry: bool) -> Result<Vec<String>> {
 pub(crate) async fn run(dir: PathBuf) {
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    for count in 0_u64.. {
+    let mut count = 0_u64;
+    loop {
         tick.tick().await;
         let dir = dir.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            match unsettled(&dir, count == 0, count % 15 == 0) {
+            match unsettled(&dir, count == 0, count.is_multiple_of(15)) {
                 Ok(ids) => ids.iter().for_each(|id| settle(&dir, id)),
                 Err(error) => eprintln!("Reading moving threads failed: {error}"),
             }
         })
         .await;
+        count += 1;
     }
 }
 

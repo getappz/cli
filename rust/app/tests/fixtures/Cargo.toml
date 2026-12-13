@@ -8,6 +8,10 @@ publish = false
 serde_json = "1"
 
 [[bin]]
+name = "tailscale"
+path = "tailscale.rs"
+
+[[bin]]
 name = "provider"
 path = "provider.rs"
 

@@ -11,7 +11,7 @@ async fn draft_urls_deliver_ranges_and_enforce_scope_identity_and_preview_bounda
     let scopes = [FILE_SCOPE.to_owned()];
     let (code, _) =
         auth::issue_code(state.path(), &scopes, "one-time-token", None, 60_000).unwrap();
-    let (_, token) = a.redeem(&code, None, None).unwrap();
+    let (_, token) = a.redeem(&code, None, None, None).unwrap();
     let session = a.session(&token).unwrap();
     let sid = session["sessionId"].as_str().unwrap();
     let resource =
@@ -167,7 +167,7 @@ async fn inline_html_attachments_run_only_in_a_sandbox() {
     let scopes = [FILE_SCOPE.to_owned(), READ_SCOPE.to_owned()];
     let (code, _) =
         auth::issue_code(state.path(), &scopes, "one-time-token", None, 60_000).unwrap();
-    let (_, token) = a.redeem(&code, None, None).unwrap();
+    let (_, token) = a.redeem(&code, None, None, None).unwrap();
     let session = a.session(&token).unwrap();
     let sid = session["sessionId"].as_str().unwrap();
     fs::create_dir_all(state.path().join("attachments")).unwrap();

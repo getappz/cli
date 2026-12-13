@@ -77,12 +77,18 @@ pub(super) fn pair(args: &[OsString]) -> Result<()> {
     let mut scopes = Vec::<String>::new();
     let mut label = String::from("t3 pair");
     let mut ttl = 300_000;
-    let mut args = args.iter();
+    let mut tailscale = false;
+    let mut serve_port = super::tailscale::DEFAULT_SERVE_PORT;
+    let mut args = args.iter().peekable();
     while let Some(option) = args.next() {
         let raw = option.to_str().ok_or("Invalid pairing option")?;
         let (flag, inline) = raw
             .split_once('=')
             .map_or((raw, None), |(k, v)| (k, Some(v)));
+        if matches!(flag, "--tailscale" | "--no-tailscale") {
+            tailscale = super::boolean_flag(flag, "--no-tailscale", inline, &mut args)?;
+            continue;
+        }
         let val = inline
             .or_else(|| args.next()?.to_str())
             .ok_or("Missing pairing option value")?;
@@ -94,6 +100,7 @@ pub(super) fn pair(args: &[OsString]) -> Result<()> {
                 }
             }
             "--label" => label = val.into(),
+            "--tailscale-serve-port" => serve_port = super::parse_port(val)?,
             "--ttl" => {
                 let n = val
                     .find(|c: char| !c.is_ascii_digit())
@@ -115,7 +122,15 @@ pub(super) fn pair(args: &[OsString]) -> Result<()> {
             _ => return Err(format!("Unsupported pairing option: {flag}").into()),
         }
     }
-    if crate::policy_cli::installed_policy()?.is_some() {
+    let policy = crate::policy_cli::installed_policy()?;
+    // Serve stays on after this command exits, so refuse before turning it on.
+    if tailscale
+        && let Some((_, policy)) = &policy
+        && let Some(refusal) = super::tailscale::server::refuse_serve(policy)
+    {
+        return Err(refusal.into());
+    }
+    if policy.is_some() {
         return Err("Pairing under managed policy is unavailable".into());
     }
     let dir = base.join("userdata");
@@ -123,10 +138,22 @@ pub(super) fn pair(args: &[OsString]) -> Result<()> {
     if scopes.is_empty() {
         scopes.extend(SCOPES.iter().map(|s| s.to_string()));
     }
+    // Serve is set up before the code is minted, so a failure leaves no unused link.
+    let (tailnet, mut notes) = if tailscale {
+        let (base, notes) = super::tailscale::pair::pairing_base(&dir, serve_port)
+            .map_err(|refusal| refusal.to_string())?;
+        (Some(base), notes)
+    } else {
+        (None, Vec::new())
+    };
     let (code, exp) = issue_code(&dir, &scopes, "one-time-token", Some(&label), ttl)?;
-    let pairing_url = match super::share::url(&dir) {
-        Some(tunnel) => super::share::hosted_link(&tunnel, &code)?,
-        None => format!("{origin}/pair#token={code}"),
+    let pairing_url = match (tailnet, super::share::url(&dir)) {
+        (Some(base), _) => format!("{}/pair#token={code}", base.trim_end_matches('/')),
+        (None, Some(tunnel)) => super::share::hosted_link(&tunnel, &code)?,
+        (None, None) => {
+            notes.push("This URL is only reachable from this machine. To reach it from your other devices, run `t3 up`, or re-run with --tailscale.".into());
+            format!("{origin}/pair#token={code}")
+        }
     };
     let app_link = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("pairingUrl", &pairing_url)
@@ -135,6 +162,9 @@ pub(super) fn pair(args: &[OsString]) -> Result<()> {
     println!(
         "\nPairing URL: {pairing_url}\nApp link: t3code://pair?{app_link}\nToken: {code}\nExpires: {exp}"
     );
+    for note in notes {
+        println!("\nNote: {note}");
+    }
     Ok(())
 }
 
@@ -757,6 +787,7 @@ impl Authority {
         code: &str,
         previous: Option<&str>,
         agent: Option<&str>,
+        ip: Option<&str>,
     ) -> Result<(Value, String)> {
         let code = code.trim().replace([' ', '-'], "").to_ascii_uppercase();
         if code.len() != 12 || !code.as_bytes().iter().all(|b| CODE.contains(b)) {
@@ -787,8 +818,8 @@ impl Authority {
                 params![start, prior],
             )?;
         }
-        tx.execute("INSERT INTO auth_sessions(session_id,subject,scopes,method,client_label,client_user_agent,client_device_type,issued_at,expires_at)
-            VALUES (?1,?2,?3,?4,?5,?6,'unknown',?7,?8)",params![sid,subject,allowed,COOKIE,label,agent,start,expires])?;
+        tx.execute("INSERT INTO auth_sessions(session_id,subject,scopes,method,client_label,client_user_agent,client_device_type,issued_at,expires_at,client_ip_address)
+            VALUES (?1,?2,?3,?4,?5,?6,'unknown',?7,?8,?9)",params![sid,subject,allowed,COOKIE,label,agent,start,expires,ip])?;
         let token=self.sign(&json!({"v":1,"kind":"session","sid":sid,"sub":subject,"scopes":scopes,"method":COOKIE,"iat":now,"exp":exp}));
         tx.commit()?;
         Ok((
@@ -1224,7 +1255,7 @@ pub(crate) mod tests {
             Authority::new(dir.path(), "c".into(), "http://127.0.0.1:1".into()).unwrap();
         let scopes = ["orchestration:read".to_owned()];
         let (code, _) = issue_code(dir.path(), &scopes, "one-time-token", None, 60_000).unwrap();
-        let (_, token) = authority.redeem(&code, None, None).unwrap();
+        let (_, token) = authority.redeem(&code, None, None, None).unwrap();
         let sid = authority.session(&token).unwrap()["sessionId"]
             .as_str()
             .unwrap()
@@ -1236,7 +1267,7 @@ pub(crate) mod tests {
         let (dir, a, _, sid) = paired();
         let scopes = ["orchestration:read", "settings:write"].map(str::to_owned);
         let (code, _) = issue_code(dir.path(), &scopes, "one-time-token", None, 60_000).unwrap();
-        a.redeem(&code, None, None).unwrap();
+        a.redeem(&code, None, None, None).unwrap();
         let listed = a.clients(&sid).unwrap();
         let client = listed
             .as_array()

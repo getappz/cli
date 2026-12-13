@@ -1,0 +1,1626 @@
+{
+  "status": [
+    {
+      "input": "{\"Self\":{\"DNSName\":\"desktop.tail.ts.net.\",\"TailscaleIPs\":[\"100.100.100.100\",\"fd7a:115c:a1e0::1\",\"192.168.1.20\"]}}",
+      "output": {
+        "running": null,
+        "magicDnsName": "desktop.tail.ts.net",
+        "tailnetIpv4Addresses": ["100.100.100.100"],
+        "httpsServeEnabled": null
+      }
+    },
+    {
+      "input": "{\"BackendState\":\"Running\",\"Self\":{\"DNSName\":\" box.tail.ts.net. \",\"CapMap\":{\"https\":null}}}",
+      "output": {
+        "running": true,
+        "magicDnsName": "box.tail.ts.net",
+        "tailnetIpv4Addresses": [],
+        "httpsServeEnabled": true
+      }
+    },
+    {
+      "input": "{\"BackendState\":\"Stopped\",\"Self\":{\"DNSName\":\"box.tail.ts.net\",\"CapMap\":{}}}",
+      "output": {
+        "running": false,
+        "magicDnsName": "box.tail.ts.net",
+        "tailnetIpv4Addresses": [],
+        "httpsServeEnabled": false
+      }
+    },
+    {
+      "input": "{\"BackendState\":\"NeedsLogin\",\"Self\":{\"DNSName\":\"\",\"TailscaleIPs\":null,\"CapMap\":[]}}",
+      "output": {
+        "running": false,
+        "magicDnsName": null,
+        "tailnetIpv4Addresses": [],
+        "httpsServeEnabled": null
+      }
+    },
+    {
+      "input": "{\"BackendState\":null,\"Self\":{\"DNSName\":\".\",\"CapMap\":\"https\"}}",
+      "output": {
+        "running": false,
+        "magicDnsName": null,
+        "tailnetIpv4Addresses": [],
+        "httpsServeEnabled": null
+      }
+    },
+    {
+      "input": "{\"Self\":{\"DNSName\":7,\"TailscaleIPs\":[1,\"100.64.0.1\",\"100.128.0.1\",\"100.127.255.255\"]}}",
+      "output": {
+        "running": null,
+        "magicDnsName": null,
+        "tailnetIpv4Addresses": ["100.64.0.1", "100.127.255.255"],
+        "httpsServeEnabled": null
+      }
+    },
+    {
+      "input": "{\"Self\":{\"DNSName\":\"box..\",\"TailscaleIPs\":\"100.64.0.1\"}}",
+      "output": {
+        "running": null,
+        "magicDnsName": "box.",
+        "tailnetIpv4Addresses": [],
+        "httpsServeEnabled": null
+      }
+    },
+    {
+      "input": "{}",
+      "output": {
+        "running": null,
+        "magicDnsName": null,
+        "tailnetIpv4Addresses": [],
+        "httpsServeEnabled": null
+      }
+    },
+    {
+      "input": "{\"Self\":null}",
+      "output": {
+        "error": "TailscaleStatusParseError"
+      }
+    },
+    {
+      "input": "{\"Self\":\"box\"}",
+      "output": {
+        "error": "TailscaleStatusParseError"
+      }
+    },
+    {
+      "input": "[]",
+      "output": {
+        "error": "TailscaleStatusParseError"
+      }
+    },
+    {
+      "input": "null",
+      "output": {
+        "error": "TailscaleStatusParseError"
+      }
+    },
+    {
+      "input": "not json",
+      "output": {
+        "error": "TailscaleStatusParseError"
+      }
+    },
+    {
+      "input": "",
+      "output": {
+        "error": "TailscaleStatusParseError"
+      }
+    }
+  ],
+  "exitNode": [
+    {
+      "input": "{}",
+      "output": null
+    },
+    {
+      "input": "{\"ExitNodeStatus\":{\"Online\":true},\"Peer\":{\"a\":{\"ExitNode\":false,\"DNSName\":\"no.ts.net.\"},\"b\":{\"ExitNode\":true,\"DNSName\":\"Exit.tail.ts.net.\",\"HostName\":\"os-name\"}}}",
+      "output": {
+        "name": "Exit",
+        "online": true
+      }
+    },
+    {
+      "input": "{\"ExitNodeStatus\":{\"Online\":\"yes\"},\"Peer\":{\"b\":{\"ExitNode\":true,\"DNSName\":\"\",\"HostName\":\"  os-name  \"}}}",
+      "output": {
+        "name": "os-name",
+        "online": false
+      }
+    },
+    {
+      "input": "{\"ExitNodeStatus\":{},\"Peer\":{\"b\":{\"ExitNode\":\"true\",\"HostName\":\"x\"}}}",
+      "output": {
+        "name": null,
+        "online": false
+      }
+    },
+    {
+      "input": "{\"ExitNodeStatus\":{\"Online\":false}}",
+      "output": {
+        "name": null,
+        "online": false
+      }
+    },
+    {
+      "input": "{\"ExitNodeStatus\":null}",
+      "output": {
+        "error": "TailscaleStatusParseError"
+      }
+    },
+    {
+      "input": "{\"ExitNodeStatus\":{\"Online\":true},\"Peer\":null}",
+      "output": {
+        "error": "TailscaleStatusParseError"
+      }
+    },
+    {
+      "input": "{\"Peer\":{\"b\":1}}",
+      "output": {
+        "error": "TailscaleStatusParseError"
+      }
+    },
+    {
+      "input": "not json",
+      "output": {
+        "error": "TailscaleStatusParseError"
+      }
+    }
+  ],
+  "sshEnabled": [
+    {
+      "input": "{\"RunSSH\":true,\"WantRunning\":true}",
+      "output": true
+    },
+    {
+      "input": "{\"RunSSH\":true}",
+      "output": true
+    },
+    {
+      "input": "{\"RunSSH\":true,\"WantRunning\":false}",
+      "output": false
+    },
+    {
+      "input": "{\"RunSSH\":\"true\"}",
+      "output": false
+    },
+    {
+      "input": "{}",
+      "output": false
+    },
+    {
+      "input": "null",
+      "output": {
+        "error": "TailscaleStatusParseError"
+      }
+    },
+    {
+      "input": "[]",
+      "output": {
+        "error": "TailscaleStatusParseError"
+      }
+    },
+    {
+      "input": "not json",
+      "output": {
+        "error": "TailscaleStatusParseError"
+      }
+    }
+  ],
+  "ipv4": [
+    {
+      "input": "100.64.0.0",
+      "output": true
+    },
+    {
+      "input": "100.127.255.255",
+      "output": true
+    },
+    {
+      "input": "100.63.0.1",
+      "output": false
+    },
+    {
+      "input": "100.128.0.1",
+      "output": false
+    },
+    {
+      "input": "192.168.1.1",
+      "output": false
+    },
+    {
+      "input": "100.64.0",
+      "output": false
+    },
+    {
+      "input": "100.64.0.1.2",
+      "output": false
+    },
+    {
+      "input": "100.64.0.1abc",
+      "output": true
+    },
+    {
+      "input": " 100. 64.0.1",
+      "output": true
+    },
+    {
+      "input": "100.64.-1.1",
+      "output": false
+    },
+    {
+      "input": "100.64.256.1",
+      "output": false
+    },
+    {
+      "input": "fd7a:115c:a1e0::1",
+      "output": false
+    },
+    {
+      "input": "",
+      "output": false
+    }
+  ],
+  "baseUrl": [
+    {
+      "input": {
+        "magicDnsName": "desktop.tail.ts.net"
+      },
+      "output": "https://desktop.tail.ts.net/"
+    },
+    {
+      "input": {
+        "magicDnsName": "Desktop.Tail.ts.net",
+        "servePort": 443
+      },
+      "output": "https://desktop.tail.ts.net/"
+    },
+    {
+      "input": {
+        "magicDnsName": "desktop.tail.ts.net",
+        "servePort": 8443
+      },
+      "output": "https://desktop.tail.ts.net:8443/"
+    },
+    {
+      "input": {
+        "magicDnsName": "desktop.tail.ts.net",
+        "servePort": 80
+      },
+      "output": "https://desktop.tail.ts.net:80/"
+    }
+  ],
+  "routes": [
+    {
+      "status": "{\"TCP\":{\"22\":{\"TCPForward\":\"localhost:3773\"},\"443\":{\"HTTPS\":true},\"8443\":{\"TCPForward\":\"127.0.0.1:3773\"},\"9000\":{\"TCPForward\":\"unix:/x\"}},\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:3773\"},\"/other\":{\"Proxy\":\"http://127.0.0.1:1\"},\"/files\":{\"Path\":\"/srv\"},\"/dead\":{\"Proxy\":\"3773\"}}},\"old.tail.ts.net:10000\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://localhost:3773\"}}},\"box.tail.ts.net:x\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:3773\"}}}},\"Services\":{\"svc:api\":{\"Web\":{\"api.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"3773\"}}}}}},\"Foreground\":{\"session\":{\"TCP\":{\"2222\":{\"TCPForward\":\"127.0.0.1:3773\"}}}}}",
+      "host": "127.0.0.1",
+      "port": 3773,
+      "routes": [
+        {
+          "servePort": 22,
+          "ambiguous": "localhost"
+        },
+        {
+          "servePort": 8443
+        },
+        {
+          "servePort": 443,
+          "mount": "/",
+          "host": "box.tail.ts.net"
+        },
+        {
+          "servePort": 443,
+          "mount": "/dead",
+          "host": "box.tail.ts.net"
+        },
+        {
+          "servePort": 10000,
+          "mount": "/",
+          "host": "old.tail.ts.net",
+          "ambiguous": "localhost"
+        },
+        {
+          "servePort": 443,
+          "mount": "/",
+          "host": "api.tail.ts.net",
+          "owner": "svc:api"
+        },
+        {
+          "servePort": 2222,
+          "owner": "foreground"
+        }
+      ]
+    },
+    {
+      "status": "{\"TCP\":{\"22\":{\"TCPForward\":\"localhost:3773\"},\"443\":{\"HTTPS\":true},\"8443\":{\"TCPForward\":\"127.0.0.1:3773\"},\"9000\":{\"TCPForward\":\"unix:/x\"}},\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:3773\"},\"/other\":{\"Proxy\":\"http://127.0.0.1:1\"},\"/files\":{\"Path\":\"/srv\"},\"/dead\":{\"Proxy\":\"3773\"}}},\"old.tail.ts.net:10000\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://localhost:3773\"}}},\"box.tail.ts.net:x\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:3773\"}}}},\"Services\":{\"svc:api\":{\"Web\":{\"api.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"3773\"}}}}}},\"Foreground\":{\"session\":{\"TCP\":{\"2222\":{\"TCPForward\":\"127.0.0.1:3773\"}}}}}",
+      "host": "::1",
+      "port": 3773,
+      "routes": [
+        {
+          "servePort": 22,
+          "ambiguous": "localhost"
+        },
+        {
+          "servePort": 10000,
+          "mount": "/",
+          "host": "old.tail.ts.net",
+          "ambiguous": "localhost"
+        }
+      ]
+    },
+    {
+      "status": "{\"TCP\":{\"22\":{\"TCPForward\":\"localhost:3773\"},\"443\":{\"HTTPS\":true},\"8443\":{\"TCPForward\":\"127.0.0.1:3773\"},\"9000\":{\"TCPForward\":\"unix:/x\"}},\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:3773\"},\"/other\":{\"Proxy\":\"http://127.0.0.1:1\"},\"/files\":{\"Path\":\"/srv\"},\"/dead\":{\"Proxy\":\"3773\"}}},\"old.tail.ts.net:10000\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://localhost:3773\"}}},\"box.tail.ts.net:x\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:3773\"}}}},\"Services\":{\"svc:api\":{\"Web\":{\"api.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"3773\"}}}}}},\"Foreground\":{\"session\":{\"TCP\":{\"2222\":{\"TCPForward\":\"127.0.0.1:3773\"}}}}}",
+      "host": "10.0.0.5",
+      "port": 3773,
+      "routes": [
+        {
+          "servePort": 22,
+          "ambiguous": "localhost"
+        },
+        {
+          "servePort": 10000,
+          "mount": "/",
+          "host": "old.tail.ts.net",
+          "ambiguous": "localhost"
+        }
+      ]
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:3773\"}}}}}",
+      "host": "127.0.0.1",
+      "port": 3773,
+      "routes": [
+        {
+          "servePort": 443,
+          "mount": "/",
+          "host": "box.tail.ts.net"
+        }
+      ]
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:3773\"}}}}}",
+      "host": "::1",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:3773\"}}}}}",
+      "host": "10.0.0.5",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://localhost:3773\"}}}}}",
+      "host": "127.0.0.1",
+      "port": 3773,
+      "routes": [
+        {
+          "servePort": 443,
+          "mount": "/",
+          "host": "box.tail.ts.net",
+          "ambiguous": "localhost"
+        }
+      ]
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://localhost:3773\"}}}}}",
+      "host": "::1",
+      "port": 3773,
+      "routes": [
+        {
+          "servePort": 443,
+          "mount": "/",
+          "host": "box.tail.ts.net",
+          "ambiguous": "localhost"
+        }
+      ]
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://localhost:3773\"}}}}}",
+      "host": "10.0.0.5",
+      "port": 3773,
+      "routes": [
+        {
+          "servePort": 443,
+          "mount": "/",
+          "host": "box.tail.ts.net",
+          "ambiguous": "localhost"
+        }
+      ]
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://[::1]:3773\"}}}}}",
+      "host": "127.0.0.1",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://[::1]:3773\"}}}}}",
+      "host": "::1",
+      "port": 3773,
+      "routes": [
+        {
+          "servePort": 443,
+          "mount": "/",
+          "host": "box.tail.ts.net"
+        }
+      ]
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://[::1]:3773\"}}}}}",
+      "host": "10.0.0.5",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://0.0.0.0:3773\"}}}}}",
+      "host": "127.0.0.1",
+      "port": 3773,
+      "routes": [
+        {
+          "servePort": 443,
+          "mount": "/",
+          "host": "box.tail.ts.net"
+        }
+      ]
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://0.0.0.0:3773\"}}}}}",
+      "host": "::1",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://0.0.0.0:3773\"}}}}}",
+      "host": "10.0.0.5",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://[::]:3773\"}}}}}",
+      "host": "127.0.0.1",
+      "port": 3773,
+      "routes": [
+        {
+          "servePort": 443,
+          "mount": "/",
+          "host": "box.tail.ts.net",
+          "ambiguous": "[::]"
+        }
+      ]
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://[::]:3773\"}}}}}",
+      "host": "::1",
+      "port": 3773,
+      "routes": [
+        {
+          "servePort": 443,
+          "mount": "/",
+          "host": "box.tail.ts.net",
+          "ambiguous": "[::]"
+        }
+      ]
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://[::]:3773\"}}}}}",
+      "host": "10.0.0.5",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://[::ffff:127.0.0.1]:3773\"}}}}}",
+      "host": "127.0.0.1",
+      "port": 3773,
+      "routes": [
+        {
+          "servePort": 443,
+          "mount": "/",
+          "host": "box.tail.ts.net"
+        }
+      ]
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://[::ffff:127.0.0.1]:3773\"}}}}}",
+      "host": "::1",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://[::ffff:127.0.0.1]:3773\"}}}}}",
+      "host": "10.0.0.5",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://[0:0:0:0:0:ffff:7f00:1]:3773\"}}}}}",
+      "host": "127.0.0.1",
+      "port": 3773,
+      "routes": [
+        {
+          "servePort": 443,
+          "mount": "/",
+          "host": "box.tail.ts.net"
+        }
+      ]
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://[0:0:0:0:0:ffff:7f00:1]:3773\"}}}}}",
+      "host": "::1",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://[0:0:0:0:0:ffff:7f00:1]:3773\"}}}}}",
+      "host": "10.0.0.5",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.1:3773\"}}}}}",
+      "host": "127.0.0.1",
+      "port": 3773,
+      "routes": [
+        {
+          "servePort": 443,
+          "mount": "/",
+          "host": "box.tail.ts.net",
+          "ambiguous": "127.1"
+        }
+      ]
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.1:3773\"}}}}}",
+      "host": "::1",
+      "port": 3773,
+      "routes": [
+        {
+          "servePort": 443,
+          "mount": "/",
+          "host": "box.tail.ts.net",
+          "ambiguous": "127.1"
+        }
+      ]
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.1:3773\"}}}}}",
+      "host": "10.0.0.5",
+      "port": 3773,
+      "routes": [
+        {
+          "servePort": 443,
+          "mount": "/",
+          "host": "box.tail.ts.net",
+          "ambiguous": "127.1"
+        }
+      ]
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://box.1:3773\"}}}}}",
+      "host": "127.0.0.1",
+      "port": 3773,
+      "routes": [
+        {
+          "servePort": 443,
+          "mount": "/",
+          "host": "box.tail.ts.net",
+          "ambiguous": "box.1"
+        }
+      ]
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://box.1:3773\"}}}}}",
+      "host": "::1",
+      "port": 3773,
+      "routes": [
+        {
+          "servePort": 443,
+          "mount": "/",
+          "host": "box.tail.ts.net",
+          "ambiguous": "box.1"
+        }
+      ]
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://box.1:3773\"}}}}}",
+      "host": "10.0.0.5",
+      "port": 3773,
+      "routes": [
+        {
+          "servePort": 443,
+          "mount": "/",
+          "host": "box.tail.ts.net",
+          "ambiguous": "box.1"
+        }
+      ]
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"https+insecure://127.0.0.1:3773/path\"}}}}}",
+      "host": "127.0.0.1",
+      "port": 3773,
+      "routes": [
+        {
+          "servePort": 443,
+          "mount": "/",
+          "host": "box.tail.ts.net"
+        }
+      ]
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"https+insecure://127.0.0.1:3773/path\"}}}}}",
+      "host": "::1",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"https+insecure://127.0.0.1:3773/path\"}}}}}",
+      "host": "10.0.0.5",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"https://127.0.0.1\"}}}}}",
+      "host": "127.0.0.1",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"https://127.0.0.1\"}}}}}",
+      "host": "::1",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"https://127.0.0.1\"}}}}}",
+      "host": "10.0.0.5",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://user:pw@127.0.0.1:03773/x?y#z\"}}}}}",
+      "host": "127.0.0.1",
+      "port": 3773,
+      "routes": [
+        {
+          "servePort": 443,
+          "mount": "/",
+          "host": "box.tail.ts.net"
+        }
+      ]
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://user:pw@127.0.0.1:03773/x?y#z\"}}}}}",
+      "host": "::1",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://user:pw@127.0.0.1:03773/x?y#z\"}}}}}",
+      "host": "10.0.0.5",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"127.0.0.1:3773\"}}}}}",
+      "host": "127.0.0.1",
+      "port": 3773,
+      "routes": [
+        {
+          "servePort": 443,
+          "mount": "/",
+          "host": "box.tail.ts.net"
+        }
+      ]
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"127.0.0.1:3773\"}}}}}",
+      "host": "::1",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"127.0.0.1:3773\"}}}}}",
+      "host": "10.0.0.5",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"3773\"}}}}}",
+      "host": "127.0.0.1",
+      "port": 3773,
+      "routes": [
+        {
+          "servePort": 443,
+          "mount": "/",
+          "host": "box.tail.ts.net"
+        }
+      ]
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"3773\"}}}}}",
+      "host": "::1",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"3773\"}}}}}",
+      "host": "10.0.0.5",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"unix:/run/t3.sock\"}}}}}",
+      "host": "127.0.0.1",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"unix:/run/t3.sock\"}}}}}",
+      "host": "::1",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"unix:/run/t3.sock\"}}}}}",
+      "host": "10.0.0.5",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://10.0.0.5:3773\"}}}}}",
+      "host": "127.0.0.1",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://10.0.0.5:3773\"}}}}}",
+      "host": "::1",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://10.0.0.5:3773\"}}}}}",
+      "host": "10.0.0.5",
+      "port": 3773,
+      "routes": [
+        {
+          "servePort": 443,
+          "mount": "/",
+          "host": "box.tail.ts.net"
+        }
+      ]
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:9999\"}}}}}",
+      "host": "127.0.0.1",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:9999\"}}}}}",
+      "host": "::1",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:9999\"}}}}}",
+      "host": "10.0.0.5",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"HTTP://LocalHost.:3773\"}}}}}",
+      "host": "127.0.0.1",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"HTTP://LocalHost.:3773\"}}}}}",
+      "host": "::1",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"HTTP://LocalHost.:3773\"}}}}}",
+      "host": "10.0.0.5",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{}",
+      "host": "127.0.0.1",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{}",
+      "host": "::1",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{}",
+      "host": "10.0.0.5",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "null",
+      "host": "127.0.0.1",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "null",
+      "host": "::1",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "null",
+      "host": "10.0.0.5",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "[]",
+      "host": "127.0.0.1",
+      "port": 3773,
+      "routes": null
+    },
+    {
+      "status": "[]",
+      "host": "::1",
+      "port": 3773,
+      "routes": null
+    },
+    {
+      "status": "[]",
+      "host": "10.0.0.5",
+      "port": 3773,
+      "routes": null
+    },
+    {
+      "status": "{\"TCP\":null}",
+      "host": "127.0.0.1",
+      "port": 3773,
+      "routes": null
+    },
+    {
+      "status": "{\"TCP\":null}",
+      "host": "::1",
+      "port": 3773,
+      "routes": null
+    },
+    {
+      "status": "{\"TCP\":null}",
+      "host": "10.0.0.5",
+      "port": 3773,
+      "routes": null
+    },
+    {
+      "status": "{\"TCP\":{\"443\":{\"TCPForward\":null}}}",
+      "host": "127.0.0.1",
+      "port": 3773,
+      "routes": null
+    },
+    {
+      "status": "{\"TCP\":{\"443\":{\"TCPForward\":null}}}",
+      "host": "::1",
+      "port": 3773,
+      "routes": null
+    },
+    {
+      "status": "{\"TCP\":{\"443\":{\"TCPForward\":null}}}",
+      "host": "10.0.0.5",
+      "port": 3773,
+      "routes": null
+    },
+    {
+      "status": "{\"Web\":{\"box:443\":{\"Handlers\":{\"/\":{\"Proxy\":1}}}}}",
+      "host": "127.0.0.1",
+      "port": 3773,
+      "routes": null
+    },
+    {
+      "status": "{\"Web\":{\"box:443\":{\"Handlers\":{\"/\":{\"Proxy\":1}}}}}",
+      "host": "::1",
+      "port": 3773,
+      "routes": null
+    },
+    {
+      "status": "{\"Web\":{\"box:443\":{\"Handlers\":{\"/\":{\"Proxy\":1}}}}}",
+      "host": "10.0.0.5",
+      "port": 3773,
+      "routes": null
+    },
+    {
+      "status": "{\"Web\":{\"box:443\":{}}}",
+      "host": "127.0.0.1",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{\"Web\":{\"box:443\":{}}}",
+      "host": "::1",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "{\"Web\":{\"box:443\":{}}}",
+      "host": "10.0.0.5",
+      "port": 3773,
+      "routes": []
+    },
+    {
+      "status": "not json",
+      "host": "127.0.0.1",
+      "port": 3773,
+      "routes": null
+    },
+    {
+      "status": "not json",
+      "host": "::1",
+      "port": 3773,
+      "routes": null
+    },
+    {
+      "status": "not json",
+      "host": "10.0.0.5",
+      "port": 3773,
+      "routes": null
+    }
+  ],
+  "holders": [
+    {
+      "status": "{\"TCP\":{\"10001\":{\"TCPForward\":\"127.0.0.1:1\"}},\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:3773\"}}},\"box.tail.ts.net:8443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://10.0.0.9:3773\"}}},\"box.tail.ts.net:8444\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://LOCALHOST.:5000\"}}},\"box.tail.ts.net:8445\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://[::1]:5000\"}}},\"box.tail.ts.net:8446\":{\"Handlers\":{\"/\":{}}},\"box.tail.ts.net:8447\":{\"Handlers\":{\"/sub\":{\"Proxy\":\"3773\"}}},\"box.tail.ts.net:10001\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.2:4000\"}}}},\"Services\":{\"svc:api\":{\"Web\":{\"api.tail.ts.net:9443\":{\"Handlers\":{\"/\":{\"Proxy\":\"3773\"}}}}}}}",
+      "servePort": 443,
+      "holders": [
+        {
+          "ours": true
+        }
+      ]
+    },
+    {
+      "status": "{\"TCP\":{\"10001\":{\"TCPForward\":\"127.0.0.1:1\"}},\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:3773\"}}},\"box.tail.ts.net:8443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://10.0.0.9:3773\"}}},\"box.tail.ts.net:8444\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://LOCALHOST.:5000\"}}},\"box.tail.ts.net:8445\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://[::1]:5000\"}}},\"box.tail.ts.net:8446\":{\"Handlers\":{\"/\":{}}},\"box.tail.ts.net:8447\":{\"Handlers\":{\"/sub\":{\"Proxy\":\"3773\"}}},\"box.tail.ts.net:10001\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.2:4000\"}}}},\"Services\":{\"svc:api\":{\"Web\":{\"api.tail.ts.net:9443\":{\"Handlers\":{\"/\":{\"Proxy\":\"3773\"}}}}}}}",
+      "servePort": 8443,
+      "holders": [
+        {
+          "ours": false
+        }
+      ]
+    },
+    {
+      "status": "{\"TCP\":{\"10001\":{\"TCPForward\":\"127.0.0.1:1\"}},\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:3773\"}}},\"box.tail.ts.net:8443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://10.0.0.9:3773\"}}},\"box.tail.ts.net:8444\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://LOCALHOST.:5000\"}}},\"box.tail.ts.net:8445\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://[::1]:5000\"}}},\"box.tail.ts.net:8446\":{\"Handlers\":{\"/\":{}}},\"box.tail.ts.net:8447\":{\"Handlers\":{\"/sub\":{\"Proxy\":\"3773\"}}},\"box.tail.ts.net:10001\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.2:4000\"}}}},\"Services\":{\"svc:api\":{\"Web\":{\"api.tail.ts.net:9443\":{\"Handlers\":{\"/\":{\"Proxy\":\"3773\"}}}}}}}",
+      "servePort": 8444,
+      "holders": [
+        {
+          "ours": false,
+          "loopback": {
+            "host": "localhost",
+            "port": 5000
+          }
+        }
+      ]
+    },
+    {
+      "status": "{\"TCP\":{\"10001\":{\"TCPForward\":\"127.0.0.1:1\"}},\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:3773\"}}},\"box.tail.ts.net:8443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://10.0.0.9:3773\"}}},\"box.tail.ts.net:8444\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://LOCALHOST.:5000\"}}},\"box.tail.ts.net:8445\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://[::1]:5000\"}}},\"box.tail.ts.net:8446\":{\"Handlers\":{\"/\":{}}},\"box.tail.ts.net:8447\":{\"Handlers\":{\"/sub\":{\"Proxy\":\"3773\"}}},\"box.tail.ts.net:10001\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.2:4000\"}}}},\"Services\":{\"svc:api\":{\"Web\":{\"api.tail.ts.net:9443\":{\"Handlers\":{\"/\":{\"Proxy\":\"3773\"}}}}}}}",
+      "servePort": 8445,
+      "holders": [
+        {
+          "ours": false,
+          "loopback": {
+            "host": "::1",
+            "port": 5000
+          }
+        }
+      ]
+    },
+    {
+      "status": "{\"TCP\":{\"10001\":{\"TCPForward\":\"127.0.0.1:1\"}},\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:3773\"}}},\"box.tail.ts.net:8443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://10.0.0.9:3773\"}}},\"box.tail.ts.net:8444\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://LOCALHOST.:5000\"}}},\"box.tail.ts.net:8445\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://[::1]:5000\"}}},\"box.tail.ts.net:8446\":{\"Handlers\":{\"/\":{}}},\"box.tail.ts.net:8447\":{\"Handlers\":{\"/sub\":{\"Proxy\":\"3773\"}}},\"box.tail.ts.net:10001\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.2:4000\"}}}},\"Services\":{\"svc:api\":{\"Web\":{\"api.tail.ts.net:9443\":{\"Handlers\":{\"/\":{\"Proxy\":\"3773\"}}}}}}}",
+      "servePort": 8446,
+      "holders": [
+        {
+          "ours": false
+        }
+      ]
+    },
+    {
+      "status": "{\"TCP\":{\"10001\":{\"TCPForward\":\"127.0.0.1:1\"}},\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:3773\"}}},\"box.tail.ts.net:8443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://10.0.0.9:3773\"}}},\"box.tail.ts.net:8444\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://LOCALHOST.:5000\"}}},\"box.tail.ts.net:8445\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://[::1]:5000\"}}},\"box.tail.ts.net:8446\":{\"Handlers\":{\"/\":{}}},\"box.tail.ts.net:8447\":{\"Handlers\":{\"/sub\":{\"Proxy\":\"3773\"}}},\"box.tail.ts.net:10001\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.2:4000\"}}}},\"Services\":{\"svc:api\":{\"Web\":{\"api.tail.ts.net:9443\":{\"Handlers\":{\"/\":{\"Proxy\":\"3773\"}}}}}}}",
+      "servePort": 8447,
+      "holders": []
+    },
+    {
+      "status": "{\"TCP\":{\"10001\":{\"TCPForward\":\"127.0.0.1:1\"}},\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:3773\"}}},\"box.tail.ts.net:8443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://10.0.0.9:3773\"}}},\"box.tail.ts.net:8444\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://LOCALHOST.:5000\"}}},\"box.tail.ts.net:8445\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://[::1]:5000\"}}},\"box.tail.ts.net:8446\":{\"Handlers\":{\"/\":{}}},\"box.tail.ts.net:8447\":{\"Handlers\":{\"/sub\":{\"Proxy\":\"3773\"}}},\"box.tail.ts.net:10001\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.2:4000\"}}}},\"Services\":{\"svc:api\":{\"Web\":{\"api.tail.ts.net:9443\":{\"Handlers\":{\"/\":{\"Proxy\":\"3773\"}}}}}}}",
+      "servePort": 9443,
+      "holders": []
+    },
+    {
+      "status": "{\"TCP\":{\"10001\":{\"TCPForward\":\"127.0.0.1:1\"}},\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:3773\"}}},\"box.tail.ts.net:8443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://10.0.0.9:3773\"}}},\"box.tail.ts.net:8444\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://LOCALHOST.:5000\"}}},\"box.tail.ts.net:8445\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://[::1]:5000\"}}},\"box.tail.ts.net:8446\":{\"Handlers\":{\"/\":{}}},\"box.tail.ts.net:8447\":{\"Handlers\":{\"/sub\":{\"Proxy\":\"3773\"}}},\"box.tail.ts.net:10001\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.2:4000\"}}}},\"Services\":{\"svc:api\":{\"Web\":{\"api.tail.ts.net:9443\":{\"Handlers\":{\"/\":{\"Proxy\":\"3773\"}}}}}}}",
+      "servePort": 10001,
+      "holders": [
+        {
+          "ours": false
+        },
+        {
+          "ours": false,
+          "loopback": {
+            "host": "127.0.0.2",
+            "port": 4000
+          }
+        }
+      ]
+    },
+    {
+      "status": "{\"TCP\":{\"10001\":{\"TCPForward\":\"127.0.0.1:1\"}},\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:3773\"}}},\"box.tail.ts.net:8443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://10.0.0.9:3773\"}}},\"box.tail.ts.net:8444\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://LOCALHOST.:5000\"}}},\"box.tail.ts.net:8445\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://[::1]:5000\"}}},\"box.tail.ts.net:8446\":{\"Handlers\":{\"/\":{}}},\"box.tail.ts.net:8447\":{\"Handlers\":{\"/sub\":{\"Proxy\":\"3773\"}}},\"box.tail.ts.net:10001\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.2:4000\"}}}},\"Services\":{\"svc:api\":{\"Web\":{\"api.tail.ts.net:9443\":{\"Handlers\":{\"/\":{\"Proxy\":\"3773\"}}}}}}}",
+      "servePort": 1,
+      "holders": []
+    },
+    {
+      "status": "null",
+      "servePort": 443,
+      "holders": []
+    },
+    {
+      "status": "not json",
+      "servePort": 443,
+      "holders": null
+    }
+  ],
+  "offArgs": [
+    {
+      "route": {
+        "servePort": 443,
+        "mount": "/"
+      },
+      "args": ["serve", "--https=443", "--set-path=/", "off"]
+    },
+    {
+      "route": {
+        "servePort": 8443
+      },
+      "args": ["serve", "--tcp=8443", "off"]
+    },
+    {
+      "route": {
+        "servePort": 443,
+        "mount": "/a",
+        "owner": "svc:api"
+      },
+      "args": ["serve", "--service=svc:api", "--https=443", "--set-path=/a", "off"]
+    },
+    {
+      "route": {
+        "servePort": 22,
+        "owner": "svc:api"
+      },
+      "args": ["serve", "--service=svc:api", "--tcp=22", "off"]
+    },
+    {
+      "route": {
+        "servePort": 443,
+        "mount": "/",
+        "owner": "foreground"
+      },
+      "args": null
+    }
+  ],
+  "diagnostics": [
+    {
+      "stderr": "error: handler does not exist",
+      "diagnostic": "no-existing-handler",
+      "message": "tailscale status exited with code 1."
+    },
+    {
+      "stderr": "Logged out. Not logged in",
+      "diagnostic": "not-logged-in",
+      "message": "tailscale status exited with code 1."
+    },
+    {
+      "stderr": "needs login",
+      "diagnostic": "not-logged-in",
+      "message": "tailscale status exited with code 1."
+    },
+    {
+      "stderr": "tailscale is stopped",
+      "diagnostic": "not-running",
+      "message": "tailscale status exited with code 1."
+    },
+    {
+      "stderr": "Tailscale doesn't appear to be running",
+      "diagnostic": "not-running",
+      "message": "tailscale status exited with code 1."
+    },
+    {
+      "stderr": "tailscaled: The system cannot find the file specified.",
+      "diagnostic": "not-running",
+      "message": "tailscale status exited with code 1."
+    },
+    {
+      "stderr": "failed to connect to local tailscaled; dial unix: connect: connection refused",
+      "diagnostic": "not-running",
+      "message": "tailscale status exited with code 1."
+    },
+    {
+      "stderr": "Failed to connect to local Tailscale daemon\ndial: no such file or directory",
+      "diagnostic": "not-running",
+      "message": "tailscale status exited with code 1."
+    },
+    {
+      "stderr": "failed to connect to local tailscale: permission denied",
+      "diagnostic": "permission-denied",
+      "message": "tailscale status exited with code 1."
+    },
+    {
+      "stderr": "Access denied: serve config denied",
+      "diagnostic": "permission-denied",
+      "message": "tailscale status exited with code 1."
+    },
+    {
+      "stderr": "must be root",
+      "diagnostic": "permission-denied",
+      "message": "tailscale status exited with code 1."
+    },
+    {
+      "stderr": "proxy error: this build doesn't support connecting to remote destinations",
+      "diagnostic": "unsupported-target",
+      "message": "tailscale status exited with code 1."
+    },
+    {
+      "stderr": "something else tskey-secret",
+      "diagnostic": "unknown",
+      "message": "tailscale status exited with code 1."
+    },
+    {
+      "stderr": "  \n",
+      "diagnostic": null,
+      "message": "tailscale status exited with code 1."
+    },
+    {
+      "stderr": "",
+      "diagnostic": null,
+      "message": "tailscale status exited with code 1."
+    }
+  ],
+  "ensure": [
+    {
+      "input": {
+        "localPort": 3773
+      },
+      "status": "{}",
+      "calls": ["status --json", "serve --bg --https=443 http://127.0.0.1:3773"],
+      "error": null
+    },
+    {
+      "input": {
+        "localPort": 3773,
+        "servePort": 8443,
+        "localHost": "[::1]"
+      },
+      "status": "not json",
+      "calls": ["status --json", "serve --bg --https=8443 http://[::1]:3773"],
+      "error": null
+    },
+    {
+      "input": {
+        "localPort": 3773
+      },
+      "status": "{\"Self\":{\"CapMap\":{}}}",
+      "calls": ["status --json"],
+      "error": "Tailscale Serve needs HTTPS enabled on the tailnet. Enable HTTPS certificates at https://login.tailscale.com/admin/dns."
+    }
+  ],
+  "disable": [
+    {
+      "calls": ["serve --https=8443 --set-path=/ off"],
+      "error": null
+    },
+    {
+      "calls": ["serve --tcp=22 off"],
+      "error": null
+    }
+  ],
+  "localTarget": [
+    {
+      "state": {
+        "port": 3773
+      },
+      "target": {
+        "localPort": 3773,
+        "localHost": null
+      }
+    },
+    {
+      "state": {
+        "port": 3773,
+        "host": "127.0.0.1"
+      },
+      "target": {
+        "localPort": 3773,
+        "localHost": "127.0.0.1"
+      }
+    },
+    {
+      "state": {
+        "port": 3773,
+        "host": "0.0.0.0"
+      },
+      "target": {
+        "localPort": 3773,
+        "localHost": null
+      }
+    },
+    {
+      "state": {
+        "port": 3773,
+        "host": "::"
+      },
+      "target": {
+        "localPort": 3773,
+        "localHost": null
+      }
+    },
+    {
+      "state": {
+        "port": 3773,
+        "host": "::1"
+      },
+      "target": {
+        "localPort": 3773,
+        "localHost": "[::1]"
+      }
+    },
+    {
+      "state": {
+        "port": 3773,
+        "host": "100.64.0.1"
+      },
+      "target": {
+        "localPort": 3773,
+        "localHost": "100.64.0.1"
+      }
+    },
+    {
+      "state": {
+        "port": 3773,
+        "devUrl": "http://localhost:5733/"
+      },
+      "target": {
+        "localPort": 5733,
+        "localHost": null
+      }
+    },
+    {
+      "state": {
+        "port": 3773,
+        "devUrl": "http://127.0.0.1/"
+      },
+      "target": {
+        "localPort": 80,
+        "localHost": null
+      }
+    },
+    {
+      "state": {
+        "port": 3773,
+        "devUrl": "http://[::1]:5733/"
+      },
+      "target": {
+        "localPort": 5733,
+        "localHost": "[::1]"
+      }
+    },
+    {
+      "state": {
+        "port": 3773,
+        "devUrl": "http://10.0.0.5:5733/"
+      },
+      "target": {
+        "localPort": 5733,
+        "localHost": "10.0.0.5"
+      }
+    },
+    {
+      "state": {
+        "port": 3773,
+        "devUrl": "https://dev.example.test/"
+      },
+      "target": {
+        "error": "Tailscale Serve can only proxy plain-HTTP local targets, and this dev server runs at https://dev.example.test/. Pair without --tailscale instead."
+      }
+    }
+  ],
+  "pairMessages": {
+    "unavailable": "Could not talk to Tailscale. Is tailscaled running? Try `tailscale status`.",
+    "noMagicDns": "This machine has no MagicDNS name. Run `tailscale up` and enable MagicDNS.",
+    "serveNotEnabled": "Tailscale Serve is not enabled on your tailnet. Enable HTTPS certificates at https://login.tailscale.com/admin/dns, then run this command again.",
+    "otherEnvironment": "Tailscale Serve on HTTPS port 8443 already fronts a different T3 Code server. Pass --tailscale-serve-port to publish this one on another port.",
+    "serveFailed": "tailscale serve failed for HTTPS port 8443. Run `tailscale serve --https=8443 --bg <local-url>` by hand to see why.",
+    "operatorRequired": "Tailscale refused the Serve config because this user is not its operator. Run `sudo tailscale set --operator=$USER` once, then run this command again.",
+    "targetRefused": "This Tailscale install can only proxy to localhost, and the server listens on 100.64.0.1. Restart it with `--host 127.0.0.1` or `--host 0.0.0.0`, then run this command again.",
+    "portOccupied": "HTTPS port 8443 on the tailnet already serves something that is not a T3 Code server. Pass --tailscale-serve-port to publish this one on another port.",
+    "notProxiable": "Tailscale Serve can only proxy plain-HTTP local targets, and this dev server runs at https://dev.test/. Pair without --tailscale instead."
+  },
+  "close": [
+    {
+      "name": "allowed",
+      "policy": {
+        "organization": "Acme",
+        "limits": {}
+      },
+      "canListen": true,
+      "replies": {},
+      "calls": [],
+      "error": null
+    },
+    {
+      "name": "unbindable",
+      "policy": {
+        "organization": "Acme",
+        "limits": {
+          "clients": ["local-browser"]
+        }
+      },
+      "canListen": false,
+      "replies": {},
+      "calls": [],
+      "error": "Acme's policy does not allow remote clients, so the server does not start while it cannot bind 127.0.0.1:3773; if another app holds that port, the server would take over its Tailscale Serve routes."
+    },
+    {
+      "name": "no routes",
+      "policy": {
+        "organization": "Acme",
+        "limits": {
+          "clients": ["local-browser"]
+        }
+      },
+      "canListen": true,
+      "replies": {
+        "serve status": [
+          {
+            "stdout": "{}"
+          }
+        ]
+      },
+      "calls": ["serve status --json"],
+      "error": null
+    },
+    {
+      "name": "no cli",
+      "policy": {
+        "organization": "Acme",
+        "limits": {
+          "clients": ["local-browser"]
+        }
+      },
+      "canListen": true,
+      "replies": {
+        "serve status": [
+          {
+            "missing": true
+          }
+        ]
+      },
+      "calls": ["serve status --json"],
+      "error": null
+    },
+    {
+      "name": "not running",
+      "policy": {
+        "organization": "Acme",
+        "limits": {
+          "clients": ["local-browser"]
+        }
+      },
+      "canListen": true,
+      "replies": {
+        "serve status": [
+          {
+            "code": 1,
+            "stderr": "tailscale is stopped"
+          }
+        ]
+      },
+      "calls": ["serve status --json"],
+      "error": null
+    },
+    {
+      "name": "logged out",
+      "policy": {
+        "organization": "Acme",
+        "limits": {
+          "clients": ["local-browser"]
+        }
+      },
+      "canListen": true,
+      "replies": {
+        "serve status": [
+          {
+            "code": 1,
+            "stderr": "not logged in"
+          }
+        ]
+      },
+      "calls": ["serve status --json"],
+      "error": null
+    },
+    {
+      "name": "unreadable",
+      "policy": {
+        "organization": "Acme",
+        "limits": {
+          "clients": ["local-browser"]
+        }
+      },
+      "canListen": true,
+      "replies": {
+        "serve status": [
+          {
+            "code": 1,
+            "stderr": "boom"
+          }
+        ]
+      },
+      "calls": ["serve status --json"],
+      "error": "Acme's policy does not allow remote clients, so the server does not start until Tailscale Serve can be checked."
+    },
+    {
+      "name": "bad json",
+      "policy": {
+        "organization": "Acme",
+        "limits": {
+          "clients": ["local-browser"]
+        }
+      },
+      "canListen": true,
+      "replies": {
+        "serve status": [
+          {
+            "stdout": "nope"
+          }
+        ]
+      },
+      "calls": ["serve status --json"],
+      "error": "Acme's policy does not allow remote clients, so the server does not start until Tailscale Serve can be checked."
+    },
+    {
+      "name": "closes ours",
+      "policy": {
+        "organization": "Acme",
+        "limits": {
+          "clients": ["local-browser"]
+        }
+      },
+      "canListen": true,
+      "replies": {
+        "serve status": [
+          {
+            "stdout": "{\"TCP\":{\"22\":{\"TCPForward\":\"127.0.0.1:3773\"}},\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:3773\"}}}}}"
+          },
+          {
+            "stdout": "{}"
+          }
+        ],
+        "status": [
+          {
+            "stdout": "{\"Self\":{\"DNSName\":\"box.tail.ts.net.\"}}"
+          }
+        ]
+      },
+      "calls": [
+        "serve status --json",
+        "status --json",
+        "serve --tcp=22 off",
+        "serve --https=443 --set-path=/ off",
+        "serve status --json"
+      ],
+      "error": null
+    },
+    {
+      "name": "off leaves it",
+      "policy": {
+        "organization": "Acme",
+        "limits": {
+          "clients": ["local-browser"]
+        }
+      },
+      "canListen": true,
+      "replies": {
+        "serve status": [
+          {
+            "stdout": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:3773\"}}}}}"
+          }
+        ],
+        "status": [
+          {
+            "stdout": "{\"Self\":{\"DNSName\":\"box.tail.ts.net.\"}}"
+          }
+        ]
+      },
+      "calls": [
+        "serve status --json",
+        "status --json",
+        "serve --https=443 --set-path=/ off",
+        "serve status --json"
+      ],
+      "error": "Acme's policy does not allow remote clients, so the server does not start while Tailscale Serve forwards port 443 at / here; turn it off with \"tailscale serve --https=443 --set-path=/ off\"."
+    },
+    {
+      "name": "former name",
+      "policy": {
+        "organization": "Acme",
+        "limits": {
+          "clients": ["local-browser"]
+        }
+      },
+      "canListen": true,
+      "replies": {
+        "serve status": [
+          {
+            "stdout": "{\"Web\":{\"old.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:3773\"}}}}}"
+          }
+        ],
+        "status": [
+          {
+            "stdout": "{\"Self\":{\"DNSName\":\"box.tail.ts.net.\"}}"
+          }
+        ]
+      },
+      "calls": ["serve status --json", "status --json", "serve status --json"],
+      "error": "Acme's policy does not allow remote clients, so the server does not start while Tailscale Serve forwards port 443 at / here under old.tail.ts.net, a former name of this machine, which \"tailscale serve ... off\" cannot reach; run \"tailscale serve reset\" and set up your other routes again."
+    },
+    {
+      "name": "name unknown",
+      "policy": {
+        "organization": "Acme",
+        "limits": {
+          "clients": ["local-browser"]
+        }
+      },
+      "canListen": true,
+      "replies": {
+        "serve status": [
+          {
+            "stdout": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:3773\"}}}}}"
+          }
+        ],
+        "status": [
+          {
+            "code": 1,
+            "stderr": "boom"
+          }
+        ]
+      },
+      "calls": ["serve status --json", "status --json", "serve status --json"],
+      "error": "Acme's policy does not allow remote clients, so the server does not start while Tailscale Serve forwards port 443 at / here under box.tail.ts.net; if that is this machine's current name, turn it off with \"tailscale serve --https=443 --set-path=/ off\"."
+    },
+    {
+      "name": "ambiguous foreground and service",
+      "policy": {
+        "organization": "Acme",
+        "limits": {
+          "clients": ["local-browser"]
+        }
+      },
+      "canListen": true,
+      "replies": {
+        "serve status": [
+          {
+            "stdout": "{\"Web\":{\"box.tail.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://localhost:3773\"}}}},\"Services\":{\"svc:api\":{\"TCP\":{\"25\":{\"TCPForward\":\"127.0.0.1:3773\"}}}},\"Foreground\":{\"s\":{\"Web\":{\"box.tail.ts.net:8443\":{\"Handlers\":{\"/\":{\"Proxy\":\"3773\"}}}}}}}"
+          }
+        ],
+        "status": [
+          {
+            "stdout": "{\"Self\":{\"DNSName\":\"box.tail.ts.net.\"}}"
+          }
+        ]
+      },
+      "calls": ["serve status --json", "status --json", "serve status --json"],
+      "error": "Acme's policy does not allow remote clients, so the server does not start while Tailscale Serve forwards port 443 at / here, and its target localhost might be another service on this port; check it, then turn it off with \"tailscale serve --https=443 --set-path=/ off\", and port 25 here; turn it off with \"tailscale serve --service=svc:api --tcp=25 off\", and port 8443 at / here; stop the \"tailscale serve\" command that runs it."
+    }
+  ],
+  "refusals": {
+    "serveFlag": "Acme's policy does not allow remote clients, so Tailscale Serve cannot be turned on.",
+    "pair": "Acme's policy does not allow remote clients, so Tailscale Serve cannot be turned on."
+  }
+}

@@ -44,6 +44,7 @@ pub(in crate::serve) async fn handle(authority: Arc<Authority>, request: Request
     };
     let headers = request.headers().clone();
     let url = proof_url(&request);
+    let ip = super::super::client_ip(&request);
     if !headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
@@ -122,8 +123,8 @@ pub(in crate::serve) async fn handle(authority: Arc<Authority>, request: Request
         .map(str::to_owned);
     match tokio::task::spawn_blocking(move || {
         match thumbprint {
-            Some(thumbprint) => exchange(&authority, form, scopes, thumbprint, user_agent),
-            None => exchange_pairing(&authority, form, scopes, user_agent),
+            Some(thumbprint) => exchange(&authority, form, scopes, thumbprint, user_agent, ip),
+            None => exchange_pairing(&authority, form, scopes, user_agent, ip),
         }
         .map_err(|_| ())
     })
@@ -295,6 +296,7 @@ fn exchange_pairing(
     form: ExchangeForm,
     requested: Option<Vec<String>>,
     user_agent: Option<String>,
+    ip: Option<String>,
 ) -> Result<Exchange> {
     let credential: String = form
         .subject_token
@@ -335,11 +337,11 @@ fn exchange_pairing(
     )?;
     tx.execute(
         "INSERT INTO auth_sessions(session_id,subject,scopes,method,client_label,client_device_type,
-         client_os,client_user_agent,issued_at,expires_at) VALUES (?1,?2,?3,'bearer-access-token',?4,?5,?6,?7,?8,?9)",
+         client_os,client_user_agent,issued_at,expires_at,client_ip_address) VALUES (?1,?2,?3,'bearer-access-token',?4,?5,?6,?7,?8,?9,?10)",
         params![sid, subject, serde_json::to_string(&scopes)?,
             label.as_deref().or(form.client_label.as_deref().map(str::trim)),
             form.client_device_type.as_deref().unwrap_or("unknown"),
-            form.client_os.as_deref().map(str::trim), user_agent, stamp, iso(exp)?],
+            form.client_os.as_deref().map(str::trim), user_agent, stamp, iso(exp)?, ip],
     )?;
     let token = authority.sign(&json!({
         "v":1,"kind":"session","sid":sid,"sub":subject,"scopes":scopes,
@@ -358,6 +360,7 @@ fn exchange(
     requested: Option<Vec<String>>,
     thumbprint: String,
     user_agent: Option<String>,
+    ip: Option<String>,
 ) -> Result<Exchange> {
     let credential: String = form
         .subject_token
@@ -418,10 +421,10 @@ fn exchange(
     )?;
     tx.execute(
         "INSERT INTO auth_sessions(session_id,subject,scopes,method,proof_key_thumbprint,client_label,client_device_type,
-         client_os,client_user_agent,issued_at,expires_at) VALUES (?1,'cloud-connect',?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+         client_os,client_user_agent,issued_at,expires_at,client_ip_address) VALUES (?1,'cloud-connect',?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
         params![sid, serde_json::to_string(&scopes)?, DPOP, thumbprint,
             label.as_deref().or(form.client_label.as_deref().map(str::trim)), device_type,
-            form.client_os.as_deref().map(str::trim), user_agent, stamp, iso(exp)?],
+            form.client_os.as_deref().map(str::trim), user_agent, stamp, iso(exp)?, ip],
     )?;
     tx.execute(
         "INSERT INTO auth_connect_devices(proof_key_thumbprint,client_json,approved_at) VALUES (?1,?2,?3)

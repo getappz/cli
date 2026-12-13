@@ -114,8 +114,10 @@ pub(super) fn state(dir: &Path, diagnostics: bool) -> Value {
     let settings = client_settings(&saved);
     let providers = super::usage::client_providers(dir, &saved, diagnostics);
     let (keybindings, issues) = super::keybindings::load(dir);
-    json!({"settings":settings,"providers":providers,"keybindings":keybindings,"issues":issues,
-        "editors":super::editors::config()})
+    let mut state = json!({"settings":settings,"providers":providers,"keybindings":keybindings,"issues":issues,
+        "editors":super::editors::config()});
+    super::tailscale::discovery::add_to(&mut state);
+    state
 }
 
 pub(crate) fn effective_saved_settings(dir: &Path) -> Value {
@@ -1199,6 +1201,11 @@ pub(super) fn snapshot(dir: &Path, base: &Value, mut state: Value) -> Value {
     config["settings"] = settings;
     config["keybindings"] = state["keybindings"].take();
     config["issues"] = state["issues"].take();
+    for key in ["remoteOpenTargets", "directEndpoints"] {
+        if let Some(found) = state.get_mut(key) {
+            config[key] = found.take();
+        }
+    }
     config["serverTime"] = server_time().into();
     config
 }

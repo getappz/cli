@@ -762,9 +762,11 @@ fn scan() -> Value {
 
 /// A value rescanned in the background once older than its TTL, as Node's stale-while-revalidate
 /// cache: callers get the old value meanwhile, and the first caller waits for the first scan.
-struct Cache {
+pub(super) struct Cache {
     slot: Mutex<Slot>,
     done: Condvar,
+    /// What a caller gets before the first scan answers, or after one that panicked.
+    empty: fn() -> Value,
 }
 
 struct Slot {
@@ -773,8 +775,9 @@ struct Slot {
 }
 
 impl Cache {
-    const fn new() -> Self {
+    pub(super) const fn new(empty: fn() -> Value) -> Self {
         Self {
+            empty,
             slot: Mutex::new(Slot {
                 value: None,
                 scanning: false,
@@ -783,7 +786,12 @@ impl Cache {
         }
     }
 
-    fn get(&'static self, ttl: Duration, first_wait: Duration, scan: fn() -> Value) -> Value {
+    pub(super) fn get(
+        &'static self,
+        ttl: Duration,
+        first_wait: Duration,
+        scan: fn() -> Value,
+    ) -> Value {
         let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         let stale = slot
             .value
@@ -794,9 +802,8 @@ impl Cache {
             // fire-and-forget: it stores its result (even after a panic), and a probe that hangs is
             // killed after 2 s.
             thread::spawn(move || {
-                // A panicking scan stores no editors, retried after the TTL, so `scanning` resets.
-                let value = std::panic::catch_unwind(scan)
-                    .unwrap_or_else(|_| json!({"availableEditors": []}));
+                // A panicking scan stores nothing found, retried after the TTL, so `scanning` resets.
+                let value = std::panic::catch_unwind(scan).unwrap_or_else(|_| (self.empty)());
                 let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
                 *slot = Slot {
                     value: Some((Instant::now(), value)),
@@ -809,14 +816,17 @@ impl Cache {
             .done
             .wait_timeout_while(slot, first_wait, |slot| slot.value.is_none())
             .unwrap_or_else(|e| e.into_inner());
-        slot.value.as_ref().map_or_else(
-            || json!({"availableEditors": []}),
-            |(_, value)| value.clone(),
-        )
+        slot.value
+            .as_ref()
+            .map_or_else(self.empty, |(_, value)| value.clone())
     }
 }
 
-static CACHE: Cache = Cache::new();
+static CACHE: Cache = Cache::new(no_editors);
+
+fn no_editors() -> Value {
+    json!({"availableEditors": []})
+}
 
 /// The fields `server.getConfig` carries for opening editors: `availableEditors`, and the
 /// file-manager reveal capability when there is a file manager to reveal in. A scan the first
@@ -1375,7 +1385,7 @@ mod tests {
     fn the_cache_serves_stale_values_while_it_rescans() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static SCANS: AtomicUsize = AtomicUsize::new(0);
-        static CACHE: Cache = Cache::new();
+        static CACHE: Cache = Cache::new(no_editors);
         fn scan() -> Value {
             thread::sleep(Duration::from_millis(50));
             json!(SCANS.fetch_add(1, Ordering::SeqCst) + 1)
@@ -1395,7 +1405,7 @@ mod tests {
 
     #[test]
     fn a_first_scan_that_outlasts_the_wait_reports_no_editors() {
-        static CACHE: Cache = Cache::new();
+        static CACHE: Cache = Cache::new(no_editors);
         fn scan() -> Value {
             thread::sleep(Duration::from_millis(300));
             json!({"availableEditors": ["zed"]})
@@ -1414,7 +1424,7 @@ mod tests {
     #[test]
     fn a_panicking_scan_reports_no_editors_and_is_retried() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        static CACHE: Cache = Cache::new();
+        static CACHE: Cache = Cache::new(no_editors);
         static SCANS: AtomicUsize = AtomicUsize::new(0);
         fn scan() -> Value {
             if SCANS.fetch_add(1, Ordering::SeqCst) == 0 {

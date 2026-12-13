@@ -1151,7 +1151,7 @@ mod tests {
 
         let turn = Turn { user_mcp_servers: user_mcp::launch_fixture(), provider: Provider::LocalAcp, ..turn };
         let names = |initialized| -> Vec<String> {
-            local_acp::session_servers(&turn, &initialized).unwrap().iter()
+            local_acp::session_servers(&turn, &initialized, false).unwrap().iter()
                 .map(|server| server["name"].as_str().unwrap().to_owned()).collect()
         };
         assert_eq!(names(serde_json::json!({})), ["t3_delivered_files", "t3-code", "gh"]);

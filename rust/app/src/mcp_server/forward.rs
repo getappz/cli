@@ -265,7 +265,7 @@ pub(crate) fn decode(result: Value) -> Result<Value, PeerRefusal> {
 }
 
 /// A peer's failure code, kept when it is one this version knows.
-fn code(code: &str) -> &'static str {
+pub(crate) fn code(code: &str) -> &'static str {
     const CODES: &[&str] = &[
         "invalid_request",
         "capability_denied",

@@ -94,7 +94,9 @@ async function withServer(native, run) {
                 "pair",
                 "--base-dir",
                 home,
-                ...[read, operate, "preview:operate"].flatMap((s) => ["--scope", s]),
+                ...[read, operate, "preview:operate", "settings:write", "providers:manage"].flatMap(
+                  (s) => ["--scope", s],
+                ),
               ],
               { cwd: root, env, encoding: "utf8", timeout: 30_000, windowsHide: true },
             ).match(/^Token: (\S+)/m)[1]
@@ -109,7 +111,8 @@ async function withServer(native, run) {
       home,
       state,
       request,
-      client: async (access, thread) => client(request, await credential(state, access, thread)),
+      client: async (access, thread, headers) =>
+        client(request, await credential(state, access, thread), headers),
       rpc: (tag, payload) => rpc({ origin, request, cookie }, tag, payload),
     });
     if (native) {
@@ -174,7 +177,7 @@ async function credential(state, access, thread) {
   return payload + "." + NodeCrypto.createHmac("sha256", key).update(payload).digest("base64url");
 }
 
-async function mcp(request, token, method, params, sessionId) {
+async function mcp(request, token, method, params, sessionId, headers, notified = []) {
   const response = await request("/mcp", {
     method: "POST",
     headers: {
@@ -183,32 +186,37 @@ async function mcp(request, token, method, params, sessionId) {
       "content-type": "application/json",
       "mcp-protocol-version": "2025-06-18",
       ...(sessionId ? { "mcp-session-id": sessionId } : {}),
+      ...headers,
     },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
   });
   const text = await response.text();
   NodeAssert.equal(response.status, 200, text);
-  const data = response.headers.get("content-type").startsWith("text/event-stream")
-    ? JSON.parse(
-        text
-          .split("\n")
-          .find((line) => line.startsWith("data: "))
-          .slice(6),
-      )
-    : JSON.parse(text);
+  const messages = response.headers.get("content-type").startsWith("text/event-stream")
+    ? text
+        .split("\n")
+        .filter((line) => line.startsWith("data: "))
+        .map((line) => JSON.parse(line.slice(6)))
+    : [JSON.parse(text)];
+  notified.push(...messages.filter((message) => !("id" in message)).map(({ method }) => method));
+  const data = messages.find((message) => "id" in message);
   if (data.error) return { rpcError: data.error };
   return method === "initialize" ? response.headers.get("mcp-session-id") : data.result;
 }
 
-async function client(request, token) {
-  const sessionId = await mcp(request, token, "initialize", {
+async function client(request, token, headers) {
+  const notified = [];
+  const send = (method, params, sessionId) =>
+    mcp(request, token, method, params, sessionId, headers, notified);
+  const sessionId = await send("initialize", {
     protocolVersion: "2025-06-18",
     capabilities: {},
     clientInfo: { name: "mcp parity", version: "1" },
   });
   return {
-    tools: async () => (await mcp(request, token, "tools/list", {}, sessionId)).tools,
-    call: (name, args) => mcp(request, token, "tools/call", { name, arguments: args }, sessionId),
+    tools: async () => (await send("tools/list", {}, sessionId)).tools,
+    call: (name, args) => send("tools/call", { name, arguments: args }, sessionId),
+    notified,
   };
 }
 

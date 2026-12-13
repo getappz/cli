@@ -1034,6 +1034,8 @@ fn prepare_submission(
                         | "runtimeMode"
                         | "interactionMode"
                         | "workspaceStrategy"
+                        // Kept only on a thread a link starts, as in Node.
+                        | "delegatedFrom"
                 ))
             || (!launch && matches!(k.as_str(), "threadId" | "mode" | "freshContext"));
         if !supported {

@@ -425,6 +425,10 @@ fn flag_in(list: &str, name: &str) -> Option<String> {
     readable.then(|| flags.get(name).map(|v| (*v).to_owned()))?
 }
 /// The saved `sourceControlHosts` settings with their secrets read back.
+pub(in crate::serve) fn bitbucket_authorization(settings: &Value) -> Option<String> {
+    accounts::bitbucket_credential(settings).map(|(header, _)| header)
+}
+
 pub(in crate::serve) fn host_settings(dir: &Path) -> Value {
     let mut hosts = effective_saved_settings(dir)["sourceControlHosts"].take();
     read_host_secrets(dir, &mut hosts);

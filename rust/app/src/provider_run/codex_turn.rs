@@ -219,8 +219,9 @@ fn open_thread(
     startup: Instant,
     active: &mut impl FnMut() -> bool,
 ) -> Result<String, String> {
-    let mut config: Map<_, _> = turn.mcp_servers()?.into_iter()
-        .map(|(name, config)| (format!("mcp_servers.{name}"), config))
+    let mut config: Map<_, _> = turn.user_mcp_servers.iter()
+        .map(|server| (format!("mcp_servers.{}", server["name"].as_str().unwrap_or_default()), super::user_mcp::codex(server)))
+        .chain(turn.mcp_servers()?.into_iter().map(|(name, config)| (format!("mcp_servers.{name}"), config)))
         .collect();
     if let Some(preview) = &turn.preview {
         config.insert("mcp_servers.t3-preview".into(), preview.codex_server());

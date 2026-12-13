@@ -446,7 +446,8 @@ pub(super) fn run(
         return Err("Local ACP agent does not support images".into());
     }
     let proxy_tools = turn.local_acp.as_ref().is_some_and(|options| options.proxy_tools);
-    let mcp_servers = acp_mcp_servers(turn.mcp_servers()?, proxy_tools);
+    let own = acp_mcp_servers(turn.mcp_servers()?, proxy_tools);
+    let mcp_servers = super::user_mcp::acp_session(&turn.user_mcp_servers, own, &initialized, false);
     let capabilities = &initialized["agentCapabilities"];
     let (method, params) = if let Some(id) = &turn.resume {
         // Node's `setupSession`: load when advertised, else resume.
@@ -792,7 +793,7 @@ mod tests {
             preview_thread_id: None,
             delivery_scope: None,
             preview: None,
-            skill_state_dir: None,
+            skill_state_dir: None, user_mcp_servers: Vec::new(),
             antigravity: None,
             instance: None,
             cursor: None,

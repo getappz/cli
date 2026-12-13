@@ -192,7 +192,7 @@ fn token_from(
 fn send(origin: &str, token: &str, path: &str, options: &Value) -> Result<String, Failure> {
     let method = options["method"].as_str().unwrap_or("GET");
     let body = (!options["body"].is_null()).then(|| options["body"].to_string());
-    let response = exchange(origin, "/api/v1", token, method, path, body.as_deref())
+    let response = exchange(origin, "/api/v1", &format!("Bearer {token}"), method, path, body.as_deref())
         .ok_or_else(|| refused("Could not reach TanStack Source."))?;
     let status = response.status();
     let retry_after = response

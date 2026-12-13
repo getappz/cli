@@ -348,6 +348,13 @@ fn command_args(value: Option<&Value>) -> Result<Vec<String>, String> {
     }
 }
 
+pub(super) fn session_servers(turn: &Turn, initialized: &Value) -> Result<Vec<Value>, String> {
+    let own = turn.mcp_servers()?.into_iter().map(|(name, server)| {
+        json!({"name":name,"command":server["command"],"args":server["args"],"env":[]})
+    }).collect();
+    Ok(super::user_mcp::acp_session(&turn.user_mcp_servers, own, initialized, false))
+}
+
 pub(super) fn run(
     turn: &Turn,
     active: impl FnMut() -> bool,
@@ -417,10 +424,7 @@ pub(super) fn run(
     {
         return Err("Local ACP agent does not support images".into());
     }
-    let own = turn.mcp_servers()?.into_iter().map(|(name, server)| {
-        json!({"name":name,"command":server["command"],"args":server["args"],"env":[]})
-    }).collect();
-    let mcp_servers = super::user_mcp::acp_session(&turn.user_mcp_servers, own, &initialized, false);
+    let mcp_servers = session_servers(turn, &initialized)?;
     let capabilities = &initialized["agentCapabilities"];
     let (method, params) = if let Some(id) = &turn.resume {
         // Node's `setupSession`: load when advertised, else resume.

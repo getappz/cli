@@ -212,13 +212,7 @@ pub(super) fn run(
     result
 }
 
-fn open_thread(
-    server: &mut AppServer,
-    turn: &Turn,
-    sandbox: &str,
-    startup: Instant,
-    active: &mut impl FnMut() -> bool,
-) -> Result<String, String> {
+pub(super) fn thread_config(turn: &Turn) -> Result<Map<String, Value>, String> {
     let mut config: Map<_, _> = turn.user_mcp_servers.iter()
         .map(|server| (format!("mcp_servers.{}", server["name"].as_str().unwrap_or_default()), super::user_mcp::codex(server)))
         .chain(turn.mcp_servers()?.into_iter().map(|(name, config)| (format!("mcp_servers.{name}"), config)))
@@ -226,6 +220,17 @@ fn open_thread(
     if let Some(preview) = &turn.preview {
         config.insert("mcp_servers.t3-preview".into(), preview.codex_server());
     }
+    Ok(config)
+}
+
+fn open_thread(
+    server: &mut AppServer,
+    turn: &Turn,
+    sandbox: &str,
+    startup: Instant,
+    active: &mut impl FnMut() -> bool,
+) -> Result<String, String> {
+    let config = thread_config(turn)?;
     let mut params = json!({"cwd":turn.cwd,"approvalPolicy":approval_policy(&turn.runtime_mode),"config":config,"sandbox":match sandbox {
         "workspaceWrite" => "workspace-write",
         "dangerFullAccess" => "danger-full-access",

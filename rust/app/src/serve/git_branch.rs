@@ -4,8 +4,11 @@
 use super::git_vcs::{git_cmd, git_cmd_env};
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
 };
 
 /// Above these Node reports no totals, because staging so much for a count is too slow.
@@ -193,9 +196,86 @@ fn index_with_untracked(root: &Path, scratch: &Path) -> Option<Option<PathBuf>> 
     (code == 0).then_some(Some(copy))
 }
 
+const RETRY_MIN: Duration = Duration::from_secs(60);
+const RETRY_MAX: Duration = Duration::from_secs(30 * 60);
+
+struct Failed {
+    /// What was counted; anything else is counted at once.
+    key: String,
+    count: u32,
+    retry: Instant,
+}
+
+/// By folder and by the step that failed.
+static FAILED: LazyLock<Mutex<HashMap<(PathBuf, &'static str), Failed>>> =
+    LazyLock::new(Default::default);
+
+/// Runs `count`, unless it failed on the same `key` too recently.
+fn backed_off<T>(
+    root: &Path,
+    step: &'static str,
+    key: String,
+    count: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    let at = (root.to_owned(), step);
+    let failed = || FAILED.lock().unwrap_or_else(|error| error.into_inner());
+    let before = match failed().get(&at) {
+        Some(held) if held.key == key && held.retry > Instant::now() => return None,
+        Some(held) if held.key == key => held.count,
+        _ => 0,
+    };
+    let counted = count();
+    let mut failed = failed();
+    if counted.is_some() {
+        failed.remove(&at);
+    } else {
+        if failed.len() >= 256 {
+            failed.clear();
+        }
+        let wait = RETRY_MIN.saturating_mul(1 << before.min(16)).min(RETRY_MAX);
+        failed.insert(
+            at,
+            Failed {
+                key,
+                count: before + 1,
+                retry: Instant::now() + wait,
+            },
+        );
+    }
+    counted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_count_waits_unless_what_it_counted_changed() {
+        let root = Path::new("a-failed-count-waits");
+        let ran = std::cell::Cell::new(0);
+        let attempt = |key: &str, value: Option<u8>| {
+            backed_off(root, "diff", key.to_owned(), || {
+                ran.set(ran.get() + 1);
+                value
+            })
+        };
+        assert_eq!(attempt("one", None), None);
+        assert_eq!(attempt("one", Some(1)), None);
+        assert_eq!(ran.get(), 1);
+        assert_eq!(attempt("two", Some(2)), Some(2));
+        assert_eq!(attempt("one", Some(1)), Some(1));
+        assert_eq!(ran.get(), 3);
+    }
+}
+
 /// Lines added and removed since the branch left its base, uncommitted files included.
-/// `None` when Git cannot count them.
-pub(super) fn changes(root: &Path, branch: Option<&str>) -> Option<Value> {
+/// `None` when Git cannot count them. `head` and `untracked` are what status read.
+pub(super) fn changes(
+    root: &Path,
+    branch: Option<&str>,
+    head: &str,
+    untracked: &str,
+) -> Option<Value> {
     // An unborn branch has nothing to compare with.
     let found = branch
         .filter(|branch| exists(root, &format!("refs/heads/{branch}")))
@@ -208,8 +288,19 @@ pub(super) fn changes(root: &Path, branch: Option<&str>) -> Option<Value> {
         )
         .filter(|commit| !commit.is_empty())?,
     };
+    let (insertions, deletions) = count(root, &merge_base, head, untracked)?;
+    Some(
+        json!({"baseRef":found.map(|found| found.name),"insertions":insertions,"deletions":deletions}),
+    )
+}
+
+/// The lines the working tree adds to and removes from `merge_base`.
+fn count(root: &Path, merge_base: &str, head: &str, untracked: &str) -> Option<(u64, u64)> {
     let scratch = tempfile::tempdir().ok()?;
-    let index = index_with_untracked(root, scratch.path())?;
+    // As Node: files that cannot be indexed wait until their names change.
+    let index = backed_off(root, "untracked", untracked.to_owned(), || {
+        index_with_untracked(root, scratch.path())
+    })?;
     let numstat = |tree: &str| {
         git_cmd_env(
             root,
@@ -219,7 +310,9 @@ pub(super) fn changes(root: &Path, branch: Option<&str>) -> Option<Value> {
         )
         .ok()
     };
-    let (mut code, mut out, _) = numstat(&merge_base)?;
+    // Only a diff that could not run waits; one Git refused is tried again at once.
+    let key = format!("{head}\0{merge_base}");
+    let (mut code, mut out, _) = backed_off(root, "diff", key, || numstat(merge_base))?;
     if code != 0 && output(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_none() {
         let empty = output(root, &["hash-object", "-t", "tree", "--stdin"])?;
         (code, out, _) = numstat(&empty)?;
@@ -236,5 +329,5 @@ pub(super) fn changes(root: &Path, branch: Option<&str>) -> Option<Value> {
             deletions += removed.parse::<u64>().unwrap_or(0);
         }
     }
-    Some(json!({"baseRef":found.map(|found| found.name),"insertions":insertions,"deletions":deletions}))
+    Some((insertions, deletions))
 }

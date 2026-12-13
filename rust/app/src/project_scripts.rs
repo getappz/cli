@@ -102,6 +102,19 @@ fn resolve<'a>(settings: &'a Value, project: &str, stored: &'a Value) -> &'a Val
     &settings[DEFAULTS]
 }
 
+/// Whether a project's default branch follows its upstream. `stored` is the record's old flag.
+pub(crate) fn auto_pull(settings: &Value, project: &str, stored: bool) -> bool {
+    let found = settings[OVERRIDES][project]["defaultAutoPull"]
+        .as_bool()
+        .or_else(|| {
+            (settings[FOLDED] != true).then_some(())?;
+            settings["projectAutoPullOverrides"][project]
+                .as_bool()
+                .or(stored.then_some(true))
+        });
+    found.unwrap_or_else(|| settings["defaultAutoPull"] == true)
+}
+
 /// Puts the default model and actions Settings holds for a project onto its record.
 pub(crate) fn overlay(settings: &Value, project: &mut Value) {
     let id = project["id"].as_str().unwrap_or_default().to_owned();
@@ -324,4 +337,23 @@ pub(crate) fn scripts(value: &Value) -> Option<Value> {
         cleaned.push(Value::Object(entry));
     }
     Some(json!(cleaned))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_pull_takes_the_project_override_then_the_old_flags_then_the_default() {
+        let mut settings = json!({"defaultAutoPull":true});
+        assert!(auto_pull(&settings, "p", false));
+        settings[OVERRIDES]["p"]["defaultAutoPull"] = false.into();
+        assert!(!auto_pull(&settings, "p", true));
+        let mut old = json!({});
+        assert!(auto_pull(&old, "p", true));
+        old["projectAutoPullOverrides"]["p"] = false.into();
+        assert!(!auto_pull(&old, "p", true));
+        old[FOLDED] = true.into();
+        assert!(!auto_pull(&old, "p", true));
+    }
 }

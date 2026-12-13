@@ -893,13 +893,27 @@ pub(crate) fn command_path_with(command: &str, path: Option<&str>) -> Option<Str
     if let Some(path) = path {
         env.insert("PATH".to_owned(), path.to_owned());
     }
-    Host {
+    let found = Host {
         platform: PLATFORM,
         env: &env,
         root: None,
         probes: &Spawn,
     }
-    .which(command)
+    .which(command)?;
+    if cfg!(windows) && !command.contains(['/', '\\']) {
+        return Some(listed_spelling(&found).unwrap_or(found));
+    }
+    Some(found)
+}
+
+/// Node lists the folder of a PATH match and returns the file's own spelling, not PATHEXT's.
+fn listed_spelling(found: &str) -> Option<String> {
+    let path = Path::new(found);
+    let name = path.file_name()?.to_str()?;
+    let listed = fs::read_dir(path.parent()?).ok()?.flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .find(|listed| listed.eq_ignore_ascii_case(name))?;
+    path.with_file_name(listed).into_os_string().into_string().ok()
 }
 
 pub(super) fn config() -> Value {

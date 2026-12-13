@@ -37,7 +37,8 @@ pub(super) fn stop(dir: &Path, principal: &McpPrincipal, args: &Value) -> Result
     };
     let authorized =
         || queue::authorize_write(&db, principal, caller.as_deref(), thread, None, None).is_ok();
-    let run = crate::provider_jobs::stop_thread(dir, &command_id, thread, authorized)
+    let reason = crate::provider_jobs::agent_stop_reason(input.reason.as_deref());
+    let run = crate::provider_jobs::stop_thread(dir, &command_id, thread, &reason, authorized)
         .map_err(|_| format!("Unable to stop thread {thread}."))?;
     let status = if run.is_some() { "interrupt_requested" } else { "no_active_run" };
     Ok(json!({"threadId": thread, "runId": run, "status": status}))

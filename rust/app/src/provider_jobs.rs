@@ -941,6 +941,8 @@ fn restore_for_send(
     let Some(thread) = args["threadId"].as_str().filter(|_| tool == "t3_thread_send") else {
         return Ok(());
     };
+    // Cleanup removes worktrees under this lease, so the folder is checked and put back inside it.
+    let _lease = worktree_restore::lease(db, thread)?;
     if !worktree_restore::missing(db, thread)? {
         return Ok(());
     }

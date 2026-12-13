@@ -496,6 +496,16 @@ pub(super) fn cancel_steers(tx: &Transaction, tid: &str, rid: &str, at: &str) ->
 }
 
 pub(super) fn recover_steers(tx: &Transaction, tid: &str, rid: &str, at: &str) -> Result<()> {
+    // A deleted thread takes no more turns, so what it had not read goes with it.
+    if !tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_threads
+                       WHERE thread_id=?1 AND deleted_at IS NULL)",
+        [tid],
+        |row| row.get::<_, bool>(0),
+    )? {
+        cancel_steers(tx, tid, rid, at)?;
+        return Ok(());
+    }
     let steers = tx.prepare(
         "SELECT message_id,prompt,after_ordinal FROM native_provider_steers
          WHERE run_id=?1 ORDER BY rowid",

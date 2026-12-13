@@ -746,8 +746,8 @@ async function interruption({ home, state, client, folder, answers }) {
             : {
                 branch: thread().branch,
                 worktreeRecorded: thread().worktree !== null,
-                // An archive leaves a released run starting, and this Codex never answers: how
-                // soon that start gives up differs between the servers.
+                // Known difference: after archiving a released run whose Codex never answers,
+                // Node still reports it starting, while Rust's worker drops it and fails it.
                 run: command === "thread.archive" && async ? undefined : run().status,
               }),
           folderLeft: await exists(running.worktreePath),

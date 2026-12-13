@@ -147,8 +147,34 @@ fn finish_rows(tx: &Transaction, task: &Value, at: &str) -> Result<()> {
     Ok(())
 }
 
-/// Node's `subagentResultForRun`, without the earlier-report and executed-model notes.
+/// The requested model of a run and the one its provider reported on the latest turn of the
+/// active attempt.
+fn run_models(db: &Connection, run: &str) -> Result<(Option<String>, Option<String>)> {
+    Ok(db
+        .query_row(
+            "SELECT json_extract(r.payload_json,'$.modelSelection.model'),json_extract(t.payload_json,'$.model')
+             FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_provider_turns t
+               ON t.thread_id=r.thread_id AND t.run_attempt_id=json_extract(r.payload_json,'$.activeAttemptId')
+             WHERE r.run_id=?1 ORDER BY t.ordinal DESC,t.provider_thread_id LIMIT 1",
+            [run],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .unwrap_or_default())
+}
+
+/// Node's `subagentResultForRun`, without the earlier-report note.
 fn result_text(db: &Connection, run: &str, status: &str) -> Result<String> {
+    let text = outcome_text(db, run, status)?;
+    Ok(match run_models(db, run)? {
+        (Some(requested), Some(executed)) if requested != executed => format!(
+            "Requested model {requested}; the provider reported running {executed}.\n\n{text}"
+        ),
+        _ => text,
+    })
+}
+
+fn outcome_text(db: &Connection, run: &str, status: &str) -> Result<String> {
     if status == "failed"
         && let Some(message) = one(
             db,
@@ -839,8 +865,19 @@ fn read_task(
         [&child, parent], |row| row.get(0)).optional().map_err(|error| broken(error))?;
     let environment = fs::read_to_string(dir.join("environment-id")).map_err(broken)?;
     let title = text_of(&record, "title").replace(['[', ']', '\\', '\r', '\n'], " ");
-    let selection = if run["modelSelection"].is_object() {
-        &run["modelSelection"]
+    // Once the task has a result, its model is that of the run the result came from.
+    let source = transfer
+        .as_deref()
+        .filter(|_| !task["result"].is_null())
+        .and_then(|id| id.strip_prefix("context-transfer:subagent-result:"));
+    let execution = match source {
+        Some(id) => run_record(&tx, id).map_err(broken)?,
+        None => None,
+    };
+    let execution = execution.as_ref().unwrap_or(&run);
+    let executed = run_models(&tx, text_of(execution, "id")).map_err(broken)?.1;
+    let selection = if execution["modelSelection"].is_object() {
+        &execution["modelSelection"]
     } else {
         &record["modelSelection"]
     };
@@ -848,7 +885,7 @@ fn read_task(
         "link":format!("[{}](t3-thread://v2/{}/{child})", title.split_whitespace().collect::<Vec<_>>().join(" "), environment.trim()),
         "childRunId":run["id"],"childNodeId":task_id,"status":status,"workState":work_state,
         "hasPendingChildRuns":pending,"providerInstanceId":selection["instanceId"],"model":selection["model"],
-        "executedModel":null,"options":selection.get("options").cloned().unwrap_or_else(|| json!([])),
+        "executedModel":executed,"options":selection.get("options").cloned().unwrap_or_else(|| json!([])),
         "summary":task["result"],"resultContextTransferId":transfer,
         "latestTerminalRunId":if terminal(run_status) { run["id"].clone() } else { Value::Null },
         "latestTerminalStatus":if terminal(run_status) { Value::from(run_status) } else { Value::Null },
@@ -1566,5 +1603,37 @@ mod tests {
         assert!(!accept(&tx, "parent", claimed(), &at).unwrap());
         projection::status(&tx, "woken", "completed", &at).unwrap();
         assert!(accept(&tx, "parent", claimed(), &at).unwrap());
+    }
+
+    #[test]
+    fn a_result_says_which_model_ran_only_when_it_differs() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        crate::migrations::startup::standalone(&dir.join("statev2.sqlite"), |_| Ok(())).unwrap();
+        let _workers = worker::prepare(dir, None).unwrap();
+        let mut db = open(dir).unwrap();
+        let at = now();
+        let tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at,tracked_folders_json)
+            VALUES('project','Project',?1,'[]',?2,?2,'[]')", params![dir.to_str(), at]).unwrap();
+        let selection = json!({"instanceId":"codex","model":"gpt-5","options":[]});
+        projection::create_thread(
+            &tx, "child", "project", "Thread", &selection, "codex", "approval-required",
+            "default", "web", None, None, None, None, &at,
+        )
+        .unwrap();
+        projection::create_run(&tx, "child", "run", "ask", &selection, "codex", "running", false, None, &at)
+            .unwrap();
+        let native = provider_turn::start(&tx, "run", Provider::Codex, "codex", "session", &at).unwrap();
+        let empty = "Child task completed without an assistant result.";
+        assert_eq!(result_text(&tx, "run", "completed").unwrap(), empty);
+        provider_turn::model(&tx, "run", &native, "gpt-5", &at).unwrap();
+        assert_eq!(result_text(&tx, "run", "completed").unwrap(), empty);
+        provider_turn::model(&tx, "run", &native, "gpt-5.4-mini", &at).unwrap();
+        provider_turn::end(&tx, "run", "completed", &at, None).unwrap();
+        assert_eq!(
+            result_text(&tx, "run", "completed").unwrap(),
+            format!("Requested model gpt-5; the provider reported running gpt-5.4-mini.\n\n{empty}")
+        );
     }
 }

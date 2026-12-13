@@ -191,6 +191,44 @@ fn claude_entries(now_ms: i64) -> Vec<ClaudeModel> {
     models
 }
 
+/// Node's `resolveClaudeReportedModelSlug`: the catalog slug for the id Claude reports,
+/// with or without its date, else the id itself. The catalog includes the instance's
+/// `customModels`, whose slugs take their names back from built-in aliases.
+pub(crate) fn claude_reported_slug(custom: &Value, reported: &str) -> String {
+    let models = claude_models(0);
+    let custom: Vec<&Value> = custom.as_array().into_iter().flatten().collect();
+    let slug = |raw: &Value| raw.as_str().or_else(|| raw["slug"].as_str()).map(|slug| slug.trim().to_owned());
+    let taken = |alias: &str| custom.iter().any(|raw| slug(raw).is_some_and(|slug| slug.eq_ignore_ascii_case(alias)));
+    let undated = reported
+        .rsplit_once('-')
+        .filter(|(_, date)| date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()))
+        .map(|(id, _)| id);
+    [Some(reported), undated]
+        .into_iter()
+        .flatten()
+        .find_map(|id| {
+            let described = custom
+                .iter()
+                .any(|raw| raw["capabilities"].is_object() && slug(raw).as_deref() == Some(id));
+            if described || models.iter().any(|model| model["slug"] == id) {
+                return Some(id.to_owned());
+            }
+            models
+                .iter()
+                .find(|model| {
+                    model["aliases"].as_array().is_some_and(|aliases| {
+                        aliases
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .any(|alias| alias.eq_ignore_ascii_case(id) && !taken(alias))
+                    })
+                })
+                .and_then(|model| model["slug"].as_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| reported.to_owned())
+}
+
 /// The capabilities and effort map Node's `scopeClaudeModelCatalog` holds for a slug or alias,
 /// with the instance's `customModels`; `None` for a model it does not describe.
 pub(crate) fn claude_model_options(custom: &Value, model: &str) -> Option<(Value, Value)> {
@@ -499,6 +537,17 @@ pub(crate) fn valid_instance_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reported_claude_model_becomes_its_catalog_slug() {
+        let none = Value::Null;
+        assert_eq!(claude_reported_slug(&none, "claude-opus-4-6-20260205"), "claude-opus-4-6");
+        assert_eq!(claude_reported_slug(&none, "someones-model"), "someones-model");
+        assert_ne!(claude_reported_slug(&none, "opus"), "opus");
+        assert_eq!(claude_reported_slug(&json!(["opus"]), "opus"), "opus");
+        let custom = json!([{"slug":"mine","capabilities":{}}]);
+        assert_eq!(claude_reported_slug(&custom, "mine-20260101"), "mine");
+    }
 
     #[test]
     fn filters_unrunnable_instances_and_lists_configured_models() {

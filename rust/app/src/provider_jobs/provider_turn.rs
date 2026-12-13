@@ -89,6 +89,19 @@ pub(super) fn start(tx: &Transaction, rid: &str, provider: Provider, instance: &
     Ok(Native { thread, turn, driver })
 }
 
+/// Keeps the model the provider reported on the running turn, where `executedModel` is read from.
+pub(super) fn model(
+    tx: &Transaction, rid: &str, native: &Native, model: &str, at: &str,
+) -> Result<()> {
+    let Some((tid, raw)): Option<(String, String)> = tx.query_row(
+        "UPDATE orchestration_v2_projection_provider_turns SET payload_json=json_set(payload_json,'$.model',?2)
+         WHERE provider_turn_id=?1 AND json_extract(payload_json,'$.model') IS NOT ?2
+         RETURNING thread_id,payload_json",
+        params![native.turn, model], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()? else { return Ok(()) };
+    projection::event(tx, &tid, Some(rid), "provider-turn.updated", &serde_json::from_str(&raw)?, at)
+}
+
 pub(super) fn request(
     tx: &Transaction, tid: &str, rid: &str, native: &Native, request: &str,
     kind: &str, params: &Value, at: &str,

@@ -181,15 +181,16 @@ pub(super) fn delegate(
     follow_open(dir).map_err(broken)
 }
 
+fn active(run: &&Value) -> bool {
+    matches!(
+        text_of(run, "status"),
+        "preparing" | "starting" | "running" | "waiting"
+    )
+}
+
 /// Node's `followUpOwnerRun`: the newest active run, else the one that ran last.
 fn owner_run(runs: &[Value]) -> Option<&Value> {
     let ordinal = |run: &Value| run["ordinal"].as_i64();
-    let active = |run: &&Value| {
-        matches!(
-            text_of(run, "status"),
-            "preparing" | "starting" | "running" | "waiting"
-        )
-    };
     let executed = |run: &&Value| match text_of(run, "status") {
         "queued" => false,
         "cancelled" => !run["startedAt"].is_null(),
@@ -291,16 +292,6 @@ fn record_follow_up(
     let task_id = format!("node:delegated-task:{suffix}");
     if task_record(&db, thread, &task_id)?.is_none() {
         let run = text_of(run_record, "id");
-        let stopping: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_turn_items
-             WHERE thread_id=?1 AND run_id=?2 AND type='run_interrupt_request'
-               AND status<>'cancelled')",
-            [thread, run],
-            |row| row.get(0),
-        )?;
-        if stopping {
-            return Err(format!("Parent run {run} is stopping.").into());
-        }
         let mut remote = json!({"environmentId":environment,"threadId":there,
             "label":finished["remoteChild"]["label"]});
         if sent["runId"].is_string() {
@@ -359,6 +350,68 @@ fn remote_project(
     }))
 }
 
+/// Node's parent run checks, made where the task is saved: the launch or send there took a while.
+fn check_parent_run(db: &Connection, thread: &str, run: &str, remote: &Value) -> Result<()> {
+    let follows_up = rows(
+        db,
+        "SELECT payload_json FROM orchestration_v2_projection_subagents WHERE thread_id=?1",
+        [thread],
+    )?
+    .iter()
+    .any(|task| {
+        !task["result"].is_null()
+            && task["remoteChild"]["environmentId"] == remote["environmentId"]
+            && task["remoteChild"]["threadId"] == remote["threadId"]
+    });
+    let runs = rows(
+        db,
+        "SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id=?1",
+        [thread],
+    )?;
+    // A follow-up to a finished task there binds as one to a child here does.
+    let bound = if follows_up {
+        owner_run(&runs).filter(|owner| owner["id"] == run)
+    } else {
+        runs.iter().filter(active).find(|owner| owner["id"] == run)
+    };
+    if bound.is_none() {
+        return Err(format!("Parent run {run} is not active.").into());
+    }
+    let stopping: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_turn_items
+         WHERE thread_id=?1 AND run_id=?2 AND type='run_interrupt_request'
+           AND status<>'cancelled')",
+        [thread, run],
+        |row| row.get(0),
+    )?;
+    if stopping {
+        return Err(format!("Parent run {run} is stopping.").into());
+    }
+    Ok(())
+}
+
+/// Node's `sharedThread`: another task here ran on that thread there since this one was
+/// recorded, so a later run's answer may be its own.
+fn shares_thread(dir: &Path, parent: &str, task: &Value) -> Result<bool> {
+    let remote = &task["remoteChild"];
+    Ok(open(dir)?.query_row(
+        "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_subagents
+         WHERE thread_id=?1 AND json_extract(payload_json,'$.id')<>?2
+           AND json_extract(payload_json,'$.remoteChild.environmentId')=?3
+           AND json_extract(payload_json,'$.remoteChild.threadId')=?4
+           AND (?5 IS NULL OR json_extract(payload_json,'$.completedAt') IS NULL
+             OR julianday(json_extract(payload_json,'$.completedAt'))>julianday(?5)))",
+        rusqlite::params![
+            parent,
+            text_of(task, "id"),
+            text_of(remote, "environmentId"),
+            text_of(remote, "threadId"),
+            task["startedAt"].as_str(),
+        ],
+        |row| row.get(0),
+    )?)
+}
+
 /// Node's `delegated_task.remote.request`: the task's rows on the parent.
 #[allow(clippy::too_many_arguments)]
 fn record_task(
@@ -375,6 +428,7 @@ fn record_task(
     let task_id = request.task_id;
     let mut db = open(dir)?;
     transact(&mut db, |tx| {
+        check_parent_run(tx, thread, run, remote)?;
         let root = &run_record["rootNodeId"];
         save_node(
             tx,
@@ -512,17 +566,23 @@ fn follow_once(dir: &Path, parent: &str, id: &str) -> Result<bool> {
         if waited["timedOut"] == true {
             return Ok(None);
         }
-        let result = if waited["resultRun"].is_object() {
-            &waited["resultRun"]
+        if waited["runId"].is_string() && !terminal(text_of(&waited, "status")) {
+            std::thread::sleep(Duration::from_secs(1));
+            return Ok(None);
+        }
+        // A later run's answer there may be another open follow-up's, or its restart, which no
+        // run id here names. Then this task's answer is the run it waited on.
+        let later = &waited["resultRun"];
+        let result = if later.is_object()
+            && (later["runId"] == waited["runId"]
+                || !shares_thread(dir, parent, &task).map_err(broken)?)
+        {
+            later
         } else {
             &waited
         };
         let run = result["runId"].as_str().map(str::to_owned);
         let status = result["status"].as_str().unwrap_or_default().to_owned();
-        if run.is_some() && !terminal(&status) {
-            std::thread::sleep(Duration::from_secs(1));
-            return Ok(None);
-        }
         let reply = last_reply(dir, &thread, remote, run.as_deref(), status == "failed")?;
         let (status, text) = match (run, reply) {
             (None, None) => (
@@ -895,4 +955,62 @@ pub(super) fn read(task: &Value, timed_out: bool) -> Value {
         result["next"] = NEXT.into();
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_remote_task_needs_its_parent_run_going_and_knows_a_shared_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Connection::open(dir.path().join("statev2.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE orchestration_v2_projection_runs(thread_id TEXT, payload_json TEXT);
+             CREATE TABLE orchestration_v2_projection_subagents(thread_id TEXT, payload_json TEXT);
+             CREATE TABLE orchestration_v2_projection_turn_items(
+                 thread_id TEXT, run_id TEXT, type TEXT, status TEXT);",
+        )
+        .unwrap();
+        let add = |table: &str, payload: Value| {
+            db.execute(
+                &format!("INSERT INTO {table} VALUES ('parent',?1)"),
+                [payload.to_string()],
+            )
+            .unwrap();
+        };
+        let there = json!({"environmentId":"env","threadId":"there"});
+        let refused = |run| {
+            check_parent_run(&db, "parent", run, &there)
+                .err()
+                .map(|error| error.to_string())
+        };
+        add(
+            "orchestration_v2_projection_runs",
+            json!({"id":"done","ordinal":1,"status":"completed","completedAt":"2026-01-01T00:00:01.000Z"}),
+        );
+        assert_eq!(refused("done").unwrap(), "Parent run done is not active.");
+
+        // Only a follow-up may bind to the run that ended last.
+        let other = json!({"id":"other","remoteChild":there,"result":"ok",
+            "completedAt":"2026-01-01T00:00:02.000Z"});
+        add("orchestration_v2_projection_subagents", other);
+        assert_eq!(refused("done"), None);
+
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_turn_items
+             VALUES ('parent','done','run_interrupt_request','completed')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(refused("done").unwrap(), "Parent run done is stopping.");
+
+        let shared = |started: &str| {
+            let task = json!({"id":"mine","remoteChild":there,"startedAt":started});
+            shares_thread(dir.path(), "parent", &task).unwrap()
+        };
+        assert!(shared("2026-01-01T00:00:01.000Z"));
+        // One that settled before this was recorded ran before it there.
+        assert!(!shared("2026-01-01T00:00:03.000Z"));
+    }
 }

@@ -1,9 +1,13 @@
 //! A branch's pull requests on Bitbucket, Forgejo, GitCafe, TanStack Source and Cursor Origin,
 //! read over each forge's API as Node's providers read them, in the GitHub query's shape.
 
+mod forgejo;
+mod limits;
+
 use crate::forge_urls::{Forge, change_request_url};
-use crate::serve::issues::{forgejo, gitcafe, gitlab, tanstack};
+use crate::serve::issues::{forgejo as forgejo_issues, gitcafe, gitlab, tanstack};
 use chrono::{DateTime, SecondsFormat};
+use limits::{Refused, Session, Throttle};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
 use std::{
@@ -16,7 +20,7 @@ use url::Url;
 
 /// Node asks every one of these for twenty.
 pub(super) const PAGE: usize = 20;
-/// The most pages read where a forge's list has to be walked.
+/// The most pages of GitCafe's list walked.
 const PAGES: usize = 10;
 const BODY_LIMIT: u64 = 8 * 1024 * 1024;
 
@@ -24,6 +28,8 @@ const BODY_LIMIT: u64 = 8 * 1024 * 1024;
 type Get<'a> = dyn Fn(&str) -> Result<Value, String> + 'a;
 
 static SETTINGS: OnceLock<PathBuf> = OnceLock::new();
+static BITBUCKET: Throttle = Throttle::new();
+static ORIGIN: Session = Session::new();
 
 /// The state directory whose saved host tokens the lookups use.
 pub(super) fn configure(dir: &Path) {
@@ -76,6 +82,7 @@ fn bitbucket(get: &Get, repository: &str, branch: &str, open: bool) -> Result<Ve
     };
     let branch = branch.replace('"', "\\\"");
     let mut query = url::form_urlencoded::Serializer::new(String::new());
+    // Node asks for one open row, which can be a fork's branch of the same name.
     query.append_pair("pagelen", &PAGE.to_string());
     query.append_pair("sort", "-updated_on");
     query.append_pair("q", &format!("source.branch.name = \"{branch}\" AND {any}"));
@@ -123,78 +130,6 @@ fn bitbucket(get: &Get, repository: &str, branch: &str, open: bool) -> Result<Ve
             })
         })
         .collect())
-}
-
-/// Forgejo and Gitea. A server that ignores `head` is read page by page, newest first.
-fn forgejo_pulls(
-    get: &Get,
-    repository: &str,
-    branch: &str,
-    open: bool,
-) -> Result<Vec<Value>, String> {
-    let wanted = if open { "open" } else { "all" };
-    let mut found = Vec::new();
-    for page in 1..=PAGES {
-        let listed = get(&format!(
-            "repos/{}/pulls?state={wanted}&head={}&sort=recentupdate&limit=50&page={page}",
-            path_of(repository),
-            encode(branch),
-        ))?;
-        let Some(items) = listed.as_array() else {
-            return Err("Forgejo returned an invalid list.".into());
-        };
-        for pr in items {
-            let head = &pr["head"];
-            let reference = head["ref"].as_str().unwrap_or("");
-            // A deleted or forked head keeps its name only in `label`.
-            let name = match head["label"].as_str() {
-                Some(label)
-                    if reference.starts_with("refs/pull/")
-                        && !label.is_empty()
-                        && !head["repo"].is_null()
-                        && pr["flow"] != 1 =>
-                {
-                    label
-                }
-                _ => reference,
-            };
-            if name != branch {
-                continue;
-            }
-            let full = &head["repo"]["full_name"];
-            let cross = pr["base"]["repo"]["full_name"]
-                .as_str()
-                .is_some_and(|base| {
-                    full.as_str()
-                        .is_none_or(|full| !full.eq_ignore_ascii_case(base))
-                });
-            let title = pr["title"].as_str().unwrap_or("");
-            let wip = |prefix: &str| {
-                title
-                    .get(..prefix.len())
-                    .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
-            };
-            found.push(json!({
-                "number": pr["number"],
-                "title": title,
-                "url": pr["html_url"],
-                "baseRefName": pr["base"]["ref"],
-                "headRefName": name,
-                "headRefOid": head["sha"],
-                "state": state(pr["merged"] == true, pr["state"] == "closed"),
-                "isDraft": pr["draft"].as_bool().unwrap_or_else(|| wip("[WIP]") || wip("WIP:")),
-                "updatedAt": pr["updated_at"],
-                "isCrossRepository": cross,
-                "headRepository": { "nameWithOwner": full },
-                "headRepositoryOwner": { "login": head["repo"]["owner"]["login"] },
-            }));
-        }
-        if items.is_empty() || found.len() >= PAGE {
-            break;
-        }
-    }
-    found.truncate(PAGE);
-    Ok(found)
 }
 
 /// A list row names no fork repository, so each match is read in full.
@@ -269,7 +204,7 @@ fn head_branch_name(head: &str) -> &str {
 }
 
 fn tanstack_pulls(
-    get: &Get,
+    get: &(dyn Fn(&str) -> Result<Value, String> + Sync),
     host: &str,
     repository: &str,
     branch: &str,
@@ -284,12 +219,30 @@ fn tanstack_pulls(
     if !page["items"].is_array() {
         return Err("TanStack Source returned an invalid list.".into());
     }
-    rows(&page["items"])
+    let numbers: Vec<u64> = rows(&page["items"])
         .filter(|pr| pr["head"].as_str().map(head_branch_name) == Some(branch))
         .filter_map(|pr| pr["number"].as_u64())
         .take(PAGE)
-        .map(|number| {
-            let pr = get(&format!("/repos/{repository}/pulls/{number}"))?;
+        .collect();
+    let mut found = Vec::new();
+    for four in numbers.chunks(4) {
+        let read: Vec<_> = std::thread::scope(|scope| {
+            let reading: Vec<_> = four
+                .iter()
+                .map(|number| {
+                    scope.spawn(move || get(&format!("/repos/{repository}/pulls/{number}")))
+                })
+                .collect();
+            reading
+                .into_iter()
+                .map(|one| {
+                    one.join()
+                        .unwrap_or_else(|_| Err("Could not read the pull request.".into()))
+                })
+                .collect()
+        });
+        for (&number, pr) in four.iter().zip(read) {
+            let pr = pr?;
             let head = head_branch_name(pr["head"].as_str().unwrap_or(""));
             let source = pr["headRepo"].as_str().unwrap_or(repository);
             // A pull request synced from a GitHub fork names its head only by its pull ref.
@@ -299,7 +252,7 @@ fn tanstack_pulls(
                 .or_else(|| pr["createdAt"].as_i64())
                 .and_then(DateTime::from_timestamp_millis)
                 .map(|at| at.to_rfc3339_opts(SecondsFormat::Millis, true));
-            Ok(json!({
+            found.push(json!({
                 "number": pr["number"],
                 "title": pr["title"],
                 "url": change_request_url(Forge::TanStack, host, repository, number, None),
@@ -312,9 +265,10 @@ fn tanstack_pulls(
                 "isCrossRepository": cross,
                 "headRepository": { "nameWithOwner": source },
                 "headRepositoryOwner": { "login": source.split('/').next() },
-            }))
-        })
-        .collect()
+            }));
+        }
+    }
+    Ok(found)
 }
 
 fn origin_pulls(
@@ -358,27 +312,39 @@ fn json_of(text: &str) -> Result<Value, String> {
 }
 
 /// A GET with `authorization`, following redirects only within the API it was sent to.
-fn fetch(base: &str, authorization: &str, path: &str) -> Result<Value, String> {
-    let url = Url::parse(base).map_err(|_| "Invalid API address.")?;
+fn fetch(base: &str, authorization: &str, path: &str) -> Result<Value, Refused> {
+    let unsent = |detail: &str| Refused {
+        detail: detail.to_owned(),
+        ..Refused::default()
+    };
+    let url = Url::parse(base).map_err(|_| unsent("Invalid API address."))?;
     let origin = url.origin().ascii_serialization();
     let prefix = url.path().trim_end_matches('/');
     let response = gitcafe::exchange(&origin, prefix, authorization, "GET", path, None)
-        .ok_or("Could not reach the forge.")?;
+        .ok_or_else(|| unsent("Could not reach the forge."))?;
     let status = response.status();
     if !(200..300).contains(&status) {
-        return Err(format!("The forge answered HTTP {status}."));
+        return Err(Refused {
+            status,
+            retry_after: response.header("retry-after").map(str::to_owned),
+            detail: format!("The forge answered HTTP {status}."),
+        });
     }
     let mut text = String::new();
     response
         .into_reader()
         .take(BODY_LIMIT)
         .read_to_string(&mut text)
-        .map_err(|_| "Could not read the forge's reply.")?;
-    json_of(&text)
+        .map_err(|_| unsent("Could not read the forge's reply."))?;
+    json_of(&text).map_err(|detail| Refused {
+        status,
+        retry_after: None,
+        detail,
+    })
 }
 
-/// The `origin` CLI's session, as a header.
-fn origin_session(cwd: &Path) -> Result<String, String> {
+/// The `origin` CLI's session token.
+fn origin_token(cwd: &Path) -> Result<String, String> {
     let mut command = gitcafe::cli("origin");
     command
         .args(["auth", "token"])
@@ -391,7 +357,7 @@ fn origin_session(cwd: &Path) -> Result<String, String> {
     if !output.status.success() || said.is_empty() {
         return Err("Not signed in to Cursor Origin. Run `origin auth login`.".into());
     }
-    Ok(format!("Bearer {said}"))
+    Ok(said.to_owned())
 }
 
 /// Whether Node has a provider for this forge's remote here.
@@ -428,16 +394,18 @@ pub(super) fn list(
             let base = std::env::var("T3CODE_BITBUCKET_API_BASE_URL")
                 .unwrap_or_else(|_| "https://api.bitbucket.org/2.0".into());
             let header = crate::serve::desktop_providers::bitbucket_authorization(&settings);
-            let get = |path: &str| fetch(&base, header.as_deref().unwrap_or(""), path);
+            let header = header.as_deref().unwrap_or("");
+            let get = |path: &str| BITBUCKET.run(|| fetch(&base, header, path));
             bitbucket(&get, repository, branch, open)
         }
         "forgejo" => {
-            let api = forgejo::api(host, repository, cwd);
-            let get = |path: &str| {
-                let answer = api(path, json!({})).map_err(|failure| failure.detail)?;
-                json_of(answer["body"].as_str().unwrap_or_default())
+            let api = forgejo_issues::api(host, repository, cwd);
+            let get = |path: &str| match api(path, json!({})) {
+                Ok(answer) => json_of(answer["body"].as_str().unwrap_or_default()).map(Some),
+                Err(failure) if failure.reason == "not-found" => Ok(None),
+                Err(failure) => Err(failure.detail),
             };
-            forgejo_pulls(&get, repository, branch, open)
+            forgejo::pulls(&get, &forgejo::CACHE, host, repository, branch, open)
         }
         "gitcafe" => {
             let api = gitcafe::api(dir, host);
@@ -456,8 +424,11 @@ pub(super) fn list(
             tanstack_pulls(&get, host, repository, branch, open)
         }
         _ => {
-            let header = origin_session(cwd)?;
-            let get = |path: &str| fetch("https://api.cursor.com", &header, path);
+            let get = |path: &str| {
+                ORIGIN.get(&|| origin_token(cwd), |token| {
+                    fetch("https://api.cursor.com", &format!("Bearer {token}"), path)
+                })
+            };
             origin_pulls(&get, repository, branch, open)
         }
     }
@@ -500,27 +471,20 @@ mod tests {
     }
 
     #[test]
-    fn forgejo_reads_on_past_heads_the_server_did_not_filter() {
-        let asked = RefCell::new(Vec::new());
-        let get = fake(&asked, |path| {
-            let pull = |number: u64, reference: &str| {
-                json!({"number":number,"title":"WIP: t","state":"closed","merged":true,
-                    "head":{"ref":reference,"label":"topic","repo":{"full_name":"o/r"}},
-                    "base":{"ref":"main","repo":{"full_name":"O/r"}}})
-            };
-            match path.rsplit('=').next() {
-                Some("1") => json!([pull(1, "other")]),
-                Some("2") => json!([pull(2, "refs/pull/2/head")]),
-                _ => json!([]),
-            }
-        });
-        let found = forgejo_pulls(&get, "o/r", "topic", false).unwrap();
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0]["headRefName"], "topic");
-        assert_eq!(found[0]["state"], "MERGED");
-        assert_eq!(found[0]["isDraft"], true);
-        assert_eq!(found[0]["isCrossRepository"], false);
-        assert_eq!(asked.borrow().len(), 3);
+    fn bitbucket_finds_its_open_pull_request_behind_a_forks() {
+        let get = |path: &str| {
+            let length = path.split("pagelen=").nth(1).unwrap();
+            let length: usize = length.split('&').next().unwrap().parse().unwrap();
+            // A fork's branch of the same name, updated last.
+            let values: Vec<_> = [2, 1]
+                .iter()
+                .take(length)
+                .map(|id| json!({"id":id}))
+                .collect();
+            Ok(json!({ "values": values }))
+        };
+        let found = bitbucket(&get, "ws/app", "topic", true).unwrap();
+        assert_eq!(found.len(), 2);
     }
 
     #[test]
@@ -544,20 +508,56 @@ mod tests {
 
     #[test]
     fn tanstack_reads_the_head_out_of_each_spelling() {
-        let asked = RefCell::new(Vec::new());
-        let get = fake(&asked, |path| {
-            if path.contains('?') {
+        let asked = std::sync::Mutex::new(Vec::new());
+        let get = |path: &str| {
+            asked.lock().unwrap().push(path.to_owned());
+            Ok(if path.contains('?') {
                 json!({"items":[{"number":6,"head":"me:topic"}],"next":null})
             } else {
                 json!({"number":6,"title":"t","state":"merged","head":"refs/heads/topic",
                     "base":"main","headRepo":null,"mergedAt":1000,"createdAt":0})
-            }
-        });
+            })
+        };
         let found = tanstack_pulls(&get, "source.tanstack.com", "o/r", "topic", true).unwrap();
         assert_eq!(found[0]["headRefName"], "topic");
         assert_eq!(found[0]["updatedAt"], "1970-01-01T00:00:01.000Z");
         assert_eq!(found[0]["isCrossRepository"], false);
-        assert_eq!(asked.borrow()[0], "/repos/o/r/pulls?head=topic&state=open");
+        assert_eq!(
+            asked.lock().unwrap()[0],
+            "/repos/o/r/pulls?head=topic&state=open"
+        );
+    }
+
+    #[test]
+    fn tanstack_reads_matches_four_at_once() {
+        let reading = std::sync::Mutex::new((0, 0));
+        let joined = std::sync::Condvar::new();
+        let get = |path: &str| {
+            if path.contains('?') {
+                let items: Vec<Value> = (1..=8)
+                    .map(|n| json!({"number":n,"head":"topic"}))
+                    .collect();
+                return Ok(json!({ "items": items }));
+            }
+            // Holds each read until four have been out together, or gives up.
+            let mut held = reading.lock().unwrap();
+            held.0 += 1;
+            held.1 = held.1.max(held.0);
+            joined.notify_all();
+            let (mut held, _) = joined
+                .wait_timeout_while(held, Duration::from_secs(1), |held| held.1 < 4)
+                .unwrap();
+            held.0 -= 1;
+            let number: u64 = path.rsplit('/').next().unwrap().parse().unwrap();
+            Ok(json!({"number":number,"head":"topic","state":"open"}))
+        };
+        let found = tanstack_pulls(&get, "source.tanstack.com", "o/r", "topic", true).unwrap();
+        let numbers: Vec<_> = found
+            .iter()
+            .filter_map(|pr| pr["number"].as_u64())
+            .collect();
+        assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(reading.lock().unwrap().1, 4);
     }
 
     #[test]

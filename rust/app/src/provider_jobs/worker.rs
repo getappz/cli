@@ -724,7 +724,7 @@ fn execute(
         let policy = ExecutionPolicy::read(dir)?;
         policy.check_mode(&mode)?;
         let (provider, executable, item) = policy.driver(instance)?;
-        if plan && !matches!(provider, Provider::Codex | Provider::Claude) {
+        if plan && !matches!(provider, Provider::Codex | Provider::Claude | Provider::Cursor) {
             return Err("The selected provider does not support plan mode in the native server".into());
         }
         let environment = provider_configuration::environment(dir, instance, &item)?;
@@ -761,8 +761,12 @@ fn execute(
     let cfg = &policy.settings;
     // Waits out a removal of the folder; the turn then counts as live there until it ends.
     let _live = crate::workspace_lease::start(Path::new(&workspace));
-    super::worktree_restore::restore(&db, dir, tid, &|| !stop.load(Ordering::Acquire))?;
-    if check_worktree {
+    super::worktree_restore::restore(&db, dir, tid, rid, &|| !stop.load(Ordering::Acquire))?;
+    // Node runs a No project folder as it is: there is no checkout there to bring up to date.
+    let scratch = Path::new(&workspace)
+        .parent()
+        .is_some_and(|parent| crate::serve::managed_projects::is_scratch_project(dir, parent));
+    if check_worktree && !scratch {
         worktree_freshness::ensure_fresh(Path::new(&workspace), branch.as_deref(), attached, stop)?;
     }
     let owner: String = db.query_row(
@@ -1075,14 +1079,15 @@ fn execute(
                     publish_projection(tid);
                     Ok(())
                 };
-                // Work items only show progress: a failed write must not fail the provider turn.
-                let result = if matches!(event, provider_run::Event::Item(_)) {
+                let is_progress = matches!(event, provider_run::Event::Item(item) if item["type"] != "run_boundary");
+                // Boundaries are required for rollback; other items only show progress.
+                let result = if is_progress {
                     apply()
                 } else {
                     retry_busy(stop, &mut apply)
                 };
                 match result {
-                    Err(error) if !matches!(event, provider_run::Event::Item(_)) => Err(error.to_string()),
+                    Err(error) if !is_progress => Err(error.to_string()),
                     _ => Ok(()),
                 }
             })?,
@@ -1271,12 +1276,9 @@ fn execute(
             publish_projection(tid);
             Ok(())
         };
-        let is_progress = matches!(
-            event,
-            provider_run::Event::Item(_)
-                | provider_run::Event::AssistantOutput { streaming: true, .. }
-        );
-        // Work items and streaming output deltas only show progress: a failed write must not fail the provider turn.
+        let is_progress = matches!(event, provider_run::Event::Item(item) if item["type"] != "run_boundary")
+            || matches!(event, provider_run::Event::AssistantOutput { streaming: true, .. });
+        // Boundaries are required for rollback; other items and streaming output only show progress.
         let write_result = if is_progress {
             apply()
         } else {
@@ -1514,6 +1516,47 @@ pub(super) fn notice(tx: &Transaction, rid: &str, error: &str, at: &str) -> Resu
             "nativeItemRef":null,"parentItemId":null,"ordinal":ordinal,"status":"completed","title":null,"startedAt":at,"completedAt":at,"updatedAt":at,"type":"system_notice","message":error});
     tx.execute("INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json) VALUES (?1,?2,?3,?4,?5,'system_notice','completed',?6,?7)",params![item,tid,rid,format!("node:{rid}"),ordinal,at,payload.to_string()])?;
     projection::event(tx, &tid, Some(rid), "turn-item.updated", &payload, at)
+}
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::*;
+
+    #[test]
+    fn grok_boundary_write_failures_are_required_in_both_event_sinks() {
+        crate::provider_run::cursor::signin::tests::fake_worker();
+        for switching in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let dir = home.path();
+            crate::migrations::startup::standalone(&dir.join("statev2.sqlite"), |_| Ok(())).unwrap();
+            let _workers = prepare(dir, None).unwrap();
+            fs::write(dir.join("environment-id"), "environment").unwrap();
+            fs::write(dir.join("settings.json"), json!({"providerInstances":{
+                "grok":{"driver":"cursor","enabled":true,
+                    "environment":[{"name":"CURSOR_API_KEY","value":"test-key","sensitive":false}]}}}).to_string()).unwrap();
+            let mut db = open(dir).unwrap();
+            let tx = db.transaction().unwrap();
+            let at = now();
+            let selection = json!({"instanceId":"grok","model":"auto","options":[]});
+            tx.execute("INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at,tracked_folders_json)
+                VALUES('project','Project',?1,'[]',?2,?2,'[]')", params![dir.to_str(), at]).unwrap();
+            projection::create_thread(&tx, "thread", "project", "Thread", &selection, "cursor",
+                "full-access", "default", "web", None, None, None, None, &at).unwrap();
+            projection::create_run(&tx, "thread", "run", "message", &selection, "cursor", "running",
+                false, None, &at).unwrap();
+            tx.execute("INSERT INTO native_provider_threads VALUES('thread',NULL)", []).unwrap();
+            tx.execute("INSERT INTO native_provider_owner VALUES('thread',?1)",
+                [if switching { "previous" } else { "grok" }]).unwrap();
+            tx.execute("INSERT INTO native_provider_jobs(run_id,thread_id,project_id,selection,mode,prompt,state)
+                VALUES('run','thread','project',?1,'full-access','go','running')", [selection.to_string()]).unwrap();
+            tx.execute_batch("CREATE TRIGGER reject_boundary BEFORE INSERT ON native_provider_boundaries
+                BEGIN SELECT RAISE(ABORT,'boundary write failed'); END;").unwrap();
+            tx.commit().unwrap();
+            let result = execute(dir, "run", "thread", &AtomicBool::new(false), None, &provider_run::CodexPool::default());
+            let error = result.err().expect("the boundary write must fail the turn");
+            assert!(error.to_string().contains("boundary write failed"), "{error}; switching={switching}");
+        }
+    }
 }
 
 #[cfg(test)]

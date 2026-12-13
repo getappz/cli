@@ -1398,6 +1398,9 @@ async fn run(config: Config) -> Result<()> {
     if stop_requested.try_recv().is_ok() {
         return Ok(());
     }
+    if let Err(error) = rpc_config::sweep_project_settings(&dir) {
+        eprintln!("Failed to sweep orphaned project settings overrides: {error}");
+    }
     let mut ready_payload = json!({"at": rpc_config::server_time(), "environment": descriptor});
     // The trial must pass its commit gate before the service selection is reported.
     if (staged || env::var_os(crate::service_state::LAUNCHER_ENV).is_some_and(|value| value == "1"))

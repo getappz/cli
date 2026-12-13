@@ -234,6 +234,39 @@ async function cases(parent, peer) {
     }))(row(sent.taskId)),
   };
 
+  // A cancel of a finished task still stops its thread there, and leaves its result.
+  seen.cancelFinished = outcome(await agent.call("task_cancel", { taskId: started }));
+
+  // A follow-up still queued there shares the thread with the running one, so cancelling it
+  // cancels only its own run.
+  const send = async (message, extra) => {
+    const body = bodyOf(
+      await agent.call("t3_thread_send", {
+        environmentId: peer.environmentId,
+        threadId: row(started).remoteChild.threadId,
+        message,
+        clientRequestId: message,
+        ...extra,
+      }),
+    );
+    NodeAssert.ok(body.taskId, JSON.stringify(body));
+    return body.taskId;
+  };
+  const lastRuns = (id, expected) =>
+    waitFor(
+      () => runsThere(id).slice(-expected.length).join() === expected.join(),
+      () => "Expected " + expected.join() + ": " + JSON.stringify([row(id), runsThere(id)]),
+    );
+  const busy = await send("Hold the thread");
+  await running(busy);
+  const waiting = await send("Never runs", { mode: "queue" });
+  await lastRuns(waiting, ["running", "queued"]);
+  seen.cancelQueued = outcome(await agent.call("task_cancel", { taskId: waiting }));
+  await lastRuns(waiting, ["running", "cancelled"]);
+  seen.busy = outcome(await agent.call("task_status", { taskId: busy })).status;
+  await agent.call("task_cancel", { taskId: busy });
+  await lastRuns(busy, ["interrupted", "cancelled"]);
+
   // With the linked machine out of reach, a task ends here at once and is stopped there later.
   const held = taskId(await delegate({ task: "Hold", clientRequestId: "held" }));
   await running(held);
@@ -271,6 +304,14 @@ async function cases(parent, peer) {
     delivery: completionDelivery?.state,
     there: runsThere(stopped),
   };
+  // A task with its result keeps it, and its thread there is stopped again.
+  const again = [started, held];
+  await waitFor(
+    () =>
+      again.every((id) => row(id).remoteChild.stopCount === 1 && row(id).remoteChild.stoppedThere),
+    () => "Not stopped again: " + JSON.stringify(again.map(row)),
+  );
+  seen.again = again.map((id) => row(id).status);
   return seen;
 }
 

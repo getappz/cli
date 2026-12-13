@@ -430,10 +430,9 @@ pub(super) fn follow_open(dir: &Path) -> Result<()> {
         &db,
         "SELECT payload_json FROM orchestration_v2_projection_subagents WHERE rowid IN (
              SELECT rowid FROM orchestration_v2_projection_subagents
-             WHERE status IN ('idle','pending','running','waiting','cancelled','interrupted'))
-           AND origin='app_owned' AND child_thread_id IS NULL
+             WHERE origin='app_owned' AND child_thread_id IS NULL)
            AND json_type(payload_json,'$.remoteChild')='object'
-           AND (status NOT IN ('cancelled','interrupted')
+           AND (status IN ('idle','pending','running','waiting')
              OR json_extract(payload_json,'$.remoteChild.stoppedThere')=0)",
         [],
     )? {
@@ -642,6 +641,41 @@ fn owed_stop(dir: &Path, parent: &str, id: &str) -> Result<Option<(Value, Value)
     })
 }
 
+/// Stops the task there. A follow-up whose run there is still queued shares the thread with other
+/// runs, so only that run is cancelled; anything else is stopped as `stop_there` does.
+fn stop_task_there(
+    dir: &Path,
+    thread: &Value,
+    remote: &Value,
+    key: &str,
+    reason: Option<&str>,
+) -> std::result::Result<Value, Failure> {
+    let environment = text_of(remote, "environmentId");
+    let queued = remote["runId"].is_string()
+        && thread_handoff::ask(
+            dir,
+            thread,
+            environment,
+            "t3_thread_read",
+            json!({"threadId":remote["threadId"],"limit":1,"runLimit":50}),
+        )
+        .is_ok_and(|read| {
+            read["recentRuns"].as_array().is_some_and(|runs| {
+                runs.iter()
+                    .any(|run| run["runId"] == remote["runId"] && run["status"] == "queued")
+            })
+        });
+    if !queued {
+        return stop_there(dir, thread, remote, key, reason);
+    }
+    let mut args = json!({"threadId":remote["threadId"],"runId":remote["runId"],
+        "clientRequestId":format!("{key}:{}", text_of(remote, "threadId"))});
+    if let Some(reason) = reason {
+        args["reason"] = reason.into();
+    }
+    thread_handoff::ask(dir, thread, environment, "t3_thread_interrupt", args)
+}
+
 /// Stops the thread there of a task already ended here; true once none is owed. A link that
 /// cannot be used again owes none.
 fn stop_owed(dir: &Path, parent: &str, id: &str) -> Result<bool> {
@@ -649,36 +683,69 @@ fn stop_owed(dir: &Path, parent: &str, id: &str) -> Result<bool> {
         return Ok(true);
     };
     let remote = &task["remoteChild"];
-    // Named for its run too: a follow-up task shares the thread there.
-    let key = match remote["runId"].as_str() {
-        Some(run) => format!("stop:{run}"),
+    // Each Stop here is its own request there, or the other side takes it for a resend. Named
+    // for its run too: a follow-up task shares the thread there and counts its own stops.
+    let count = match remote["stopCount"].as_u64() {
+        Some(count) => format!("stop-{count}"),
         None => "stop".into(),
     };
-    if let Err((code, message)) = stop_there(dir, &thread, remote, &key, None) {
+    let key = match remote["runId"].as_str() {
+        Some(run) => format!("{count}:{run}"),
+        None => count,
+    };
+    if let Err((code, message)) = stop_task_there(dir, &thread, remote, &key, None) {
         if !is_final(dir, code, text_of(remote, "environmentId"))? {
             return Err(message.into());
         }
         eprintln!("stopping delegated task {id}: {message}");
     }
-    record_stop(dir, parent, id, None)?;
-    Ok(true)
+    record_stop(dir, parent, id, &remote["stopCount"], None)?;
+    // A Stop that landed while this one was on its way is still owed.
+    Ok(owed_stop(dir, parent, id)?.is_none())
 }
 
 /// Node's `RemoteDelegation.cancel` once the task is cancelled here: one try to stop it there
-/// now, saying so if that did not get there.
-pub(super) fn cancel(dir: &Path, parent: &str, id: &str, reason: Option<&str>) -> Result<()> {
+/// now, saying so if that did not get there. A task that had `finished` keeps its result
+/// whether or not the stop gets there, but its thread there may run follow-up work.
+pub(super) fn cancel(
+    dir: &Path,
+    parent: &str,
+    id: &str,
+    reason: Option<&str>,
+    finished: bool,
+) -> Result<()> {
+    if finished {
+        let db = open(dir)?;
+        let (Some(thread), Some(task)) =
+            (thread_record(&db, parent)?, task_record(&db, parent, id)?)
+        else {
+            return Ok(());
+        };
+        drop(db);
+        let remote = &task["remoteChild"];
+        // A later cancel stops what started there since.
+        let key = format!("cancel:{id}:{}", uuid::Uuid::new_v4());
+        stop_there(dir, &thread, remote, &key, reason).map_err(|(_, message)| message)?;
+        return record_stop(dir, parent, id, &remote["stopCount"], None);
+    }
     let Some((thread, task)) = owed_stop(dir, parent, id)? else {
         return Ok(());
     };
     let remote = &task["remoteChild"];
-    let failed = stop_there(dir, &thread, remote, &format!("cancel:{id}"), reason)
+    let failed = stop_task_there(dir, &thread, remote, &format!("cancel:{id}"), reason)
         .err()
         .map(|(_, message)| message);
-    record_stop(dir, parent, id, failed.as_deref())
+    record_stop(dir, parent, id, &remote["stopCount"], failed.as_deref())
 }
 
 /// Records that the stop got there, or with `failed` that the task may still run there.
-fn record_stop(dir: &Path, parent: &str, id: &str, failed: Option<&str>) -> Result<()> {
+fn record_stop(
+    dir: &Path,
+    parent: &str,
+    id: &str,
+    sent: &Value,
+    failed: Option<&str>,
+) -> Result<()> {
     let at = now();
     let mut db = open(dir)?;
     transact(&mut db, |tx| {
@@ -690,6 +757,9 @@ fn record_stop(dir: &Path, parent: &str, id: &str, failed: Option<&str>) -> Resu
         };
         task["updatedAt"] = at.clone().into();
         let Some(error) = failed else {
+            if task["remoteChild"]["stopCount"] != *sent {
+                return Ok(());
+            }
             task["remoteChild"]["stoppedThere"] = true.into();
             return save_task(tx, &task, &at);
         };
@@ -765,17 +835,25 @@ pub(super) fn end_here(
     end_task(tx, task, status, result, false, at)
 }
 
-/// A Stop on `thread` also stops the tasks it has running in linked environments.
+/// A Stop on `thread` also stops its tasks in linked environments. One with its result keeps it,
+/// but its thread there may run follow-up work, so it is owed another stop.
 pub(in crate::provider_jobs) fn stop_all(tx: &Transaction, thread: &str, at: &str) -> Result<()> {
     for mut task in rows(
         tx,
         "SELECT payload_json FROM orchestration_v2_projection_subagents WHERE thread_id=?1
          AND origin='app_owned' AND child_thread_id IS NULL
-         AND status IN ('idle','pending','running','waiting')
          AND json_type(payload_json,'$.remoteChild')='object'",
         [thread],
     )? {
-        end_here(tx, &mut task, "interrupted", "Stopped with its parent.", at)?;
+        if !terminal(text_of(&task, "status")) {
+            end_here(tx, &mut task, "interrupted", "Stopped with its parent.", at)?;
+            continue;
+        }
+        let count = task["remoteChild"]["stopCount"].as_u64().unwrap_or(0) + 1;
+        task["remoteChild"]["stopCount"] = count.into();
+        task["remoteChild"]["stoppedThere"] = false.into();
+        task["updatedAt"] = at.into();
+        save_task(tx, &task, at)?;
     }
     Ok(())
 }

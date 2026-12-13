@@ -1478,7 +1478,7 @@ pub(crate) fn task_cancel(dir: &Path, principal: &McpPrincipal, args: &Value) ->
         tx.commit().map_err(broken)?;
         publish_projection(thread);
         // One try now; a machine that is down is retried by the task's stopper.
-        if let Err(error) = remote::cancel(dir, thread, task_id, reason) {
+        if let Err(error) = remote::cancel(dir, thread, task_id, reason, done) {
             eprintln!("stopping delegated task {task_id}: {error}");
         }
         sweep(dir).map_err(broken)?;

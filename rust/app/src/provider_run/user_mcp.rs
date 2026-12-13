@@ -160,9 +160,13 @@ fn login_shell_variables(shell: Option<OsString>, names: &BTreeSet<String>) -> B
     }
     let shell = shell.and_then(|shell| shell.into_string().ok()).filter(|shell| !shell.trim().is_empty());
     let fallback = if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/bash" };
+    // A profile may replace PATH, so as in Node `printenv` is also resolved on T3's own PATH.
+    let printenv = crate::serve::editors::command_path_with("printenv", None)
+        .filter(|path| !path.contains(['\'', '\\']))
+        .unwrap_or_else(|| "/usr/bin/printenv".to_owned());
     // The inner `/bin/sh` reads exported variables with one syntax under bash, zsh and fish.
     let script = format!(
-        r#"/bin/sh -c 'printf "T3_MCP_ENV\000"; for name; do printf "%s\000" "$(printenv "$name")"; done' t3 {}"#,
+        r#"/bin/sh -c 'p=$(command -v printenv) || p=$1; shift; printf "T3_MCP_ENV\000"; for name; do printf "%s\000" "$("$p" "$name")"; done' t3 '{printenv}' {}"#,
         names.iter().map(String::as_str).collect::<Vec<_>>().join(" ")
     );
     let shell = shell.as_deref().map_or(fallback, str::trim);
@@ -319,6 +323,20 @@ mod tests {
         assert_eq!(toml_inline(&codex(&servers[0])),
             r#"{"command" = "gh-mcp", "args" = ["-v"], "env" = {"TOKEN" = "s3cret"}}"#);
         assert!(resolve(dir.path(), &settings, None, &Value::Null).iter().all(|s| s["name"] != "web"));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn reads_exports_when_the_profile_drops_printenv_from_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let shell = dir.path().join("shell");
+        // A login shell whose profile replaced PATH; `$2` is the script after `-ilc`.
+        fs::write(&shell, "#!/bin/sh\nPATH=/nowhere\nexport PATH\nexec /bin/sh -c \"$2\"\n").unwrap();
+        fs::set_permissions(&shell, fs::Permissions::from_mode(0o755)).unwrap();
+        let names = BTreeSet::from(["HOME".to_owned()]);
+        let read = login_shell_variables(Some(shell.into_os_string()), &names);
+        assert_eq!(read.keys().collect::<Vec<_>>(), ["HOME"]);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

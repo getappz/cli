@@ -900,7 +900,14 @@ pub(crate) fn command_path_with(command: &str, path: Option<&str>) -> Option<Str
         probes: &Spawn,
     }
     .which(command)?;
-    if cfg!(windows) && !command.contains(['/', '\\']) {
+    if command.contains('/') || (cfg!(windows) && command.contains('\\')) {
+        return Some(found);
+    }
+    // A relative or empty PATH entry matched in T3's folder, and the caller may run it elsewhere.
+    let found = std::path::absolute(&found).ok()
+        .and_then(|path| path.into_os_string().into_string().ok())
+        .unwrap_or(found);
+    if cfg!(windows) {
         return Some(listed_spelling(&found).unwrap_or(found));
     }
     Some(found)
@@ -927,6 +934,24 @@ pub(super) use launch::launch;
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn a_relative_path_entry_matches_as_an_absolute_path() {
+        // The test's working folder stands in for T3's; the agent runs somewhere else.
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let file = if cfg!(windows) { "t3-relative.cmd" } else { "t3-relative" };
+        let tool = dir.path().join(file);
+        fs::write(&tool, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let entry = dir.path().file_name().unwrap().to_str().unwrap();
+        let found = command_path_with("t3-relative", Some(entry)).unwrap();
+        assert!(Path::new(&found).is_absolute(), "{found}");
+        assert!(Path::new(&found).is_file(), "{found}");
+    }
 
     /// Probe answers by resolved path (exactly as the lookup spells it); the paths asked about
     /// are recorded.

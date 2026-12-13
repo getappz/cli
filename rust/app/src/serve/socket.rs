@@ -674,6 +674,26 @@ async fn process(
                 if let Some(method) = input["tag"].as_str() {
                     rpc = observability::rpc_span(method, connection);
                 }
+                // Answered while the launch it cancels is still out.
+                if input["tag"] == "worktreeSetup.cancel" && input["payload"].is_object() {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.clone();
+                    let thread = input["payload"]["threadId"].as_str().unwrap_or_default().to_owned();
+                    let reply = tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, OPERATE_SCOPE) {
+                            return scope_denied(&request_id, OPERATE_SCOPE);
+                        }
+                        let cancelled = crate::worktree_setup::cancel(&thread);
+                        exit(&request_id, Some(json!({"cancelled":cancelled})))
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None));
+                    if socket.send(reply_frame(reply)).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 if input["tag"] == "server.listTextGeneratorModels"
                     && pending.is_none()
                     && let Ok(permit) = MODEL_REQUESTS.try_acquire()
@@ -1997,6 +2017,56 @@ async fn process(
                             Some(Ok(value)) => exit(&request_id, Some(value)),
                             Some(Err(error)) => failure(&request_id, error),
                             None => exit(&request_id, None),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "shell.openInEditor" && input["payload"].is_object() {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, OPERATE_SCOPE) {
+                            return scope_denied(&request_id, OPERATE_SCOPE);
+                        }
+                        match super::editors::launch(&payload) {
+                            Ok(()) => exit(&request_id, Some(Value::Null)),
+                            Err(Some(error)) => failure(&request_id, error),
+                            Err(None) => exit(&request_id, None),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if let Some(tag @ ("threads.moveWorkspace" | "workspace.addTaskFolderRepository")) =
+                    input["tag"].as_str().filter(|_| input["payload"].is_object())
+                {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let moving = tag == "threads.moveWorkspace";
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        let scope = if moving { OPERATE_SCOPE } else { "source-control:write" };
+                        if !a.has_scope(&session, scope) {
+                            return scope_denied(&request_id, scope);
+                        }
+                        let Some(thread) = payload["threadId"].as_str() else {
+                            return exit(&request_id, None);
+                        };
+                        let result = if moving {
+                            super::thread_workspace::move_thread(a.dir(), thread, &payload["target"])
+                                .map_err(|message| json!({"_tag":"OrchestrationDispatchCommandError","message":message}))
+                        } else {
+                            let Some(repository) = payload["repositoryPath"].as_str() else {
+                                return exit(&request_id, None);
+                            };
+                            crate::provider_jobs::add_repository(a.dir(), thread, repository, &|| a.has_scope(&session, scope))
+                                .map_err(|detail| json!({"_tag":"TaskFolderError","operation":"add-repository","detail":detail}))
+                        };
+                        match result {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(error) => failure(&request_id, error),
                         }
                     })
                     .await

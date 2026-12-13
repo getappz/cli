@@ -7,6 +7,7 @@ use std::time::Instant;
 use sha2::Digest;
 
 mod task_folder;
+pub(crate) use task_folder::add_repository;
 
 pub(super) fn revision(root: &Path, reference: &str) -> Result<String> {
     git_project_value(
@@ -420,6 +421,9 @@ impl Checkout {
             strategy["baseRef"].as_str(),
             &["fetch", "checkout", "submodules", "setup-script", "agent"],
         );
+        // `worktreeSetup.cancel` stops the Git steps as a lost permission does.
+        let asking = authorized;
+        let authorized = &|| asking() && !worktree_setup::cancelled(thread);
         let filled = match layout {
             Some(cleared) => task_folder::Plan::read(tx, project, &root, strategy)?
                 .unwrap_or_else(|| task_folder::Plan::bare(&root))
@@ -427,6 +431,10 @@ impl Checkout {
             None => checkout.fill(tx, project, &root, strategy, scheduled, authorized),
         };
         filled
+            .and_then(|()| match worktree_setup::seal(thread) {
+                true => Err("Worktree setup cancelled.".into()),
+                false => Ok(()),
+            })
             .inspect_err(|error| worktree_setup::finish(thread, "failed", Some(&error.to_string())))?;
         worktree_setup::settle(thread, "submodules");
         worktree_setup::prepared(thread, &checkout.branch, &checkout.path.to_string_lossy());

@@ -95,7 +95,17 @@ async function withServer(native, run) {
         credential: native
           ? NodeChildProcess.execFileSync(
               native,
-              ["pair", "--base-dir", home, "--scope", read, "--scope", operate],
+              [
+                "pair",
+                "--base-dir",
+                home,
+                "--scope",
+                read,
+                "--scope",
+                operate,
+                "--scope",
+                "source-control:write",
+              ],
               { cwd: root, env, encoding: "utf8", timeout: 30_000, windowsHide: true },
             )
               .match(/^Token: (.+)$/m)[1]
@@ -313,6 +323,112 @@ async function promotion({ home, state, client, number, folder, call, answers })
   });
 }
 
+/** `threads.moveWorkspace`, and what the other workspace RPCs refuse. */
+async function moves({ home, state, client, number, folder, answers }) {
+  const answer = async (label, tag, payload) => {
+    const exit = await client.call(tag, payload);
+    if (exit._tag !== "Success") {
+      const error = exit.cause?.[0]?.error ?? {};
+      const said = error.message ?? error.detail ?? error.target;
+      answers.push({ label, tag: error._tag, error: said && folder(said) });
+      return;
+    }
+    const value = { ...exit.value };
+    if (value.projectId) value.projectId = number(value.projectId);
+    if (value.cwd) value.cwd = folder(value.cwd).replace(/\d{4}-\d\d-\d\d/, "<date>");
+    if (value.repositories) {
+      value.projectId = number(value.projectId);
+      for (const key of ["root", "anchor", "projectRoot", "projectPath"]) {
+        value[key] = folder(value[key]);
+      }
+      value.repositories = value.repositories.map((entry) => ({
+        name: entry.name,
+        repository: folder(entry.repositoryPath),
+        worktree: folder(entry.worktreePath),
+      }));
+    }
+    answers.push({ label, value });
+  };
+  const move = (label, threadId, target) =>
+    answer(label, "threads.moveWorkspace", { threadId, target });
+
+  const scratch = (await client.call("projects.ensureScratch", {})).value.projectId;
+  const plain = NodePath.join(home, "plain");
+  await NodeFSP.mkdir(plain);
+  seedThread(state, scratch, "moving", null);
+  seedThread(state, scratch, "working", null);
+  seedRun(state, "working", "running");
+  await move("unknown thread", "nobody", { type: "scratch" });
+  await move("busy thread", "working", { type: "scratch" });
+  await move("own folder", "moving", { type: "scratch" });
+  await move("relative", "moving", { type: "directory", path: "some/where" });
+  await move("gone", "moving", { type: "directory", path: NodePath.join(home, "gone") });
+  await move("directory", "moving", { type: "directory", path: plain });
+  const app = projects(state).find(
+    (row) => folder(row.workspace_root) === "<home>/projects/my-app",
+  );
+  await move("not a project", "moving", { type: "project", projectId: "nothing" });
+  await move("to a project", "moving", { type: "project", projectId: app.project_id });
+  await move("project directory present", "moving", {
+    type: "project-directory",
+    path: plain,
+  });
+  await move("back to no project", "moving", { type: "scratch" });
+
+  await answer("cancel nothing", "worktreeSetup.cancel", { threadId: "moving" });
+  await answer("reveal nothing", "shell.openInEditor", {
+    editor: "file-manager",
+    cwd: NodePath.join(home, "gone"),
+    reveal: true,
+  });
+
+  // A worktree thread of `my-app`, which tracks its sibling `my-app-2`.
+  const root = NodePath.join(home, "wt", "one");
+  const checkout = NodePath.join(root, "my-app");
+  const tracked = NodePath.join(home, "projects", "my-app-2");
+  NodeChildProcess.execFileSync("git", ["worktree", "add", "-b", "t3-add", checkout], {
+    cwd: app.workspace_root,
+    windowsHide: true,
+    stdio: "pipe",
+  });
+  seedThread(state, app.project_id, "adding", checkout);
+  {
+    using db = open(state);
+    db.prepare(
+      `UPDATE orchestration_v2_projection_threads
+        SET payload_json=json_set(payload_json,'$.branch','t3-add') WHERE thread_id='adding'`,
+    ).run();
+    db.prepare("UPDATE projection_projects SET tracked_folders_json=? WHERE project_id=?").run(
+      JSON.stringify([{ name: "Second", path: tracked }]),
+      app.project_id,
+    );
+    db.prepare(
+      `INSERT INTO task_folders(root,real_root,project_id,project_root,anchor,project_path,
+        project_is_worktree,repositories_json,created_at) VALUES (?,?,?,?,?,?,1,'[]',?)`,
+    ).run(
+      root,
+      root,
+      app.project_id,
+      app.workspace_root,
+      NodePath.dirname(app.workspace_root),
+      checkout,
+      seededAt,
+    );
+  }
+  const add = (label, threadId, repositoryPath) =>
+    answer(label, "workspace.addTaskFolderRepository", { threadId, repositoryPath });
+  await add("no worktree", "moving", tracked);
+  await add("untracked", "adding", plain);
+  await add("added", "adding", tracked);
+  await add("added twice", "adding", tracked);
+  const head = NodeChildProcess.execFileSync("git", ["symbolic-ref", "--short", "HEAD"], {
+    cwd: NodePath.join(root, "my-app-2"),
+    encoding: "utf8",
+    windowsHide: true,
+  });
+  answers.push({ label: "added branch", value: head.trim() });
+}
+
 async function scenario(context) {
   const { state } = context;
   const home = await NodeFSP.realpath(NodePath.join(state, ".."));
@@ -376,6 +492,7 @@ async function scenario(context) {
       });
     }
     await promotion({ home, state, client, number, folder, call, answers });
+    await moves({ home, state, client, number, folder, answers });
   } finally {
     client.close();
   }

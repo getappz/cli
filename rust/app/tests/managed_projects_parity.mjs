@@ -335,7 +335,12 @@ async function moves({ home, state, client, number, folder, answers }) {
     }
     const value = { ...exit.value };
     if (value.projectId) value.projectId = number(value.projectId);
-    if (value.cwd) value.cwd = folder(value.cwd).replace(/\d{4}-\d\d-\d\d/, "<date>");
+    // A taken folder name gets a random suffix.
+    if (value.cwd) {
+      value.cwd = folder(value.cwd)
+        .replace(/\d{4}-\d\d-\d\d/, "<date>")
+        .replace(/-[0-9a-f]{8}$/, "-<random>");
+    }
     if (value.repositories) {
       value.projectId = number(value.projectId);
       for (const key of ["root", "anchor", "projectRoot", "projectPath"]) {

@@ -641,6 +641,11 @@ fn run_on(
                     json!({"id":"plan","type":"todo_list","items":items}),
                 ))?;
             }
+            "model/rerouted" => {
+                if let Some(model) = params["toModel"].as_str() {
+                    emit(&Event::Model(model.to_owned()))?;
+                }
+            }
             "thread/tokenUsage/updated" => {
                 tokens = params["tokenUsage"]["last"]["totalTokens"]
                     .as_u64()

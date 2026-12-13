@@ -31,6 +31,7 @@ use crate::provider_status::{
 };
 use serde_json::{Map, Value, json};
 use std::{
+    io::{Read, Seek, SeekFrom},
     path::Path,
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -163,6 +164,9 @@ pub(super) fn run(
         );
     }
     turn_state.state.flush(&mut turn_state.emit)?;
+    if let Some(model) = executed_model(&profile, &session_id) {
+        (turn_state.emit)(&Event::Model(model))?;
+    }
     let result = result.map_err(|error| {
         if matches!(&error, Failure::Error(error) if sign_in_required(error))
             || matches!(&error, Failure::Stopped(reason) if reason == SIGN_IN_REQUIRED)
@@ -195,6 +199,50 @@ pub(super) fn run(
         context_tokens: None,
         prompt_cache_expires_at: None,
     })
+}
+
+/// Node's `readAntigravityExecutedModel`: the model on the latest `PLANNER_RESPONSE` since the
+/// last user prompt in the session's transcript tail. agy reports it only there, not over ACP.
+fn executed_model(profile: &Path, session: &str) -> Option<String> {
+    const TAIL: u64 = 256 * 1024;
+    if session.is_empty()
+        || session.len() > 64
+        || !session.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        return None;
+    }
+    let mut path = profile.canonicalize().ok()?;
+    for segment in ["antigravity-acp", "brain", session, ".system_generated", "logs", "transcript.jsonl"] {
+        path.push(segment);
+        // The agent writes here: a link would let it point the read anywhere.
+        if std::fs::symlink_metadata(&path).ok()?.is_symlink() {
+            return None;
+        }
+    }
+    if !path.is_file() {
+        return None;
+    }
+    let mut file = std::fs::File::open(&path).ok()?;
+    let start = file.metadata().ok()?.len().saturating_sub(TAIL);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut tail = Vec::new();
+    file.take(TAIL).read_to_end(&mut tail).ok()?;
+    for line in String::from_utf8_lossy(&tail).lines().rev() {
+        let Ok(step) = serde_json::from_str::<Value>(line) else { continue };
+        if !step["step_index"].is_u64() {
+            continue;
+        }
+        match step["type"].as_str() {
+            Some("USER_INPUT") => return None,
+            Some("PLANNER_RESPONSE") => {
+                if let Some(model) = step["model"].as_str().map(str::trim).filter(|model| !model.is_empty()) {
+                    return Some(model.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 pub(crate) fn generate_title(
@@ -1241,6 +1289,7 @@ mod tests {
         let mut events = Vec::new();
         let result = run_exec(&turn, || true, |event| {
             events.push(match event {
+                Event::Model(model) => serde_json::json!({"model":model}),
                 Event::Request { .. } | Event::SteerFinished { .. } => unreachable!("Only Codex app-server emits runtime requests"),
                 Event::Started(session) => json!({"started":session}),
                 Event::AssistantText(text) | Event::AssistantOutput { text, .. } => json!({"text":text}),
@@ -1260,6 +1309,7 @@ mod tests {
                 json!({"item":"command_execution","status":"pending","command":"echo hi"}),
                 json!({"item":"command_execution","status":"completed","command":"echo hi"}),
                 json!({"text":"agy done"}),
+                json!({"model":"gemini-ran"}),
             ]
         );
         let first = log();
@@ -1344,6 +1394,26 @@ mod tests {
             (json!("warning"), json!([]))
         );
         assert_eq!(fields["auth"], json!({"status":"unauthenticated"}));
+    }
+
+    #[test]
+    fn the_executed_model_is_the_last_reply_since_the_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("antigravity-acp/brain/s-1/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let read = |steps: &str| {
+            std::fs::write(logs.join("transcript.jsonl"), steps).unwrap();
+            executed_model(dir.path(), "s-1")
+        };
+        let reply = r#"{"step_index":1,"type":"PLANNER_RESPONSE","model":" gemini-a "}"#;
+        let prompt = r#"{"step_index":2,"type":"USER_INPUT"}"#;
+        assert_eq!(
+            read(&format!("{reply}\n{{\"type\":\"USER_INPUT\"}}\nnot json\n")).as_deref(),
+            Some("gemini-a")
+        );
+        assert_eq!(read(&format!("{reply}\n{prompt}\n")), None);
+        assert_eq!(executed_model(dir.path(), ".."), None);
+        assert_eq!(executed_model(dir.path(), "missing"), None);
     }
 
     #[test]

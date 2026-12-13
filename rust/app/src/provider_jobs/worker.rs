@@ -752,6 +752,12 @@ fn execute(
             }).transpose()?;
         (policy, provider, executable, item, environment, antigravity, local_acp)
     };
+    // Claude reports API ids; the turn keeps the catalog slug, as in Node.
+    let custom = custom_models(dir, instance);
+    let reported_model = |model: &str| match provider {
+        Provider::Claude => claude_reported_slug(&custom, model),
+        _ => model.to_owned(),
+    };
     let cfg = &policy.settings;
     // Waits out a removal of the folder; the turn then counts as live there until it ends.
     let _live = crate::workspace_lease::start(Path::new(&workspace));
@@ -1040,6 +1046,18 @@ fn execute(
                                 None
                             }
                         }
+                        provider_run::Event::Model(model) => {
+                            if let Some(native_ref) = native.clone() {
+                                let model = reported_model(model);
+                                writer.write(move |tx| {
+                                    if !force_stopped(tx, &rid_owned)? {
+                                        provider_turn::model(tx, &rid_owned, &native_ref, &model, &now())?;
+                                    }
+                                    Ok(())
+                                })?;
+                            }
+                            None
+                        }
                         provider_run::Event::Item(item) => {
                             if let Some(native_ref) = native.clone() {
                                 let item = item.clone();
@@ -1230,6 +1248,17 @@ fn execute(
                         }
                         Ok(())
                     })?;
+                }
+                provider_run::Event::Model(model) => {
+                    if let Some(native_ref) = native.clone() {
+                        let model = reported_model(model);
+                        writer.write(move |tx| {
+                            if !force_stopped(tx, &rid_owned)? {
+                                provider_turn::model(tx, &rid_owned, &native_ref, &model, &now())?;
+                            }
+                            Ok(())
+                        })?;
+                    }
                 }
                 provider_run::Event::Item(item) => {
                     if let Some(native_ref) = native.clone() {

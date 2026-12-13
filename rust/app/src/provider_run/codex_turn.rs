@@ -4,6 +4,8 @@ use super::{
 };
 use std::{collections::VecDeque, sync::Mutex};
 
+mod subagents;
+
 const IDLE_LIMIT: usize = 8;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -331,6 +333,9 @@ fn run_on(
     let mut steering = None::<(u64, String)>;
     let mut next_steer = Instant::now();
     let mut requests = HashMap::<String, PendingRequest>::new();
+    let mut subagents = subagents::Subagents::default();
+    // The parent's completed turn, held while a subagent it started is still working.
+    let mut finished = None::<Completed>;
     loop {
         let now = Instant::now();
         if !active() {
@@ -346,10 +351,12 @@ fn run_on(
                 server.send(json!({"id":interrupt_id,"method":"turn/interrupt","params":{"threadId":session,"turnId":id}}))?;
                 interrupt_sent = true;
             }
+        } else if finished.is_some() && now >= end {
+            return Ok(finished.take().unwrap());
         } else if now >= end || (turn_id.is_none() && !acknowledged && now >= startup) {
             return Err("Provider turn timed out".into());
         }
-        if cancel_deadline.is_none() && turn_id.is_some() && now >= next_read {
+        if cancel_deadline.is_none() && finished.is_none() && turn_id.is_some() && now >= next_read {
             let id = server.next_id();
             server.send(json!({"id":id,"method":"thread/read","params":{"threadId":session,"includeTurns":true}}))?;
             read_id = Some(id);
@@ -357,7 +364,7 @@ fn run_on(
             next_read = now + Duration::from_secs(120);
         }
         if cancel_deadline.is_none() {
-            if steering.is_none() && now >= next_steer && let Some(turn_id) = &turn_id {
+            if finished.is_none() && steering.is_none() && now >= next_steer && let Some(turn_id) = &turn_id {
                 next_steer = now + Duration::from_millis(250);
                 if let Some((message, input)) = steer()? {
                     let id = server.next_id();
@@ -387,8 +394,11 @@ fn run_on(
             Ok(Some(frame)) => frame,
             Ok(None) => continue,
             Err(_) if cancel_deadline.is_some() => return Err("Provider turn canceled".into()),
-            Err(error) => return Err(error),
+            Err(error) => return finished.take().ok_or(error),
         };
+        if subagents.response(server, &frame, &mut emit)? {
+            continue;
+        }
         if frame["method"].is_null()
             && steering.as_ref().is_some_and(|(id, _)| frame["id"] == *id)
         {
@@ -524,6 +534,12 @@ fn run_on(
             continue;
         }
         if params["threadId"] != session {
+            if cancel_deadline.is_none() {
+                subagents.notification(method, params, &mut emit)?;
+                if subagents.idle() && let Some(completed) = finished.take() {
+                    return Ok(completed);
+                }
+            }
             continue;
         }
         // A notification can name the turn before the response arrives.
@@ -569,18 +585,23 @@ fn run_on(
             let completed_at = turn["completedAt"].as_i64()
                 .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
                 .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
-            return Ok(Completed {
+            let completed = Completed {
                 completed_at,
                 session_id: session.to_owned(),
                 cursor: uuid::Uuid::parse_str(id).is_ok().then(|| id.to_owned()),
-                text: messages
+                text: std::mem::take(&mut messages)
                     .into_iter()
                     .map(|(_, text, _)| text)
                     .collect::<Vec<_>>()
                     .join("\n\n"),
                 context_tokens: tokens,
                 prompt_cache_expires_at: None,
-            });
+            };
+            if subagents.idle() {
+                return Ok(completed);
+            }
+            finished = Some(completed);
+            continue;
         }
         if cancel_deadline.is_some() {
             continue;
@@ -598,6 +619,11 @@ fn run_on(
                 if let (Some(item_id), Some(text)) = (item["id"].as_str(), item["text"].as_str()) {
                     assistant(&mut messages, item_id, text, false, &mut emit)?;
                 }
+            }
+            "item/started" | "item/completed"
+                if matches!(item["type"].as_str(), Some("subAgentActivity" | "collabAgentToolCall")) =>
+            {
+                subagents.item(server, method == "item/completed", item, &mut emit)?;
             }
             "item/started" | "item/completed" => {
                 if let Some(mut item) = work_item(item, method == "item/completed") {

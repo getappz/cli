@@ -315,6 +315,7 @@ pub(super) fn end(
     tx: &Transaction, rid: &str, outcome: &str, at: &str, cache_usage: Option<&Value>,
 ) -> Result<()> {
     let status = if outcome == "superseded" { "interrupted" } else { outcome };
+    super::native_subagent::end(tx, rid, status, at)?;
     // Work the provider never finished (a stop, a crash) ends with the run instead of spinning.
     let open: Vec<(String, String, String)> = tx.prepare(
         "SELECT 'node',node_id,payload_json FROM orchestration_v2_projection_nodes

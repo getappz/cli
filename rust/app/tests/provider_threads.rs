@@ -1766,6 +1766,41 @@ fn quiet_codex_turn_recovers_its_answer_and_original_completion_time() {
     assert_eq!(answers, ["Recovered answer"]);
 }
 
+#[test]
+fn codex_subagents_get_a_task_a_child_thread_and_their_model() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let bin = home.join("bin");
+    let project = home.join("project");
+    fs::create_dir(&bin).unwrap();
+    fs::create_dir(&project).unwrap();
+    compiler::copy_fixture("provider", &bin.join(format!("codex{}", std::env::consts::EXE_SUFFIX)));
+    let path = project.to_str().unwrap();
+    command(home, &bin, &["project", "add", path]);
+    let _server = server(home, &bin);
+    let start: Value = serde_json::from_str(&command(home, &bin,
+        &["thread", "start", path, "fixture subagents", "--json"])).unwrap();
+    let rid = start["runId"].as_str().unwrap();
+    let db = Connection::open(home.join("userdata/statev2.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(3)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let status: String = db.query_row(
+            "SELECT status FROM orchestration_v2_projection_runs WHERE run_id=?1", [rid], |row| row.get(0)).unwrap();
+        if status == "completed" { break; }
+        assert!(Instant::now() < deadline, "turn remained {status}");
+        thread::sleep(Duration::from_millis(100));
+    }
+    let tasks: Vec<(String, String, String, String)> = db.prepare(
+        "SELECT child_thread_id,status,json_extract(payload_json,'$.model'),json_extract(payload_json,'$.result')
+         FROM orchestration_v2_projection_subagents WHERE run_id=?1 ORDER BY child_thread_id").unwrap()
+        .query_map([rid], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).unwrap()
+        .collect::<Result<_, _>>().unwrap();
+    let task = |child: &str, model: &str, result: &str|
+        (format!("thread:subagent:{child}"), "completed".to_owned(), model.to_owned(), result.to_owned());
+    assert_eq!(tasks, [task("child-one", "gpt-5.4-mini", "It is private."), task("child-two", "gpt-6", "Hello.")]);
+}
+
 /// The Node server projects each Codex item as it arrives, on a provider turn of the run's active
 /// attempt; without that turn the web client keeps showing "Starting Codex".
 #[test]

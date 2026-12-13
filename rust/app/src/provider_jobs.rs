@@ -57,6 +57,7 @@ mod run_output;
 pub(crate) use run_output::submit_output;
 pub(crate) mod approvals;
 mod provider_turn;
+mod native_subagent;
 mod queue_steer;
 pub(crate) use queue_steer::{reorders_only, unpark};
 pub(crate) mod send_attachments;

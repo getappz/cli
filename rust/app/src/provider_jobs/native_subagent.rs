@@ -1,0 +1,601 @@
+//! A Codex native subagent as Node's `CodexAdapterV2` projects it: a `provider_native` task and
+//! timeline item on the parent, and a child thread that holds its prompt and replies.
+use super::*;
+
+fn active(status: &Value) -> bool {
+    matches!(status.as_str(), Some("pending" | "running" | "waiting"))
+}
+
+fn record(tx: &Transaction, sql: &str, key: &str) -> Result<Option<Value>> {
+    let raw: Option<String> = tx.query_row(sql, [key], |row| row.get(0)).optional()?;
+    Ok(raw.map(|raw| serde_json::from_str(&raw)).transpose()?)
+}
+
+fn save_task(tx: &Transaction, task: &Value, at: &str) -> Result<()> {
+    tx.execute(
+        "INSERT INTO orchestration_v2_projection_subagents
+         (subagent_id,thread_id,run_id,parent_node_id,provider,driver,provider_instance_id,provider_thread_id,
+          child_thread_id,origin,status,started_at,completed_at,updated_at,completion_delivery_state,payload_json)
+         VALUES (?1,?2,?3,?4,?5,?6,?5,?7,?8,'provider_native',?9,?10,?11,?12,NULL,?13)
+         ON CONFLICT(subagent_id) DO UPDATE SET run_id=excluded.run_id,parent_node_id=excluded.parent_node_id,
+           status=excluded.status,completed_at=excluded.completed_at,updated_at=excluded.updated_at,
+           payload_json=excluded.payload_json",
+        params![
+            task["id"].as_str(), task["threadId"].as_str(), task["runId"].as_str(), task["parentNodeId"].as_str(),
+            task["providerInstanceId"].as_str(), task["driver"].as_str(), task["providerThreadId"].as_str(),
+            task["childThreadId"].as_str(), task["status"].as_str(), task["startedAt"].as_str(),
+            task["completedAt"].as_str(), at, task.to_string()
+        ],
+    )?;
+    projection::event(
+        tx,
+        task["threadId"].as_str().unwrap_or_default(),
+        task["runId"].as_str(),
+        "subagent.updated",
+        task,
+        at,
+    )
+}
+
+fn save_node(tx: &Transaction, node: &Value, at: &str) -> Result<()> {
+    tx.execute(
+        "INSERT INTO orchestration_v2_projection_nodes(node_id,thread_id,run_id,root_node_id,kind,status,started_at,completed_at,payload_json)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(node_id) DO UPDATE SET status=excluded.status,
+           completed_at=excluded.completed_at,payload_json=excluded.payload_json",
+        params![node["id"].as_str(), node["threadId"].as_str(), node["runId"].as_str(), node["rootNodeId"].as_str(),
+            node["kind"].as_str(), node["status"].as_str(), node["startedAt"].as_str(), node["completedAt"].as_str(),
+            node.to_string()],
+    )?;
+    projection::event(
+        tx,
+        node["threadId"].as_str().unwrap_or_default(),
+        node["runId"].as_str(),
+        "node.updated",
+        node,
+        at,
+    )
+}
+
+fn save_item(tx: &Transaction, item: &Value, at: &str) -> Result<()> {
+    tx.execute(
+        "INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(turn_item_id) DO UPDATE SET status=excluded.status,
+           updated_at=excluded.updated_at,payload_json=excluded.payload_json",
+        params![item["id"].as_str(), item["threadId"].as_str(), item["runId"].as_str(), item["nodeId"].as_str(),
+            item["ordinal"].as_i64(), item["type"].as_str(), item["status"].as_str(), at, item.to_string()],
+    )?;
+    projection::event(
+        tx,
+        item["threadId"].as_str().unwrap_or_default(),
+        item["runId"].as_str(),
+        "turn-item.updated",
+        item,
+        at,
+    )
+}
+
+fn next_ordinal(tx: &Transaction, thread: &str) -> Result<i64> {
+    Ok(tx.query_row(
+        "SELECT coalesce(max(ordinal),0)+1 FROM orchestration_v2_projection_turn_items WHERE thread_id=?1",
+        [thread], |row| row.get(0))?)
+}
+
+/// A message in the child thread, which has no run of its own.
+fn message(
+    tx: &Transaction,
+    task: &Value,
+    native_item: &str,
+    role: &str,
+    text: &str,
+    at: &str,
+) -> Result<()> {
+    let child = task["childThreadId"].as_str().unwrap_or_default();
+    let mid = format!("message:provider:codex:native-item:{native_item}");
+    let item_id = format!("turn-item:provider:codex:native-item:{native_item}");
+    let user = role == "user";
+    let node = format!("{}:thread-root", task["id"].as_str().unwrap_or_default());
+    let mut message = json!({"id":mid,"threadId":child,"runId":null,"nodeId":node,"role":role,"text":text,
+        "attachments":[],"streaming":false,"createdBy":"agent","creationSource":"provider",
+        "createdAt":at,"updatedAt":at});
+    if user {
+        message["senderThreadId"] = task["threadId"].clone();
+    }
+    tx.execute("INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,run_id,node_id,role,streaming,created_at,updated_at,payload_json,search_text)
+        VALUES (?1,?2,NULL,?3,?4,0,?5,?5,?6,?7) ON CONFLICT(message_id) DO UPDATE SET updated_at=excluded.updated_at,
+        payload_json=excluded.payload_json,search_text=excluded.search_text",
+        params![mid, child, node, role, at, message.to_string(), text])?;
+    projection::event(tx, child, None, "message.updated", &message, at)?;
+    let previous: Option<i64> = tx
+        .query_row(
+            "SELECT ordinal FROM orchestration_v2_projection_turn_items WHERE turn_item_id=?1",
+            [&item_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let ordinal = match previous {
+        Some(ordinal) => ordinal,
+        None => next_ordinal(tx, child)?,
+    };
+    let mut item = json!({"id":item_id,"threadId":child,"runId":null,"nodeId":node,
+        "providerThreadId":task["providerThreadId"],"providerTurnId":null,"nativeItemRef":
+        {"driver":"codex","nativeId":native_item,"strength":"strong"},"parentItemId":null,"ordinal":ordinal,
+        "type":if user { "user_message" } else { "assistant_message" },"status":"completed","title":null,
+        "startedAt":at,"completedAt":at,"updatedAt":at,"messageId":mid,"text":text});
+    if user {
+        item["inputIntent"] = "turn_start".into();
+        item["attachments"] = json!([]);
+        item["createdBy"] = "agent".into();
+        item["creationSource"] = "provider".into();
+        item["senderThreadId"] = task["threadId"].clone();
+    } else {
+        item["streaming"] = false.into();
+    }
+    save_item(tx, &item, at)
+}
+
+/// Writes the task's status to its timeline item, parent node, child root and provider thread.
+fn save_state(tx: &Transaction, task: &Value, at: &str) -> Result<()> {
+    save_task(tx, task, at)?;
+    let id = task["id"].as_str().unwrap_or_default();
+    let node_status = if task["status"] == "pending" {
+        json!("running")
+    } else {
+        task["status"].clone()
+    };
+    for node_id in [id.to_owned(), format!("{id}:thread-root")] {
+        if let Some(mut node) = record(
+            tx,
+            "SELECT payload_json FROM orchestration_v2_projection_nodes WHERE node_id=?1",
+            &node_id,
+        )? {
+            node["status"] = node_status.clone();
+            node["completedAt"] = task["completedAt"].clone();
+            save_node(tx, &node, at)?;
+        }
+    }
+    let item_id = id.replacen("node:", "turn-item:", 1);
+    if let Some(mut item) = record(
+        tx,
+        "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE turn_item_id=?1",
+        &item_id,
+    )? {
+        for field in ["status", "result", "completedAt", "updatedAt", "runId"] {
+            item[field] = task[field].clone();
+        }
+        save_item(tx, &item, at)?;
+    }
+    let thread = task["providerThreadId"].as_str().unwrap_or_default();
+    if let Some(mut payload) = record(
+        tx,
+        "SELECT payload_json FROM orchestration_v2_projection_provider_threads WHERE provider_thread_id=?1",
+        thread,
+    )? {
+        let status = if task["status"] == "running" {
+            "active"
+        } else {
+            "idle"
+        };
+        payload["status"] = status.into();
+        payload["updatedAt"] = at.into();
+        tx.execute("UPDATE orchestration_v2_projection_provider_threads SET status=?2,updated_at=?3,payload_json=?4 WHERE provider_thread_id=?1",
+            params![thread, status, at, payload.to_string()])?;
+        projection::event(
+            tx,
+            task["childThreadId"].as_str().unwrap_or_default(),
+            None,
+            "provider-thread.updated",
+            &payload,
+            at,
+        )?;
+    }
+    Ok(())
+}
+
+fn selection(instance: &Value, model: &str, effort: &Value, tier: &Value) -> Value {
+    let options: Vec<Value> = [("reasoningEffort", effort), ("serviceTier", tier)]
+        .into_iter()
+        .filter_map(|(id, value)| {
+            Some(json!({"id":id,"value":value.as_str().map(str::trim).filter(|v| !v.is_empty())?}))
+        })
+        .collect();
+    let mut selection = json!({"instanceId":instance,"model":model});
+    if !options.is_empty() {
+        selection["options"] = options.into();
+    }
+    selection
+}
+
+fn spawn(
+    tx: &Transaction,
+    rid: &str,
+    native: &provider_turn::Native,
+    child: &str,
+    change: &Value,
+    at: &str,
+) -> Result<()> {
+    let Some(item) = change["item"].as_str() else {
+        return Ok(());
+    };
+    let (tid, run): (String, String) = tx.query_row(
+        "SELECT thread_id,payload_json FROM orchestration_v2_projection_runs WHERE run_id=?1",
+        [rid],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let run: Value = serde_json::from_str(&run)?;
+    let Some(parent) = record(
+        tx,
+        "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id=?1",
+        &tid,
+    )?
+    else {
+        return Ok(());
+    };
+    let ordinal: i64 = tx.query_row(
+        "SELECT count(*)+1 FROM orchestration_v2_projection_subagents WHERE thread_id=?1 AND run_id=?2",
+        params![tid, rid], |row| row.get(0))?;
+    let child_thread = format!("thread:subagent:{child}");
+    let task_id = format!("node:provider:codex:native-item:{item}");
+    let provider_thread = format!("provider-thread:provider:codex:native-thread:{child}");
+    let prompt = change["prompt"].as_str().unwrap_or("");
+    let title = change["title"].as_str();
+    let thread_title = delegation::child_title(
+        parent["title"].as_str().unwrap_or(""),
+        title,
+        prompt,
+        ordinal,
+    );
+    let instance = run["providerInstanceId"].clone();
+    let reported = change["model"]
+        .as_str()
+        .map(|model| selection(&instance, model, &change["effort"], &Value::Null));
+    // A child's effort can differ from the parent's. Until Codex reports it, show none.
+    let model_selection = reported.clone().unwrap_or_else(|| {
+        let mut inherited = run["modelSelection"].clone();
+        if let Some(options) = inherited["options"].as_array_mut() {
+            options.retain(|option| option["id"] != "reasoningEffort");
+        }
+        inherited
+    });
+    let mut thread = parent.clone();
+    for (key, value) in [
+        ("id", json!(child_thread)),
+        ("title", json!(thread_title)),
+        ("createdBy", json!("agent")),
+        ("creationSource", json!("provider")),
+        ("providerInstanceId", instance.clone()),
+        ("modelSelection", model_selection),
+        ("activeProviderThreadId", json!(provider_thread)),
+        (
+            "lineage",
+            json!({"parentThreadId":tid,"relationshipToParent":"subagent",
+            "rootThreadId":parent["lineage"]["rootThreadId"].as_str().unwrap_or(&tid)}),
+        ),
+        ("forkedFrom", json!({"type":"node","nodeId":task_id})),
+        ("createdAt", json!(at)),
+        ("updatedAt", json!(at)),
+    ] {
+        thread[key] = value;
+    }
+    for key in [
+        "archivedAt",
+        "settledOverride",
+        "settledAt",
+        "snoozedUntil",
+        "snoozedAt",
+        "pinnedAt",
+        "pinOrderKey",
+        "autoSettleDisabledAt",
+        "guestShare",
+        "lastVisitedAt",
+        "deletedAt",
+        "linkedPullRequest",
+    ] {
+        thread[key] = Value::Null;
+    }
+    thread["pullRequests"] = json!([]);
+    if let Some(fields) = thread.as_object_mut() {
+        for key in [
+            "delegatedFrom",
+            "historyOrigin",
+            "titleRegeneration",
+            "titleRenamed",
+            "limitRecovery",
+            "handoff",
+        ] {
+            fields.remove(key);
+        }
+    }
+    projection::insert_thread(tx, &thread, "codex", at)?;
+
+    let item_ref = |id: &Value| json!({"driver":"codex","nativeId":id,"strength":"strong"});
+    let root = &run["rootNodeId"];
+    save_node(
+        tx,
+        &json!({"id":task_id,"threadId":tid,"runId":rid,"parentNodeId":root,"rootNodeId":root,
+        "kind":"subagent","status":"running","countsForRun":false,"providerThreadId":provider_thread,
+        "providerTurnId":native.turn,"nativeItemRef":item_ref(&change["toolCall"]),"runtimeRequestId":null,
+        "checkpointScopeId":null,"startedAt":at,"completedAt":null}),
+        at,
+    )?;
+    let child_root = format!("{task_id}:thread-root");
+    save_node(
+        tx,
+        &json!({"id":child_root,"threadId":child_thread,"runId":null,"parentNodeId":null,
+        "rootNodeId":child_root,"kind":"root_turn","status":"running","countsForRun":false,
+        "providerThreadId":provider_thread,"providerTurnId":null,"nativeItemRef":item_ref(&json!(item)),
+        "runtimeRequestId":null,"checkpointScopeId":null,"startedAt":at,"completedAt":null}),
+        at,
+    )?;
+    let native_thread = json!({"id":provider_thread,"driver":"codex","providerInstanceId":instance,
+        "providerSessionId":null,"appThreadId":child_thread,"ownerNodeId":null,
+        "nativeThreadRef":item_ref(&json!(child)),"nativeConversationHeadRef":null,"status":"active",
+        "firstRunOrdinal":null,"lastRunOrdinal":null,"handoffIds":[],
+        "forkedFrom":{"providerThreadId":native.thread,"providerTurnId":native.turn},
+        "createdAt":at,"updatedAt":at});
+    tx.execute("INSERT OR IGNORE INTO orchestration_v2_projection_provider_threads(provider_thread_id,thread_id,owner_node_id,provider,
+            provider_session_id,status,first_run_ordinal,last_run_ordinal,updated_at,payload_json)
+        VALUES (?1,?2,NULL,'codex',NULL,'active',NULL,NULL,?3,?4)",
+        params![provider_thread, child_thread, at, native_thread.to_string()])?;
+    projection::event(
+        tx,
+        &child_thread,
+        None,
+        "provider-thread.updated",
+        &native_thread,
+        at,
+    )?;
+
+    let mut task = json!({"id":task_id,"threadId":tid,"runId":rid,"parentNodeId":root,"origin":"provider_native",
+        "createdBy":"agent","driver":"codex","providerInstanceId":instance,"providerThreadId":provider_thread,
+        "childThreadId":child_thread,"nativeTaskRef":item_ref(&json!(item)),"prompt":prompt,"title":title,
+        "model":change["model"],"status":"running","result":null,"startedAt":at,"completedAt":null,"updatedAt":at});
+    if let Some(reported) = reported {
+        task["modelSelection"] = reported;
+    }
+    save_task(tx, &task, at)?;
+    let timeline = json!({"id":task_id.replacen("node:", "turn-item:", 1),"threadId":tid,"runId":rid,
+        "nodeId":task_id,"providerThreadId":provider_thread,"providerTurnId":native.turn,
+        "nativeItemRef":item_ref(&json!(item)),"parentItemId":null,"ordinal":next_ordinal(tx, &tid)?,
+        "status":"running","title":title,"startedAt":at,"completedAt":null,"updatedAt":at,"type":"subagent",
+        "subagentId":task_id,"origin":"provider_native","driver":"codex","providerInstanceId":instance,
+        "childThreadId":child_thread,"prompt":prompt,"result":null});
+    save_item(tx, &timeline, at)?;
+    // Multi-agent v2 never says what it asked the child to do.
+    if !prompt.is_empty() {
+        message(tx, &task, &format!("{item}:prompt"), "user", prompt, at)?;
+    }
+    Ok(())
+}
+
+/// Applies one `Event::Subagent` of the parent run.
+pub(super) fn apply(
+    tx: &Transaction,
+    rid: &str,
+    native: &provider_turn::Native,
+    change: &Value,
+    at: &str,
+) -> Result<()> {
+    let Some(child) = change["thread"].as_str() else {
+        return Ok(());
+    };
+    let tid: String = tx.query_row(
+        "SELECT thread_id FROM orchestration_v2_projection_runs WHERE run_id=?1",
+        [rid],
+        |row| row.get(0),
+    )?;
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_subagents
+         WHERE thread_id=?1 AND child_thread_id=?2 AND origin='provider_native'",
+            params![tid, format!("thread:subagent:{child}")],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(raw) = existing else {
+        return if change["type"] == "spawn" {
+            spawn(tx, rid, native, child, change, at)
+        } else {
+            Ok(())
+        };
+    };
+    let mut task: Value = serde_json::from_str(&raw)?;
+    match change["type"].as_str() {
+        Some("model") => {
+            let Some(model) = change["model"].as_str() else {
+                return Ok(());
+            };
+            let next = selection(
+                &task["providerInstanceId"],
+                model,
+                &change["effort"],
+                &change["tier"],
+            );
+            if task["modelSelection"] == next {
+                return Ok(());
+            }
+            task["model"] = model.into();
+            task["modelSelection"] = next;
+            task["updatedAt"] = at.into();
+            save_task(tx, &task, at)
+        }
+        // Only a new turn may reopen a finished child.
+        Some("turn") if !active(&task["status"]) => {
+            task["status"] = "running".into();
+            task["result"] = Value::Null;
+            task["completedAt"] = Value::Null;
+            task["updatedAt"] = at.into();
+            task["runId"] = rid.into();
+            save_state(tx, &task, at)
+        }
+        Some("status") => {
+            let settled = !active(&task["status"]);
+            let next = &change["status"];
+            if settled && active(next) {
+                return Ok(());
+            }
+            let result = change["result"].as_str();
+            if (settled || task["status"] == *next)
+                && result.is_none_or(|result| task["result"] == result)
+            {
+                return Ok(());
+            }
+            if !settled {
+                task["status"] = next.clone();
+                if !active(next) {
+                    task["completedAt"] = at.into();
+                }
+            }
+            if let Some(result) = result {
+                task["result"] = result.into();
+            }
+            task["updatedAt"] = at.into();
+            save_state(tx, &task, at)
+        }
+        Some("message") => {
+            let (Some(item), Some(text)) = (change["item"].as_str(), change["text"].as_str())
+            else {
+                return Ok(());
+            };
+            message(tx, &task, &format!("{child}:{item}"), "assistant", text, at)?;
+            if change["final"] == false {
+                return Ok(());
+            }
+            task["result"] = text.into();
+            task["updatedAt"] = at.into();
+            save_state(tx, &task, at)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The run stops listening when it ends, so a child still working ends with it.
+pub(super) fn end(tx: &Transaction, rid: &str, outcome: &str, at: &str) -> Result<()> {
+    let open: Vec<String> = tx.prepare(
+        "SELECT payload_json FROM orchestration_v2_projection_subagents
+         WHERE run_id=?1 AND origin='provider_native' AND driver='codex' AND status IN ('pending','running','waiting')")?
+        .query_map([rid], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+    for raw in open {
+        let mut task: Value = serde_json::from_str(&raw)?;
+        task["status"] = if outcome == "completed" {
+            "interrupted"
+        } else {
+            outcome
+        }
+        .into();
+        task["completedAt"] = at.into();
+        task["updatedAt"] = at.into();
+        save_state(tx, &task, at)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_native_subagent_gets_a_task_a_child_thread_and_its_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        crate::migrations::startup::standalone(&dir.join("statev2.sqlite"), |_| Ok(())).unwrap();
+        let _workers = prepare(dir, None).unwrap();
+        let mut db = open(dir).unwrap();
+        let tx = db.transaction().unwrap();
+        let selected = json!({"instanceId":"codex","model":"gpt-5","options":[{"id":"reasoningEffort","value":"high"}]});
+        let at = now();
+        projection::create_thread(
+            &tx,
+            "thread",
+            "project",
+            "Thread",
+            &selected,
+            "codex",
+            "approval-required",
+            "default",
+            "web",
+            None,
+            None,
+            None,
+            None,
+            &at,
+        )
+        .unwrap();
+        projection::create_run(
+            &tx, "thread", "run", "message", &selected, "codex", "running", false, None, &at,
+        )
+        .unwrap();
+        let native =
+            provider_turn::start(&tx, "run", Provider::Codex, "codex", "parent", &at).unwrap();
+        let apply = |change: Value| apply(&tx, "run", &native, &change, &at).unwrap();
+        let task = |child: &str| -> Value {
+            let raw: String = tx.query_row(
+                "SELECT payload_json FROM orchestration_v2_projection_subagents WHERE child_thread_id=?1",
+                [format!("thread:subagent:{child}")], |row| row.get(0)).unwrap();
+            serde_json::from_str(&raw).unwrap()
+        };
+
+        // Multi-agent v1 names the model and the prompt when the spawn completes.
+        apply(
+            json!({"type":"spawn","thread":"one","item":"call:one","toolCall":"call","prompt":"Read package.json",
+            "title":null,"model":"gpt-5-mini","effort":"medium"}),
+        );
+        assert_eq!(
+            task("one")["modelSelection"],
+            json!({"instanceId":"codex","model":"gpt-5-mini","options":[{"id":"reasoningEffort","value":"medium"}]})
+        );
+        apply(json!({"type":"message","thread":"one","item":"reply","text":"It is private."}));
+        apply(json!({"type":"status","thread":"one","status":"completed"}));
+        assert_eq!(
+            (&task("one")["status"], &task("one")["result"]),
+            (&json!("completed"), &json!("It is private."))
+        );
+        // A late snapshot does not reopen a finished child.
+        apply(json!({"type":"status","thread":"one","status":"running"}));
+        assert_eq!(task("one")["status"], "completed");
+
+        // Multi-agent v2 reports the model only when asked.
+        apply(
+            json!({"type":"spawn","thread":"two","item":"act:two","toolCall":"act","prompt":"",
+            "title":"/root/say_hello","model":null,"effort":null}),
+        );
+        assert_eq!(task("two")["model"], Value::Null);
+        // Its thread inherits the parent's model but not its effort.
+        let inherited: String = tx.query_row(
+            "SELECT json_extract(payload_json,'$.modelSelection') FROM orchestration_v2_projection_threads
+             WHERE thread_id='thread:subagent:two'", [], |row| row.get(0)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&inherited).unwrap(),
+            json!({"instanceId":"codex","model":"gpt-5","options":[]})
+        );
+        apply(json!({"type":"model","thread":"two","model":"gpt-6","effort":"low","tier":null}));
+        assert_eq!(task("two")["model"], "gpt-6");
+
+        provider_turn::end(&tx, "run", "completed", &at, None).unwrap();
+        assert_eq!(task("two")["status"], "interrupted");
+        let messages: Vec<String> = tx.prepare(
+            "SELECT json_extract(payload_json,'$.text') FROM orchestration_v2_projection_messages
+             WHERE thread_id='thread:subagent:one' ORDER BY rowid").unwrap()
+            .query_map([], |row| row.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(messages, ["Read package.json", "It is private."]);
+        let items: Vec<(String, String)> = tx.prepare(
+            "SELECT status,json_extract(payload_json,'$.childThreadId') FROM orchestration_v2_projection_turn_items
+             WHERE thread_id='thread' AND type='subagent' ORDER BY ordinal").unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(
+            items,
+            [
+                ("completed".to_owned(), "thread:subagent:one".to_owned()),
+                ("interrupted".to_owned(), "thread:subagent:two".to_owned()),
+            ]
+        );
+        let lineage: String = tx
+            .query_row(
+                "SELECT json_extract(payload_json,'$.lineage.relationshipToParent')
+             FROM orchestration_v2_projection_threads WHERE thread_id='thread:subagent:one'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(lineage, "subagent");
+    }
+}

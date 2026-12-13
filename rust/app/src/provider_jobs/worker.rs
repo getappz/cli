@@ -1066,6 +1066,18 @@ fn execute(
                             }
                             None
                         }
+                        provider_run::Event::Subagent(change) => {
+                            if let Some(native_ref) = native.clone() {
+                                let change = change.clone();
+                                writer.write(move |tx| {
+                                    if !force_stopped(tx, &rid_owned)? {
+                                        native_subagent::apply(tx, &rid_owned, &native_ref, &change, &now())?;
+                                    }
+                                    Ok(())
+                                })?;
+                            }
+                            None
+                        }
                         provider_run::Event::AssistantText(_) | provider_run::Event::AssistantOutput { .. }
                         | provider_run::Event::Request { .. } | provider_run::Event::SteerFinished { .. } => None,
                     };
@@ -1251,6 +1263,17 @@ fn execute(
                         writer.write(move |tx| {
                             if !force_stopped(tx, &rid_owned)? {
                                 provider_turn::model(tx, &rid_owned, &native_ref, &model, &now())?;
+                            }
+                            Ok(())
+                        })?;
+                    }
+                }
+                provider_run::Event::Subagent(change) => {
+                    if let Some(native_ref) = native.clone() {
+                        let change = change.clone();
+                        writer.write(move |tx| {
+                            if !force_stopped(tx, &rid_owned)? {
+                                native_subagent::apply(tx, &rid_owned, &native_ref, &change, &now())?;
                             }
                             Ok(())
                         })?;

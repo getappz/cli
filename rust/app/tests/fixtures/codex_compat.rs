@@ -21,6 +21,16 @@ pub fn run(args: &[String]) {
         let id = &request["id"];
         match request["method"].as_str() {
             Some("initialize") => println!("{}", json!({"id":id,"result":{}})),
+            // The second child of "fixture subagents" names its model only on the resume retry.
+            Some("thread/read") if params["threadId"] == "child-two" => {
+                println!("{}", json!({"id":id,"result":{"thread":{"id":"child-two"}}}));
+            }
+            Some("thread/resume") if params["threadId"] == "child-two" => {
+                println!("{}", json!({"id":id,"result":{"thread":{"id":"child-two"},"model":"gpt-6","reasoningEffort":"low"}}));
+                notification("item/completed", "child-two",
+                    json!({"turnId":"two","item":{"id":"reply","type":"agentMessage","text":"Hello."}}));
+                notification("turn/completed", "child-two", json!({"turn":{"id":"two","status":"completed"}}));
+            }
             Some("thread/start" | "thread/resume") => {
                 resumed = request["method"] == "thread/resume";
                 session = params["threadId"].as_str().unwrap_or(SESSION).into();
@@ -50,6 +60,26 @@ pub fn run(args: &[String]) {
                     notification("model/rerouted", &session,
                         json!({"turnId":TURN,"fromModel":"gpt-5","toModel":"gpt-5.4-mini","reason":"highRiskCyberActivity"}));
                     notification("turn/completed", &session, json!({"turn":{"id":TURN,"status":"completed"}}));
+                    continue;
+                }
+                if params["input"][0]["text"] == "fixture subagents" {
+                    println!("{}", json!({"id":id,"result":{"turn":{"id":TURN}}}));
+                    notification("item/completed", &session, json!({"turnId":TURN,"item":{
+                        "id":"spawn","type":"collabAgentToolCall","tool":"spawnAgent","status":"completed",
+                        "receiverThreadIds":["child-one"],"prompt":"Read package.json","model":"gpt-5.4-mini",
+                        "reasoningEffort":"medium","agentsStates":{"child-one":{"status":"running","message":null}}}}));
+                    notification("turn/started", "child-one", json!({"turn":{"id":"one"}}));
+                    notification("item/started", &session, json!({"turnId":TURN,"item":{
+                        "id":"activity","type":"subAgentActivity","kind":"started",
+                        "agentThreadId":"child-two","agentPath":"/root/say_hello"}}));
+                    notification("turn/started", "child-two", json!({"turn":{"id":"two"}}));
+                    // The parent ends first; both children report afterwards.
+                    notification("item/completed", &session,
+                        json!({"turnId":TURN,"item":{"id":"answer","type":"agentMessage","text":"Delegated"}}));
+                    notification("turn/completed", &session, json!({"turn":{"id":TURN,"status":"completed"}}));
+                    notification("item/completed", "child-one",
+                        json!({"turnId":"one","item":{"id":"reply","type":"agentMessage","text":"It is private."}}));
+                    notification("turn/completed", "child-one", json!({"turn":{"id":"one","status":"completed"}}));
                     continue;
                 }
                 if params["input"][0]["text"] == "fixture missing completion" {

@@ -457,6 +457,9 @@ pub(crate) fn dispatch_browser_command(
     if matches!(input["type"].as_str(), Some("thread.settle" | "thread.unsettle")) {
         return settlement::dispatch(dir, input, authorized, |_| {});
     }
+    if input["type"] == "thread.delete" {
+        return delete_thread(dir, input, authorized);
+    }
     if organize::COMMANDS.contains(&input["type"].as_str().unwrap_or_default()) {
         return organize::dispatch(dir, input, authorized);
     }
@@ -843,6 +846,34 @@ fn save_receipt(tx: &Transaction, key: &str, input: &Value, result: &Value) -> R
         params![key, input.to_string(), result.to_string()],
     )?;
     Ok(())
+}
+
+fn delete_thread(dir: &Path, input: &Value, authorized: impl Fn() -> bool) -> Result<Value> {
+    let (Some(command_id), Some(thread_id)) =
+        (input["commandId"].as_str(), input["threadId"].as_str())
+    else {
+        return Err("Invalid command or thread identifier".into());
+    };
+    if !valid_browser_id(command_id) || !valid_browser_id(thread_id) {
+        return Err("Invalid command or thread identifier".into());
+    }
+    let mut db = open(dir)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !authorized() {
+        return Err("Missing orchestration permission".into());
+    }
+    let key = browser_request_key(false, command_id)?;
+    if let Some(result) = request_receipt(&tx, &key, input)? {
+        return Ok(result);
+    }
+    let at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let unused_only = input["onlyIfUnused"] == true;
+    let deleted = crate::project_cli::delete_thread(&tx, thread_id, command_id, &at, unused_only)?;
+    let result = control::commit(tx, thread_id, &key, input)?;
+    for thread in deleted {
+        publish_projection(&thread);
+    }
+    Ok(result)
 }
 
 fn submit_browser(

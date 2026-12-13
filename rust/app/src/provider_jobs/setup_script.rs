@@ -277,12 +277,14 @@ fn discard(
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some(folder) = removed {
         tx.execute("DELETE FROM task_folders WHERE root=?1", [folder.to_str()])?;
-        let mut record = organize::read_thread(&tx, thread)?;
-        let at = now();
-        record["worktreePath"] = Value::Null;
-        record["branch"] = Value::Null;
-        record["updatedAt"] = at.clone().into();
-        organize::save_thread(&tx, thread, "thread.metadata-updated", &record, &at)?;
+        // A thread deleted while its script ran keeps no record to clear.
+        if let Ok(mut record) = organize::read_thread(&tx, thread) {
+            let at = now();
+            record["worktreePath"] = Value::Null;
+            record["branch"] = Value::Null;
+            record["updatedAt"] = at.clone().into();
+            organize::save_thread(&tx, thread, "thread.metadata-updated", &record, &at)?;
+        }
     }
     if let Some(run) = run {
         release_tx(&tx, run, Some(CANCELLED))?;

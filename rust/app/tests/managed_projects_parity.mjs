@@ -473,7 +473,8 @@ async function cancellation({ home, state, client, folder, answers }) {
     script,
     'import * as fs from "node:fs";\nimport * as net from "node:net";\n' +
       'fs.writeFileSync("left-by-setup.txt", "");\n' +
-      'net.connect(Number(process.argv[2]), "127.0.0.1");\n',
+      // Any bytes from the fixture end a script that nothing stopped.
+      'net.connect(Number(process.argv[2]), "127.0.0.1").on("data", () => process.exit(0));\n',
   );
   const app = projects(state).find(
     (row) => folder(row.workspace_root) === "<home>/projects/my-app",
@@ -573,8 +574,9 @@ async function cancellation({ home, state, client, folder, answers }) {
 }
 
 /**
- * `run.interrupt` while a setup script runs: once on the run a waited-for script holds back, and
- * once on the agent's run while an `async` script is still going.
+ * `run.interrupt`, `thread.archive` and `thread.delete` while a setup script runs: each once on
+ * the run a waited-for script holds back, and once on the agent's run while an `async` script is
+ * still going.
  */
 async function interruption({ home, state, client, folder, answers }) {
   // A Codex that never answers keeps the released run open until it is interrupted.
@@ -609,9 +611,13 @@ async function interruption({ home, state, client, folder, answers }) {
       },
     },
   });
-  for (const [name, async] of [
-    ["held", false],
-    ["async", true],
+  for (const [name, async, command] of [
+    ["held", false, "run.interrupt"],
+    ["async", true, "run.interrupt"],
+    ["held-archive", false, "thread.archive"],
+    ["async-archive", true, "thread.archive"],
+    ["held-delete", false, "thread.delete"],
+    ["async-delete", true, "thread.delete"],
   ]) {
     const server = NodeNet.createServer().listen(0, "127.0.0.1");
     await NodeEvents.once(server, "listening");
@@ -676,26 +682,55 @@ async function interruption({ home, state, client, folder, answers }) {
           () => run().status !== "preparing",
           () => "run never released",
         );
+      // A thread with a run is not unused, so this keeps it and its script.
+      if (command === "thread.delete")
+        await succeed("orchestration.dispatchCommand", {
+          type: command,
+          commandId: name + "-delete-unused",
+          threadId,
+          onlyIfUnused: true,
+        });
       await succeed("orchestration.dispatchCommand", {
-        type: "run.interrupt",
+        type: command,
         commandId: name + "-interrupt",
         threadId,
-        runId: run().run_id,
+        ...(command === "run.interrupt" ? { runId: run().run_id } : {}),
       });
+      // Not every command stops every script: record which did, then end the ones still going.
+      for (let tries = 0; tries < 100; tries += 1) {
+        if (closed) break;
+        await NodeTimersPromises.setTimeout(100);
+      }
+      const stopped = closed;
+      if (!stopped) socket.write("end");
       await waitFor(
         () => closed,
-        () => "the setup script was left running",
+        () => name + ": the setup script was left running",
       );
       const snapshot = await setup((value) => value?.phase !== "running");
-      // The thread's record of the worktree is the last thing a held run's interrupt clears.
-      if (!async)
-        await waitFor(
-          () => thread().worktree === null,
-          () => "worktree never cleared",
+      const exists = (path) =>
+        NodeFSP.access(path).then(
+          () => true,
+          () => false,
         );
+      // A stopped held run takes back the worktree, then the thread's record of it. A deleted
+      // thread has no record left to clear.
+      if (!async) {
+        // The branch goes just after the folder.
+        const left = async () =>
+          (await exists(running.worktreePath)) || git("branch", "--list", branch) !== "";
+        for (let tries = 0; (await left()) && tries < 100; tries += 1)
+          await NodeTimersPromises.setTimeout(100);
+        if (command !== "thread.delete")
+          await waitFor(
+            () => thread().worktree === null,
+            () => "worktree never cleared",
+          );
+      }
       answers.push({
         label: "after interrupting " + name,
         value: {
+          scriptStopped: stopped,
           phase: snapshot.phase,
           error: snapshot.error,
           // Node races the `async` script's own stage against the cancel: `failed` or `skipped`.
@@ -705,16 +740,32 @@ async function interruption({ home, state, client, folder, answers }) {
               ? "skipped"
               : stage.status,
           ]),
-          branch: thread().branch,
-          worktreeRecorded: thread().worktree !== null,
-          run: run().status,
-          folderLeft: await NodeFSP.access(running.worktreePath).then(
-            () => true,
-            () => false,
-          ),
+          // A deleted thread's rows are purged in the background, so only the others are read.
+          ...(command === "thread.delete"
+            ? {}
+            : {
+                branch: thread().branch,
+                worktreeRecorded: thread().worktree !== null,
+                // An archive leaves a released run starting, and this Codex never answers: how
+                // soon that start gives up differs between the servers.
+                run: command === "thread.archive" && async ? undefined : run().status,
+              }),
+          folderLeft: await exists(running.worktreePath),
           branchLeft: git("branch", "--list", branch) !== "",
         },
       });
+      if (command === "thread.delete") {
+        const again = await client.call("orchestration.dispatchCommand", {
+          type: command,
+          commandId: name + "-delete-again",
+          threadId,
+        });
+        answers.push({
+          label: "delete again " + name,
+          value: { exit: again._tag, error: again.cause?.[0]?.error?.message },
+        });
+      }
+      if (process.env.T3_PARITY_PRINT) console.log(JSON.stringify(answers.at(-1)));
     } finally {
       server.close();
     }

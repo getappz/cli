@@ -366,6 +366,7 @@ fn snapshot(db: &Connection, id: &str) -> Result<Value> {
     )?)
 }
 
+pub(crate) use deletion::thread as delete_thread;
 pub(crate) use folders::{WorkspaceHeads, task_folder};
 /// `workspace.scanFolders` for a path as a client names it. Fails with the text to show.
 pub(crate) fn scan_folders(raw: &str) -> std::result::Result<Value, String> {

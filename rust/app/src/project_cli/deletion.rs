@@ -1,5 +1,5 @@
 use super::{Result, str_field};
-use rusqlite::{Transaction, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 use uuid::Uuid;
@@ -30,6 +30,90 @@ pub(super) fn children(
         .apply(serde_json::from_str(&raw)?)?;
     }
     Ok(())
+}
+/// Node's `thread.delete`: the thread, then the side chats and subagent threads under it. With
+/// `only_if_unused` a thread that has a run or a message is kept. Answers with the deleted ids.
+pub(crate) fn thread(
+    tx: &Transaction<'_>,
+    thread_id: &str,
+    command: &str,
+    now: &str,
+    only_if_unused: bool,
+) -> Result<Vec<String>> {
+    let live = |id: &str| {
+        tx.query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_threads
+             WHERE thread_id=?1 AND deleted_at IS NULL",
+            [id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+    };
+    if live(thread_id)?.is_none() {
+        // Node accepts a repeat delete of a thread it has already deleted.
+        let known: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id=?1)",
+            [thread_id],
+            |r| r.get(0),
+        )?;
+        return match known {
+            true => Ok(Vec::new()),
+            false => Err(format!("Thread {thread_id} was not found.").into()),
+        };
+    }
+    let used: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id=?1)
+            OR EXISTS(SELECT 1 FROM orchestration_v2_projection_messages WHERE thread_id=?1)",
+        [thread_id],
+        |r| r.get(0),
+    )?;
+    if only_if_unused && used {
+        return Ok(Vec::new());
+    }
+    let mut ids = vec![thread_id.to_owned()];
+    let mut nested = tx.prepare(
+        "SELECT thread_id FROM orchestration_v2_projection_threads
+         WHERE deleted_at IS NULL AND json_extract(payload_json,'$.lineage.parentThreadId')=?1
+           AND (json_extract(payload_json,'$.lineage.relationshipToParent')='subagent'
+             OR json_extract(payload_json,'$.lineage.sideChat')=1)
+         ORDER BY thread_id",
+    )?;
+    let mut next = 0;
+    while next < ids.len() {
+        let children = nested
+            .query_map([&ids[next]], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for child in children {
+            if !ids.contains(&child) {
+                ids.push(child);
+            }
+        }
+        next += 1;
+    }
+    for (index, id) in ids.iter().enumerate() {
+        // A queued turn must not start, and a held one has nothing left to wait for.
+        tx.execute(
+            "UPDATE native_provider_jobs SET state='cancelled' WHERE thread_id=?1 AND state='queued'",
+            [id],
+        )?;
+        tx.execute(
+            "DELETE FROM native_provider_setup_waits WHERE thread_id=?1",
+            [id],
+        )?;
+        let cmd = match index {
+            0 => command.to_owned(),
+            _ => format!("{command}:cascade:{id}"),
+        };
+        let raw = live(id)?.ok_or("Thread projection disappeared.")?;
+        Delete {
+            tx,
+            thread: id,
+            cmd: &cmd,
+            now,
+        }
+        .apply(serde_json::from_str(&raw)?)?;
+    }
+    Ok(ids)
 }
 struct Delete<'a, 'db> {
     tx: &'a Transaction<'db>,

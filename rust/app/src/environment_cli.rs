@@ -118,7 +118,7 @@ fn origin(s: &str) -> Result<String> {
     }
     let h = u.host_str().ok_or_else(not_http)?.trim_matches(['[', ']']);
     let local = loopback(h);
-    let tail = h.ends_with(".ts.net")
+    let tail = h.trim_end_matches('.').ends_with(".ts.net")
         || h.parse::<std::net::Ipv6Addr>()
             .is_ok_and(|v| v.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0]);
     let origin = u.origin().ascii_serialization();
@@ -1143,6 +1143,8 @@ mod tests {
             "http://box.tail.ts.net:3773",
             "http://[fd7a:115c:a1e0::1]:3773",
             "https://100.64.0.6:3773",
+            // A fully qualified name is the same host.
+            "http://box.tail.ts.net.:3773",
         ] {
             assert!(super::origin(url).is_ok(), "{url} was refused");
         }

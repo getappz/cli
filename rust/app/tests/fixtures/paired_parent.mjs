@@ -119,7 +119,7 @@ export async function withParent(native, { scratch, settings, runtimeMode, scope
       );
       const post = mcp.url ? overHttp(mcp) : overStdio(mcp, env, children);
       const endTurn = () => NodeFSP.writeFile(mcpFile + ".end", "end");
-      await run({ agent: await mcpClient(post), db, state, ui, endTurn });
+      await run({ agent: await mcpClient(post), db, state, ui, endTurn, session });
     } finally {
       for (const bridge of children) bridge.kill();
     }

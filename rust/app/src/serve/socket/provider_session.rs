@@ -61,13 +61,21 @@ pub(super) fn upload_feedback(db: &Connection, payload: &Value) -> Value {
                 .find(|candidate| active.is_some() && candidate["id"].as_str() == active.as_deref())
                 .or(threads.last());
             if provider_thread.is_some_and(has_session) {
-                "The provider session is no longer running. Send a message first.".to_owned()
+                json!("The provider session is no longer running. Send a message first.")
             } else {
-                "No provider session has run in this thread yet.".to_owned()
+                json!("No provider session has run in this thread yet.")
             }
         }
-        Ok(None) => format!("Thread {thread} was not found."),
-        Err(error) => error.to_string(),
+        // Node sends its projection lookup failure as the cause.
+        Ok(None) => json!({
+            "name": "OrchestratorProjectionError",
+            "message": format!("Failed to load orchestration projection for thread {thread}."),
+            "cause": {
+                "name": "ProjectionStoreThreadNotFoundError",
+                "message": format!("No orchestration projection exists for thread {thread}."),
+            },
+        }),
+        Err(error) => json!(error.to_string()),
     };
     json!({"_tag":"ProviderUploadFeedbackError","threadId":thread,"cause":cause})
 }
@@ -104,7 +112,10 @@ mod tests {
             cause("fresh"),
             "No provider session has run in this thread yet."
         );
-        assert_eq!(cause("gone"), "Thread gone was not found.");
+        assert_eq!(
+            cause("gone")["message"],
+            "Failed to load orchestration projection for thread gone."
+        );
         assert_eq!(
             upload_feedback(&db, &json!({"threadId":"ran"}))["_tag"],
             "ProviderUploadFeedbackError"

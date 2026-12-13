@@ -1,8 +1,11 @@
 // Paired Node/Rust cases for `tool_search`, `tool_call`, `tools.list` and command output.
 // Usage: node rust/app/tests/tool_search_parity.mjs <Rust binary> [node|rust]
+import * as NodeAssert from "node:assert/strict";
+import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
 import { open, outcome, paired, seededAt, seedProject, seedThread } from "./mcp_parity.mjs";
 
-function seedCommand(state, threadId, itemId, status, output) {
+function seedCommand(state, threadId, itemId, status, output, ordinal = 1) {
   using db = open(state);
   const item = {
     id: itemId,
@@ -13,7 +16,7 @@ function seedCommand(state, threadId, itemId, status, output) {
     providerTurnId: null,
     nativeItemRef: null,
     parentItemId: null,
-    ordinal: 1,
+    ordinal,
     status,
     title: null,
     startedAt: seededAt,
@@ -26,8 +29,8 @@ function seedCommand(state, threadId, itemId, status, output) {
   db.prepare(
     `INSERT INTO orchestration_v2_projection_turn_items
        (turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json)
-       VALUES (?,?,NULL,NULL,1,'command_execution',?,?,?)`,
-  ).run(itemId, threadId, status, seededAt, JSON.stringify(item));
+       VALUES (?,?,NULL,NULL,?,'command_execution',?,?,?)`,
+  ).run(itemId, threadId, ordinal, status, seededAt, JSON.stringify(item));
 }
 
 // Rust does not serve `orchestrator_capabilities` yet.
@@ -46,34 +49,15 @@ paired("tool search, tool call, tool listing and command output", async (context
   seen.outsideListsSearch = plain.filter((name) => name === "tool_search" || name === "tool_call");
   seen.outsideCall = outcome(await outside.call("tool_call", { name: "t3_project_list" }));
 
-  const agent = await context.client("full-access", "search-thread");
-  seen.plainListsSearch = (await listedNames(agent)).filter(
-    (name) => name === "tool_search" || name === "tool_call",
-  );
-  seen.noName = outcome(await agent.call("tool_call", {}));
-  seen.nested = outcome(await agent.call("tool_call", { name: "tool_search" }));
-  seen.unknown = outcome(await agent.call("tool_call", { name: "t3_nothing" }));
-  seen.called = (
-    await agent.call("tool_call", { name: "t3_project_list", arguments: {} })
-  ).structuredContent.projects.map((project) => project.id);
-
-  const proxy = await context.client("full-access", "search-thread", {
-    "t3-tool-exposure": "deferred-proxy",
-  });
-  seen.proxyListed = await listedNames(proxy);
-  const found = (await proxy.call("tool_search", { query: "t3_thread_send" })).structuredContent;
-  seen.proxyFirst = found.tools[0].name;
-  seen.proxyHasSchema = found.tools[0].inputSchema !== undefined;
-
-  const deferred = await context.client("full-access", "search-thread", {
-    "t3-tool-exposure": "deferred",
-  });
-  const before = await listedNames(deferred);
-  seen.deferredBefore = before;
-  const loaded = (await deferred.call("tool_search", { query: "t3_queue" })).structuredContent;
-  seen.deferredFirst = loaded.tools[0];
-  seen.deferredAdds = (await listedNames(deferred)).includes("t3_queue");
-
+  const server = { enabled: true, transport: { type: "http", url: "https://example.test/mcp" } };
+  // Rust's `server.updateSettings` does not write `mcpServers` yet, so it reads them from the file.
+  const patch = { mcpServers: { docs: server } };
+  if (context.native) {
+    await NodeFSP.writeFile(NodePath.join(context.state, "settings.json"), JSON.stringify(patch));
+  } else {
+    const saved = await context.rpc("server.updateSettings", { patch });
+    NodeAssert.equal(saved._tag, "Success");
+  }
   const list = async (payload) => {
     const exit = await context.rpc("tools.list", payload);
     // Skills come from the providers' scans of this machine.
@@ -95,4 +79,56 @@ paired("tool search, tool call, tool listing and command output", async (context
   };
   seen.settledOutput = await stream("command-1");
   seen.missingOutput = await stream("command-none");
+  const long = Array.from({ length: 40_000 }, (_, line) => `line ${line}\n`).join("");
+  seedCommand(context.state, "search-thread", "command-2", "completed", long, 2);
+  const [frame] = await stream("command-2");
+  seen.longOutput = {
+    truncated: frame.truncated,
+    length: frame.text.length,
+    first: frame.text.slice(0, 12),
+    last: frame.text.slice(-12),
+  };
+
+  // Node keeps thread credentials in memory, so only Rust can be handed one. These assert what
+  // Node's `McpToolExposure` and `McpHttpServer` do.
+  if (!context.native) return;
+  const agent = await context.client("full-access", "search-thread");
+  NodeAssert.deepEqual(
+    (await listedNames(agent)).filter((name) => name === "tool_search" || name === "tool_call"),
+    [],
+  );
+  for (const args of [{}, { name: "tool_search" }, { name: "t3_nothing" }]) {
+    NodeAssert.deepEqual(outcome(await agent.call("tool_call", args)), { rpcError: -32602 });
+  }
+  const called = await agent.call("tool_call", { name: "t3_project_list", arguments: {} });
+  NodeAssert.deepEqual(
+    called.structuredContent.projects.map((project) => project.id),
+    ["parity-project"],
+  );
+
+  const proxy = await context.client("full-access", "search-thread", {
+    "t3-tool-exposure": "deferred-proxy",
+  });
+  NodeAssert.deepEqual(await listedNames(proxy), [
+    "delegate_task",
+    "task_status",
+    "tool_call",
+    "tool_search",
+  ]);
+  const found = (await proxy.call("tool_search", { query: "t3_thread_send" })).structuredContent;
+  NodeAssert.equal(found.tools[0].name, "t3_thread_send");
+  NodeAssert.ok(found.tools[0].inputSchema);
+
+  const deferred = await context.client("full-access", "search-thread", {
+    "t3-tool-exposure": "deferred",
+  });
+  NodeAssert.deepEqual(await listedNames(deferred), [
+    "delegate_task",
+    "task_status",
+    "tool_search",
+  ]);
+  const loaded = (await deferred.call("tool_search", { query: "t3_queue" })).structuredContent;
+  NodeAssert.equal(loaded.tools[0].name, "t3_queue");
+  NodeAssert.equal(loaded.tools[0].inputSchema, undefined);
+  NodeAssert.ok((await listedNames(deferred)).includes("t3_queue"));
 });

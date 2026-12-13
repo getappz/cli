@@ -24,7 +24,9 @@ pub(super) fn list(dir: &Path, providers: &Value, payload: &Value) -> Result<Val
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .ok_or_else(failed)?,
     };
-    let project = thread["projectId"].as_str().or_else(|| payload["projectId"].as_str());
+    let project = thread["projectId"]
+        .as_str()
+        .or_else(|| payload["projectId"].as_str());
     // Some providers scan skills per folder: the thread's worktree or the project root.
     let cwd = match (thread["worktreePath"].as_str(), project) {
         (Some(path), _) => Some(path.to_owned()),
@@ -40,7 +42,13 @@ pub(super) fn list(dir: &Path, providers: &Value, payload: &Value) -> Result<Val
             .flatten(),
     };
     let settings = super::rpc_config::effective_saved_settings(dir);
-    Ok(tools(&settings, project, &thread["toolOverrides"], providers, cwd.as_deref()))
+    Ok(tools(
+        &settings,
+        project,
+        &thread["toolOverrides"],
+        providers,
+        cwd.as_deref(),
+    ))
 }
 
 /// The last switch in `switches` whose name matches, ignoring case.
@@ -71,8 +79,10 @@ fn tools(
         None => &Value::Null,
     };
     let own = &overrides["mcpServers"];
-    let mut merged: Map<String, Value> =
-        settings["mcpServers"].as_object().cloned().unwrap_or_default();
+    let mut merged: Map<String, Value> = settings["mcpServers"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
     for (name, entry) in own.as_object().into_iter().flatten() {
         if entry.get("transport").is_some() {
             merged.insert(name.clone(), entry.clone());
@@ -109,7 +119,10 @@ fn tools(
         switch(&overrides["disabledSkills"], name).unwrap_or_else(|| {
             let name = name.to_lowercase();
             settings["disabledSkills"].as_array().is_some_and(|skills| {
-                skills.iter().filter_map(Value::as_str).any(|skill| skill.to_lowercase() == name)
+                skills
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|skill| skill.to_lowercase() == name)
             })
         })
     };
@@ -125,17 +138,20 @@ fn tools(
                 continue;
             };
             let key = name.to_lowercase();
-            let at = skills.iter().position(|(k, _)| *k == key).unwrap_or_else(|| {
-                let settings_disabled = disabled(name);
-                let off = switch(&thread["skills"], name).map_or(settings_disabled, |on| !on);
-                let mut entry = json!({"name":name,"providers":[],
+            let at = skills
+                .iter()
+                .position(|(k, _)| *k == key)
+                .unwrap_or_else(|| {
+                    let settings_disabled = disabled(name);
+                    let off = switch(&thread["skills"], name).map_or(settings_disabled, |on| !on);
+                    let mut entry = json!({"name":name,"providers":[],
                     "settingsEnabled":!settings_disabled,"enabled":!off});
-                if let Some(description) = skill.get("description").filter(|d| d.is_string()) {
-                    entry["description"] = description.clone();
-                }
-                skills.push((key, entry));
-                skills.len() - 1
-            });
+                    if let Some(description) = skill.get("description").filter(|d| d.is_string()) {
+                        entry["description"] = description.clone();
+                    }
+                    skills.push((key, entry));
+                    skills.len() - 1
+                });
             if let Some(list) = skills[at].1["providers"].as_array_mut()
                 && !list.contains(&provider["instanceId"])
             {
@@ -185,6 +201,9 @@ mod tests {
                 ],
             })
         );
-        assert_eq!(tools(&settings, None, &Value::Null, &json!([]), None)["mcpServers"][0]["name"], "web");
+        assert_eq!(
+            tools(&settings, None, &Value::Null, &json!([]), None)["mcpServers"][0]["name"],
+            "web"
+        );
     }
 }

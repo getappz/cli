@@ -28,7 +28,10 @@ fn tail(output: &str) -> (&str, bool) {
     };
     let start = start + output[start..].chars().next().map_or(0, char::len_utf8);
     let rest = &output[start..];
-    let line = rest.find('\n').map(|at| &rest[at + 1..]).filter(|line| !line.is_empty());
+    let line = rest
+        .find('\n')
+        .map(|at| &rest[at + 1..])
+        .filter(|line| !line.is_empty());
     (line.unwrap_or(rest), true)
 }
 
@@ -37,7 +40,10 @@ fn frame(item: &Value) -> Option<Value> {
     if item["type"] != "command_execution" {
         return None;
     }
-    let running = matches!(item["status"].as_str(), Some("pending" | "running" | "waiting"));
+    let running = matches!(
+        item["status"].as_str(),
+        Some("pending" | "running" | "waiting")
+    );
     let (text, truncated) = tail(item["output"].as_str().unwrap_or_default());
     Some(json!({"kind":"replace","text":text,"truncated":truncated,"running":running}))
 }
@@ -50,7 +56,10 @@ impl Watch {
     pub(super) fn new(input: &Value) -> Option<Self> {
         Some(Self {
             thread: thread_id(input)?.to_owned(),
-            item: input["payload"]["itemId"].as_str().filter(|item| !item.is_empty())?.to_owned(),
+            item: input["payload"]["itemId"]
+                .as_str()
+                .filter(|item| !item.is_empty())?
+                .to_owned(),
             sent: None,
             waiting_for_ack: false,
         })
@@ -112,7 +121,9 @@ pub(super) async fn update(
                 frames.push(failure(&id, error(&thread, "No such command.")));
             }
             Some(Some(next)) => {
-                let Some(watch) = watches.get_mut(&id) else { continue };
+                let Some(watch) = watches.get_mut(&id) else {
+                    continue;
+                };
                 if watch.sent.as_ref() == Some(&next) {
                     continue;
                 }
@@ -142,7 +153,8 @@ mod tests {
 
     #[test]
     fn a_frame_follows_the_stored_item() {
-        let item = |status: &str| json!({"type":"command_execution","status":status,"output":"a\n"});
+        let item =
+            |status: &str| json!({"type":"command_execution","status":status,"output":"a\n"});
         assert_eq!(
             frame(&item("running")),
             Some(json!({"kind":"replace","text":"a\n","truncated":false,"running":true}))

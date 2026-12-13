@@ -36,7 +36,9 @@ pub(crate) struct Loaded(Mutex<Vec<(String, HashSet<String>)>>);
 
 impl Loaded {
     fn load(&self, session: &str, names: Vec<String>) {
-        let Ok(mut sessions) = self.0.lock() else { return };
+        let Ok(mut sessions) = self.0.lock() else {
+            return;
+        };
         let mut entry = match sessions.iter().position(|(id, _)| id == session) {
             Some(at) => sessions.remove(at),
             None => (session.to_owned(), HashSet::new()),
@@ -172,7 +174,12 @@ pub(super) fn search(
             continue;
         }
         if results.is_empty() {
-            let description: String = tool["description"].as_str().unwrap_or("").chars().take(200).collect();
+            let description: String = tool["description"]
+                .as_str()
+                .unwrap_or("")
+                .chars()
+                .take(200)
+                .collect();
             results.push(json!({"name":tool["name"],
                 "description":format!("{description} (Truncated: exceeds response budget.)")}));
         }
@@ -206,7 +213,13 @@ mod tests {
         ];
         let loaded = Loaded::default();
         assert!(!loaded.is_listed("s", "t3_queue", Mode::Deferred));
-        let result = search(&loaded, "s", Some(Mode::Deferred), "t3_thread_send message", &tools);
+        let result = search(
+            &loaded,
+            "s",
+            Some(Mode::Deferred),
+            "t3_thread_send message",
+            &tools,
+        );
         assert_eq!(names(&result), ["t3_thread_send", "t3_queue"]);
         assert!(result["tools"][0].get("inputSchema").is_none());
         assert!(loaded.is_listed("s", "t3_queue", Mode::Deferred));

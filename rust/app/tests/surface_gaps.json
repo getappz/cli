@@ -203,12 +203,23 @@
   {
     "surface": "mcp",
     "name": "tool_search",
-    "status": "absent",
+    "relatedNames": ["tool_call"],
+    "status": "partially-implemented",
     "nodeSource": "apps/server/src/mcp/McpToolExposure.ts",
     "nodeDispatch": "tool_search and tool_call for clients that defer or proxy MCP tools",
-    "rustSource": "rust/app/src/mcp_server.rs",
-    "rustDispatch": "Static tool lists only",
-    "evidence": "Source reading: Rust has no tool_search or tool_call and lists every tool to every client, so tools stay reachable but deferring clients cannot trim them."
+    "rustSource": "rust/app/src/mcp_server/tool_search.rs",
+    "rustDispatch": "mcp_server::handle -> tool_search::unwrap/search",
+    "evidence": "tool_search_parity.mjs pairs a caller outside a thread; thread cases run on Rust only because Node keeps thread credentials in memory. A deferred search sends no tools/list_changed notification."
+  },
+  {
+    "surface": "rpc",
+    "name": "orchestration.subscribeCommandOutput",
+    "status": "partially-implemented",
+    "nodeSource": "apps/server/src/orchestration-v2/CommandOutputHub.ts",
+    "nodeDispatch": "CommandOutputHub.subscribe",
+    "rustSource": "rust/app/src/serve/socket/subscriptions/command_output.rs",
+    "rustDispatch": "socket subscriptions -> command_output::update",
+    "evidence": "tool_search_parity.mjs pairs plain settled output, a long tail and a missing item. Rust sends only replace frames of stored output: no live appends and no terminal control sequence normalisation."
   },
   {
     "surface": "rpc",

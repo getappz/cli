@@ -119,6 +119,28 @@ fn column(db: &Connection, sql: &str) -> Result<Vec<String>> {
     Ok(values)
 }
 
+/// The folders worktrees are cleaned up in, and restored into.
+pub(crate) fn managed_worktree_roots(state: &Path) -> Result<Vec<PathBuf>> {
+    let settings = worktree_rules::settings(state)?;
+    let base = state.parent().ok_or("the state folder has no parent")?;
+    let configured: Vec<&str> = std::iter::once(&settings["worktreesDirectory"])
+        .chain(
+            settings["previousWorktreesDirectories"]
+                .as_array()
+                .into_iter()
+                .flatten(),
+        )
+        .filter_map(Value::as_str)
+        .collect();
+    let home = std::env::home_dir().ok_or("there is no home directory")?;
+    Ok(managed_roots(
+        &base.join("worktrees"),
+        &configured,
+        &home,
+        base,
+    ))
+}
+
 /// The folders a sweep removes or keeps, as report entries. `state` is the server's state folder.
 pub(super) fn worktrees(
     state: &Path,
@@ -131,17 +153,7 @@ pub(super) fn worktrees(
         return Ok(Vec::new());
     }
     let base = state.parent().ok_or("the state folder has no parent")?;
-    let configured: Vec<&str> = std::iter::once(&settings["worktreesDirectory"])
-        .chain(
-            settings["previousWorktreesDirectories"]
-                .as_array()
-                .into_iter()
-                .flatten(),
-        )
-        .filter_map(Value::as_str)
-        .collect();
-    let home = std::env::home_dir().ok_or("there is no home directory")?;
-    let roots = managed_roots(&base.join("worktrees"), &configured, &home, base);
+    let roots = managed_worktree_roots(state)?;
     let db = shell::open(state)?;
     let threads = stored(&db)?;
     let mut sweep = Sweep {

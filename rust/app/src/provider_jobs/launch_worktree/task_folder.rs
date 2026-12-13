@@ -190,6 +190,34 @@ impl Plan {
     }
 }
 
+pub(super) fn relink(
+    tx: &Transaction,
+    project: &str,
+    root: &Path,
+    target: &Path,
+    recorded: &[PathBuf],
+) -> Result<()> {
+    let root = fs::canonicalize(root)?;
+    let mut plan = Plan::read(tx, project, &root, &json!({}))?.unwrap_or_else(|| Plan {
+        root: root.clone(),
+        anchor: root.clone(),
+        project_is_repository: false,
+        tracked: Vec::new(),
+        selected: Vec::new(),
+    });
+    // A recorded repository the project no longer tracks still gets its worktree, never a link.
+    plan.tracked.extend(
+        recorded
+            .iter()
+            .filter_map(|path| fs::canonicalize(path).ok())
+            .map(|path| Repository {
+                name: String::new(),
+                path,
+            }),
+    );
+    plan.link_project(&root, target)
+}
+
 fn repository_base(root: &Path, strategy: &Value) -> Value {
     let wanted = strategy["baseRef"].as_str().unwrap_or("HEAD");
     let wanted = wanted.strip_prefix("refs/heads/").unwrap_or(wanted);

@@ -78,6 +78,7 @@ pub(crate) use catalog::{
 mod launch_worktree;
 pub(crate) mod link_request;
 mod worktree_freshness;
+mod worktree_restore;
 pub(crate) use launch_worktree::scheduled_workspace_strategy;
 const DB_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;

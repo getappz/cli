@@ -8,7 +8,7 @@ use sha2::Digest;
 
 mod task_folder;
 
-fn revision(root: &Path, reference: &str) -> Result<String> {
+pub(super) fn revision(root: &Path, reference: &str) -> Result<String> {
     git_project_value(
         root,
         &[
@@ -52,7 +52,7 @@ fn folder_prefix(root: &Path, branch: &str) -> String {
     format!("{prefix}-{hash}-")
 }
 
-fn primary_remote(root: &Path) -> Option<String> {
+pub(super) fn primary_remote(root: &Path) -> Option<String> {
     let remotes = git_project_value(root, &["remote"]).ok()?;
     remotes
         .lines()
@@ -358,6 +358,26 @@ pub(super) struct Checkout {
     thread: String,
 }
 
+/// A project override that is present wins, even when null; null defers to t3.json.
+pub(super) fn submodules(config: &Value, project: &str) -> Option<String> {
+    config["projectSettingsOverrides"][project]
+        .get("worktreeSubmodules")
+        .unwrap_or(&config["worktreeSubmodules"])
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// Links a task folder's project files again, leaving its repositories for their worktrees.
+pub(super) fn relink_project(
+    tx: &Transaction,
+    project: &str,
+    root: &Path,
+    target: &Path,
+    recorded: &[PathBuf],
+) -> Result<()> {
+    task_folder::relink(tx, project, root, target, recorded)
+}
+
 impl Checkout {
     pub(super) fn create(
         tx: &Transaction,
@@ -385,12 +405,7 @@ impl Checkout {
             .prefix(&folder_prefix(&root, &branch))
             .tempdir_in(parent)?;
         let path = container.path().to_path_buf();
-        // A project override that is present wins, even when null; null defers to t3.json.
-        let submodules = config["projectSettingsOverrides"][project]
-            .get("worktreeSubmodules")
-            .unwrap_or(&config["worktreeSubmodules"])
-            .as_str()
-            .map(str::to_owned);
+        let submodules = submodules(&config, project);
         let mut checkout = Self {
             container: Some(container),
             path,
@@ -485,12 +500,12 @@ impl Drop for Checkout {
     }
 }
 
-struct Worktree {
-    root: PathBuf,
-    path: PathBuf,
-    branch: String,
-    commit: String,
-    added: bool,
+pub(super) struct Worktree {
+    pub(super) root: PathBuf,
+    pub(super) path: PathBuf,
+    pub(super) branch: String,
+    pub(super) commit: String,
+    pub(super) added: bool,
 }
 
 impl Worktree {
@@ -561,7 +576,7 @@ impl Worktree {
     }
 
     /// `worktree add` leaves submodules empty, so they are filled the way the Node server does.
-    fn update_submodules(
+    pub(super) fn update_submodules(
         &self,
         thread: &str,
         setting: Option<&str>,

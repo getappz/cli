@@ -88,7 +88,7 @@ mod provider_secret_reference;
 pub(crate) mod scheduled_tasks;
 pub(crate) mod shell;
 mod share;
-mod storage_cleanup;
+pub(crate) mod storage_cleanup;
 mod socket;
 mod terminal;
 mod thread_detail;

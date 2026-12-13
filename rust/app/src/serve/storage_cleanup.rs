@@ -13,6 +13,8 @@ mod worktree_rules;
 mod worktree_shipped;
 mod worktree_sweep;
 
+pub(crate) use worktree_sweep::managed_worktree_roots;
+
 use super::{auth::Authority, git_pr, terminal::Manager};
 use chrono::{SecondsFormat, Utc};
 use serde_json::{Value, json};

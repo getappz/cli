@@ -550,7 +550,7 @@
     "surface": "mcp",
     "name": "orchestrator_capabilities",
     "status": "partially-implemented",
-    "nodeSource": "apps/server/src/mcp/McpHttpServer.ts",
+    "nodeSource": "apps/server/src/mcp/toolkits/orchestrator/tools.ts",
     "nodeDispatch": "Toolkit registration -> orchestrator capabilities from the provider registry, settings and the caller's thread",
     "rustSource": "rust/app/src/provider_jobs/capabilities.rs",
     "rustDispatch": "mcp_server.rs -> provider_jobs::orchestrator_capabilities",

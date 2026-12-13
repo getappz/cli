@@ -243,9 +243,12 @@ pub(super) fn run(
             .collect();
         json!({"text":turn.prompt,"images":images})
     };
-    let mut servers = turn.mcp_servers()?;
-    for server in servers.values_mut() {
+    let mut servers: serde_json::Map<_, _> = turn.user_mcp_servers.iter()
+        .map(|server| (server["name"].as_str().unwrap_or_default().to_owned(), super::user_mcp::claude(server, false)))
+        .collect();
+    for (name, mut server) in turn.mcp_servers()? {
         server["type"] = json!("stdio");
+        servers.insert(name, server);
     }
     let active = RefCell::new(active);
     let active = || (active.borrow_mut())();

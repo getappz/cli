@@ -690,8 +690,8 @@ fn execute(
 ) -> Result<Execution> {
     let db = open(dir)?;
     let writer = SqliteWriter::for_dir(dir)?;
-    let (raw, mode, prompt, workspace, resume, check_worktree, attached, branch, design, ordinal, plan, output_schema, fresh):
-        (String, String, String, String, Option<String>, bool, bool, Option<String>, Option<String>, i64, bool, Option<Value>, bool) = db.query_row(
+    let (raw, mode, prompt, workspace, resume, check_worktree, attached, branch, design, ordinal, plan, output_schema, fresh, project_id, tool_overrides):
+        (String, String, String, String, Option<String>, bool, bool, Option<String>, Option<String>, i64, bool, Option<Value>, bool, String, Option<String>) = db.query_row(
         "SELECT j.selection,j.mode,j.prompt,
                 coalesce(json_extract(t.payload_json,'$.worktreePath'),p.workspace_root),
                 CASE WHEN EXISTS(SELECT 1 FROM native_provider_fresh_sessions f WHERE f.run_id=j.run_id) THEN NULL ELSE n.native_session END,
@@ -703,7 +703,8 @@ fn execute(
                           AND json_extract(args,'$.launch.workspace.type')='existing_worktree'),
                 json_extract(t.payload_json,'$.branch'), d.selection, r.ordinal, t.interaction_mode='plan',
                 json_extract(r.payload_json,'$.outputSchema'),
-                json_extract(r.payload_json,'$.freshContext') IS 1
+                json_extract(r.payload_json,'$.freshContext') IS 1,
+                j.project_id, json_extract(t.payload_json,'$.toolOverrides.mcpServers')
          FROM native_provider_jobs j
          LEFT JOIN native_provider_design d ON d.run_id=j.run_id
          JOIN native_provider_threads n ON n.thread_id=j.thread_id
@@ -712,7 +713,7 @@ fn execute(
          JOIN orchestration_v2_projection_runs r ON r.run_id=j.run_id
          WHERE j.run_id=?1 AND p.archived_at IS NULL AND p.deleted_at IS NULL
            AND t.archived_at IS NULL AND t.deleted_at IS NULL",
-        [rid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?)),
+        [rid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?)),
     )?;
     let selection: Value = serde_json::from_str(&raw)?;
     let instance = selection["instanceId"].as_str().ok_or("Invalid provider")?;
@@ -885,6 +886,12 @@ fn execute(
         preview_thread_id: (cfg!(unix) && !compact).then(|| tid.to_owned()),
         delivery_scope: (!compact).then(|| (dir.to_owned(), rid.into())),
         skill_state_dir: (!compact).then(|| dir.to_owned()),
+        user_mcp_servers: if compact {
+            Vec::new()
+        } else {
+            let overrides = tool_overrides.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or(Value::Null);
+            provider_run::user_mcp::resolve(dir, &crate::serve::rpc_config::effective_saved_settings(dir), Some(&project_id), &overrides)
+        },
         preview: preview
             .filter(|_| !compact && policy.allows_preview())
             .map(|service| service.authorize()),

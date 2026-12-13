@@ -251,7 +251,7 @@ pub(crate) fn generate_title(
         model: Some(model.to_owned()), effort: None, service_tier: None,
         runtime_mode: "approval-required".into(), plan: false, preview_thread_id: None, prompt: String::new(), resume: None,
         fork_session: false, resume_cursor: None, images: vec![], delivery_scope: None,
-        preview: None, skill_state_dir: None, antigravity: None, instance: None,
+        preview: None, skill_state_dir: None, user_mcp_servers: Vec::new(), antigravity: None, instance: None,
         environment: launch.environment.clone(), launch_args: vec![], local_acp: None, cursor: None,
     };
     let launch = AntigravityLaunch {
@@ -1218,7 +1218,7 @@ mod tests {
             fork_session: false,
             preview_thread_id: None,
             delivery_scope: None,
-            skill_state_dir: None,
+            skill_state_dir: None, user_mcp_servers: Vec::new(),
             cursor: None,
             instance: None,
             antigravity: Some(AntigravityLaunch {

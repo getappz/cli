@@ -417,9 +417,10 @@ pub(super) fn run(
     {
         return Err("Local ACP agent does not support images".into());
     }
-    let mcp_servers: Vec<_> = turn.mcp_servers()?.into_iter().map(|(name, server)| {
-        json!({"name":name,"command":server["command"],"args":server["args"],"env":[]})
-    }).collect();
+    let mcp_servers: Vec<_> = turn.user_mcp_servers.iter().map(super::user_mcp::acp)
+        .chain(turn.mcp_servers()?.into_iter().map(|(name, server)| {
+            json!({"name":name,"command":server["command"],"args":server["args"],"env":[]})
+        })).collect();
     let capabilities = &initialized["agentCapabilities"];
     let (method, params) = if let Some(id) = &turn.resume {
         // Node's `setupSession`: load when advertised, else resume.
@@ -745,7 +746,7 @@ mod tests {
             preview_thread_id: None,
             delivery_scope: None,
             preview: None,
-            skill_state_dir: None,
+            skill_state_dir: None, user_mcp_servers: Vec::new(),
             antigravity: None,
             instance: None,
             cursor: None,

@@ -3,10 +3,11 @@
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde_json::{Value, json};
+use std::collections::{BTreeSet, HashMap};
 use url::Url;
 
 /// One CLI run: the arguments, answered with its stdout.
-pub(super) type Run<'a> = dyn Fn(Vec<String>) -> Result<String, String> + 'a;
+pub(super) type Run<'a> = dyn Fn(Vec<String>) -> Result<String, String> + Sync + 'a;
 
 /// What JavaScript's `encodeURIComponent` leaves alone.
 const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
@@ -47,6 +48,32 @@ fn project_path(project: &Value) -> Option<&str> {
         .or_else(|| text(&namespace["path"]))
 }
 
+/// The path of each source project, asked for eight at a time as Node does.
+fn project_paths(run: &Run, ids: &[u64]) -> HashMap<u64, String> {
+    let mut paths = HashMap::new();
+    for batch in ids.chunks(8) {
+        std::thread::scope(|scope| {
+            let asked: Vec<_> = batch
+                .iter()
+                .map(|&id| {
+                    let path = scope.spawn(move || {
+                        let raw = run(vec!["api".into(), format!("projects/{id}")]).ok()?;
+                        let project: Value = serde_json::from_str(&raw).ok()?;
+                        text(&project["path_with_namespace"]).map(str::to_owned)
+                    });
+                    (id, path)
+                })
+                .collect();
+            paths.extend(
+                asked
+                    .into_iter()
+                    .filter_map(|(id, path)| Some((id, path.join().ok()??))),
+            );
+        });
+    }
+    paths
+}
+
 /// `glab mr list` for one source branch. A `fork` head also asks for the path of a source project
 /// the list names only by id.
 pub(super) fn gitlab(
@@ -64,33 +91,29 @@ pub(super) fn gitlab(
         &run(args.into_iter().map(str::to_owned).collect())?,
         "GitLab CLI",
     )?;
-    let mut paths = std::collections::HashMap::<u64, Option<String>>::new();
+    let crosses = |entry: &Value| match (
+        entry["source_project_id"].as_u64(),
+        entry["target_project_id"].as_u64(),
+    ) {
+        (Some(source), Some(target)) => Some(source != target),
+        _ => project_path(&entry["source_project"])
+            .zip(project_path(&entry["target_project"]))
+            .map(|(source, target)| !source.eq_ignore_ascii_case(target)),
+    };
+    let unnamed: BTreeSet<u64> = listed
+        .iter()
+        .filter(|entry| fork && crosses(entry) == Some(true))
+        .filter(|entry| project_path(&entry["source_project"]).is_none())
+        .filter_map(|entry| entry["source_project_id"].as_u64())
+        .collect();
+    let paths = project_paths(run, &unnamed.into_iter().collect::<Vec<_>>());
     Ok(listed
         .iter()
         .map(|entry| {
-            let source = project_path(&entry["source_project"]).map(str::to_owned);
-            let ids = (
-                entry["source_project_id"].as_u64(),
-                entry["target_project_id"].as_u64(),
-            );
-            let cross = match ids {
-                (Some(source), Some(target)) => Some(source != target),
-                _ => source
-                    .as_deref()
-                    .zip(project_path(&entry["target_project"]))
-                    .map(|(source, target)| !source.eq_ignore_ascii_case(target)),
-            };
-            let source = source.or_else(|| {
-                let id = ids.0.filter(|_| fork && cross == Some(true))?;
-                paths
-                    .entry(id)
-                    .or_insert_with(|| {
-                        let raw = run(vec!["api".into(), format!("projects/{id}")]).ok()?;
-                        let project: Value = serde_json::from_str(&raw).ok()?;
-                        text(&project["path_with_namespace"]).map(str::to_owned)
-                    })
-                    .clone()
-            });
+            let cross = crosses(entry);
+            let source = project_path(&entry["source_project"])
+                .map(str::to_owned)
+                .or_else(|| paths.get(&entry["source_project_id"].as_u64()?).cloned());
             let state = entry["state"]
                 .as_str()
                 .unwrap_or("")
@@ -314,13 +337,43 @@ pub(super) fn azure(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::sync::{Condvar, Mutex};
+    use std::time::Duration;
+
+    #[test]
+    fn gitlab_asks_for_fork_projects_together() {
+        let started = (Mutex::new(0), Condvar::new());
+        let run = |args: Vec<String>| {
+            if args[0] != "api" {
+                return Ok(r#"[{"iid":1,"source_project_id":2,"target_project_id":1},
+                    {"iid":2,"source_project_id":3,"target_project_id":1}]"#
+                    .to_owned());
+            }
+            let (count, all) = &started;
+            let mut count = count.lock().unwrap();
+            *count += 1;
+            all.notify_all();
+            let (_count, wait) = all
+                .wait_timeout_while(count, Duration::from_secs(5), |count| *count < 2)
+                .unwrap();
+            if wait.timed_out() {
+                return Err("asked one at a time".to_owned());
+            }
+            Ok(format!(
+                r#"{{"path_with_namespace":"{}/app"}}"#,
+                &args[1][9..]
+            ))
+        };
+        let found = gitlab(&run, "feature", false, true).unwrap();
+        assert_eq!(found[0]["headRepository"]["nameWithOwner"], "2/app");
+        assert_eq!(found[1]["headRepository"]["nameWithOwner"], "3/app");
+    }
 
     #[test]
     fn gitlab_names_a_fork_head_by_asking_for_its_project() {
-        let asked = RefCell::new(Vec::new());
+        let asked = Mutex::new(Vec::new());
         let run = |args: Vec<String>| {
-            asked.borrow_mut().push(args.join(" "));
+            asked.lock().unwrap().push(args.join(" "));
             Ok(if args[0] == "api" {
                 r#"{"path_with_namespace":"me/tools/app"}"#.to_owned()
             } else {
@@ -337,7 +390,7 @@ mod tests {
         assert_eq!(found[0]["headRepository"]["nameWithOwner"], "me/tools/app");
         assert_eq!(found[0]["headRepositoryOwner"]["login"], "me");
         assert_eq!(
-            *asked.borrow(),
+            *asked.lock().unwrap(),
             [
                 "mr list --source-branch feature --all --per-page 100 --output json",
                 "api projects/2"
@@ -347,9 +400,9 @@ mod tests {
 
     #[test]
     fn azure_lists_in_the_repository_the_remote_names() {
-        let asked = RefCell::new(String::new());
+        let asked = Mutex::new(String::new());
         let run = |args: Vec<String>| {
-            *asked.borrow_mut() = args.join(" ");
+            *asked.lock().unwrap() = args.join(" ");
             Ok(r#"[{"pullRequestId":7,"title":"t","status":"completed",
                 "sourceRefName":"refs/heads/topic/a","targetRefName":"refs/heads/main",
                 "creationDate":"2026-01-01T00:00:00Z","closedDate":"2026-01-02T00:00:00Z",
@@ -372,7 +425,7 @@ mod tests {
             "https://dev.azure.com/org/proj/_git/the%20app/pullrequest/7"
         );
         assert_eq!(
-            *asked.borrow(),
+            *asked.lock().unwrap(),
             "repos pr list --detect false --source-branch=topic%2Fa --status active --top 100 \
              --organization https://dev.azure.com/org --project=proj --repository=app"
         );

@@ -209,7 +209,7 @@ async function cases({ agent, db, state, ui, endTurn }, server) {
       seen["target " + label] = { code, message };
     } else {
       seen["target " + label] = result.structuredContent.threads.map(
-        ({ threadId, link, ...thread }) => thread,
+        ({ threadId: _threadId, link: _link, ...thread }) => thread,
       );
     }
   }

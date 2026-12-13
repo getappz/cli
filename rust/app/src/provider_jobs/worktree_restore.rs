@@ -1,0 +1,552 @@
+//! Node's `restoreMissingWorktree` at turn start: storage cleanup removes idle folders, and the
+//! thread's next turn puts them back.
+use super::launch_worktree::{Worktree, primary_remote, relink_project, revision, submodules};
+use super::*;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+
+/// Threads sharing a folder restore it and run its setup one at a time.
+static FOLDERS: Mutex<Option<HashMap<PathBuf, Arc<Mutex<()>>>>> = Mutex::new(None);
+
+// `git worktree remove` skips pnpm junctions on Windows, leaving these behind without a checkout.
+const LEFTOVERS: [&str; 2] = ["node_modules", ".next"];
+// Kept in the worktree's Git admin folder, as Node's is, so an interrupted checkout is finished.
+const PENDING_SUBMODULES: &str = "t3-submodules-pending";
+
+struct Restore<'a> {
+    db: &'a Connection,
+    dir: &'a Path,
+    thread: &'a str,
+    project: String,
+    branch: String,
+    authorized: &'a dyn Fn() -> bool,
+}
+
+pub(super) fn restore(
+    db: &Connection,
+    dir: &Path,
+    thread: &str,
+    authorized: &dyn Fn() -> bool,
+) -> Result<()> {
+    let (project, worktree, branch): (String, Option<String>, Option<String>) = db.query_row(
+        "SELECT project_id, json_extract(payload_json,'$.worktreePath'),
+             json_extract(payload_json,'$.branch')
+         FROM orchestration_v2_projection_threads WHERE thread_id=?1",
+        [thread],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let Some(path) = worktree
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    else {
+        return Ok(());
+    };
+    let folder = FOLDERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get_or_insert_default()
+        .entry(path.clone())
+        .or_default()
+        .clone();
+    let _folder = folder
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(branch) = branch else {
+        recreate_scratch(db, dir, &project, &path);
+        return Ok(());
+    };
+    let restore = Restore {
+        db,
+        dir,
+        thread,
+        project,
+        branch,
+        authorized,
+    };
+    restore.run(&path).map_err(|error| {
+        format!(
+            "Could not recreate the worktree for branch '{}' at {}. {error}",
+            restore.branch,
+            path.display()
+        )
+        .into()
+    })
+}
+
+/// Cleanup also prunes idle No project folders, which have no branch to restore from. An empty
+/// folder, only directly inside the No project's own root, lets the thread run again.
+fn recreate_scratch(db: &Connection, dir: &Path, project: &str, folder: &Path) {
+    let root: Option<String> = db
+        .query_row(
+            "SELECT workspace_root FROM projection_projects WHERE project_id=?1",
+            [project],
+            |row| row.get(0),
+        )
+        .ok();
+    let Some((scratch, root)) = crate::serve::managed_projects::scratch_root(dir).zip(root) else {
+        return;
+    };
+    let real = fs::canonicalize(&scratch).unwrap_or_else(|_| scratch.clone());
+    if !folder.exists()
+        && folder.parent() == Some(Path::new(&root))
+        && folder
+            .parent()
+            .is_some_and(|parent| parent == scratch || parent == real)
+    {
+        // Turn start reports a folder that is still missing.
+        let _ = fs::create_dir_all(folder);
+    }
+}
+
+fn is_leftover(folder: &Path) -> bool {
+    !folder.join(".git").exists()
+        && fs::read_dir(folder).is_ok_and(|mut entries| {
+            entries.all(|entry| {
+                entry.is_ok_and(|entry| {
+                    LEFTOVERS.iter().any(|name| entry.file_name() == *name) && entry.path().is_dir()
+                })
+            })
+        })
+}
+
+/// Only folders holding nothing but leftovers are cleared, never user files.
+fn clear_leftovers(folder: &Path) -> Result<()> {
+    if is_leftover(folder) {
+        for entry in fs::read_dir(folder)? {
+            fs::remove_dir_all(entry?.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn ignored_repositories(project_root: &Path) -> Vec<PathBuf> {
+    let config = fs::read_to_string(project_root.join("t3.json"))
+        .ok()
+        .and_then(|source| crate::theme_cli::parse_settings(&source))
+        .unwrap_or_default();
+    config["ignoreRepositories"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|entry| std::path::absolute(project_root.join(entry)).ok())
+        .collect()
+}
+
+fn admin_file(worktree: &Path, name: &str) -> Option<PathBuf> {
+    if !worktree.join(".git").is_file() {
+        return None;
+    }
+    let admin = git_project_value(worktree, &["rev-parse", "--absolute-git-dir"]).ok()?;
+    Some(Path::new(&admin).join(name))
+}
+
+impl Restore<'_> {
+    fn run(&self, path: &Path) -> Result<()> {
+        let record = crate::project_cli::task_folder(self.db, path)?;
+        if !record.is_null() {
+            return self.task_folder(&record);
+        }
+        let marker = self.setup_marker(path)?;
+        if !path.exists() || is_leftover(path) {
+            if !self.managed(path)? {
+                return Ok(());
+            }
+            let root: String = self.db.query_row(
+                "SELECT workspace_root FROM projection_projects WHERE project_id=?1",
+                [&self.project],
+                |row| row.get(0),
+            )?;
+            let added = self.add(Path::new(&root), path);
+            // Marked even when the add failed partway, so the next turn still sets it up.
+            if path.join(".git").is_file() {
+                fs::create_dir_all(marker.parent().ok_or("Missing state folder")?)?;
+                fs::write(&marker, "")?;
+            }
+            added?;
+        } else {
+            self.finish_submodules(path)?;
+        }
+        if marker.exists() {
+            super::setup_script::rerun(self.db, self.dir, &self.project, self.thread, path)?;
+            fs::remove_file(marker)?;
+        }
+        Ok(())
+    }
+
+    /// Node's `pending-worktree-setup` marker: a failed or stopped setup runs again next turn.
+    fn setup_marker(&self, path: &Path) -> Result<PathBuf> {
+        let resolved = std::path::absolute(path)?;
+        let hash = Sha256::digest(resolved.to_string_lossy().as_bytes());
+        Ok(self
+            .dir
+            .join("pending-worktree-setup")
+            .join(format!("{hash:x}")))
+    }
+
+    /// Node's `isManagedWorktreePath`: `<managed folder>/<repository>/<worktree>`.
+    fn managed(&self, path: &Path) -> Result<bool> {
+        let mut existing = path;
+        let mut missing = Vec::new();
+        while !existing.exists() {
+            let Some((parent, name)) = existing.parent().zip(existing.file_name()) else {
+                return Ok(false);
+            };
+            missing.push(name);
+            existing = parent;
+        }
+        let mut real = fs::canonicalize(existing)?;
+        real.extend(missing.iter().rev());
+        let roots = crate::serve::storage_cleanup::managed_worktree_roots(self.dir)?;
+        Ok(roots.iter().any(|root| {
+            fs::canonicalize(root).is_ok_and(|root| {
+                real.strip_prefix(root)
+                    .is_ok_and(|rest| rest.components().count() == 2)
+            })
+        }))
+    }
+
+    /// Checks the thread's branch out at `path` again. A branch that is gone comes back from where
+    /// it was pushed, else from the project's current commit.
+    fn add(&self, root: &Path, path: &Path) -> Result<()> {
+        clear_leftovers(path)?;
+        fs::create_dir_all(path.parent().ok_or("Missing worktree parent")?)?;
+        git_project_value(root, &["worktree", "prune"])?;
+        let branch = self.branch.as_str();
+        let text = path.to_str().ok_or("Invalid worktree path")?;
+        let mut base = None;
+        let mut args = vec!["-c", "core.hooksPath=/dev/null", "worktree", "add"];
+        let start;
+        if revision(root, &format!("refs/heads/{branch}")).is_ok() {
+            args.extend(["--", text, branch]);
+        } else {
+            let remote = primary_remote(root);
+            let pushed = remote
+                .as_ref()
+                .map(|remote| format!("refs/remotes/{remote}/{branch}"))
+                .filter(|name| revision(root, name).is_ok());
+            start = match pushed {
+                Some(pushed) => pushed,
+                None => {
+                    let current = git_project_value(root, &["symbolic-ref", "--quiet", "HEAD"]);
+                    let head = remote.and_then(|remote| {
+                        let head = format!("refs/remotes/{remote}/HEAD");
+                        git_project_value(root, &["symbolic-ref", "--quiet", &head]).ok()
+                    });
+                    let start = current
+                        .as_ref()
+                        .ok()
+                        .or(head.as_ref())
+                        .cloned()
+                        .unwrap_or_else(|| "HEAD".into());
+                    let commit = revision(root, &start)?;
+                    // A base without a remote cannot be fetched, so it is pinned to its commit.
+                    base = Some(match head {
+                        Some(head) => ("t3-merge-base-ref", head),
+                        None => ("t3-project-base", commit.clone()),
+                    });
+                    commit
+                }
+            };
+            args.extend(["-b", branch, "--", text, &start]);
+        }
+        git_project_value(root, &args)?;
+        if let Some((key, value)) = base {
+            let key = format!("branch.{branch}.{key}");
+            git_project_value(path, &["config", "--local", &key, &value])?;
+        }
+        if let Some(mark) = admin_file(path, PENDING_SUBMODULES) {
+            fs::write(mark, "")?;
+        }
+        self.finish_submodules(path)
+    }
+
+    fn finish_submodules(&self, path: &Path) -> Result<()> {
+        let Some(mark) = admin_file(path, PENDING_SUBMODULES).filter(|mark| mark.exists()) else {
+            return Ok(());
+        };
+        let checkout = Worktree {
+            root: path.to_owned(),
+            path: path.to_owned(),
+            branch: self.branch.clone(),
+            commit: String::new(),
+            added: false,
+        };
+        let setting = submodules(&super::settings(self.dir)?, &self.project);
+        checkout.update_submodules(self.thread, setting.as_deref(), self.authorized)?;
+        fs::remove_file(mark)?;
+        Ok(())
+    }
+
+    /// Node's `TaskFolders.restore`, without the project's own layout command.
+    fn task_folder(&self, record: &Value) -> Result<()> {
+        let path = |value: &Value| {
+            value
+                .as_str()
+                .map(PathBuf::from)
+                .ok_or("Invalid task folder")
+        };
+        let project_root = path(&record["projectRoot"])?;
+        let project_path = path(&record["projectPath"])?;
+        let mut repositories = record["repositories"]
+            .as_array()
+            .ok_or("Invalid task folder")?
+            .iter()
+            .map(|entry| {
+                Ok((
+                    path(&entry["repositoryPath"])?,
+                    path(&entry["worktreePath"])?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        repositories.sort_by_key(|(_, worktree)| worktree.components().count());
+        if record["projectIsWorktree"] == true {
+            self.task_checkout(&project_root, &project_path)?;
+        } else if !project_path.exists() {
+            let recorded: Vec<PathBuf> =
+                repositories.iter().map(|(root, _)| root.clone()).collect();
+            let tx = self.db.unchecked_transaction()?;
+            let project = record["projectId"].as_str().ok_or("Invalid task folder")?;
+            relink_project(&tx, project, &project_root, &project_path, &recorded)?;
+        }
+        // A package manager may replace an excluded dependency's worktree with its own clone. The
+        // thread resumes without it instead of refusing the clone, unless the project tracks it
+        // by hand.
+        let ignored = ignored_repositories(&project_root);
+        let by_hand = self.tracked_by_hand(record)?;
+        for (repository, worktree) in &repositories {
+            let cloned = worktree.join(".git").is_dir()
+                && ignored.iter().any(|root| repository.starts_with(root))
+                && repository.starts_with(&project_root)
+                && worktree.starts_with(&project_path)
+                && !by_hand.contains(repository);
+            if !cloned {
+                self.task_checkout(repository, worktree)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn tracked_by_hand(&self, record: &Value) -> Result<Vec<PathBuf>> {
+        let folders: String = self.db.query_row(
+            "SELECT coalesce(tracked_folders_json,'[]') FROM projection_projects
+             WHERE project_id=?1",
+            [record["projectId"].as_str()],
+            |row| row.get(0),
+        )?;
+        Ok(serde_json::from_str::<Vec<Value>>(&folders)?
+            .iter()
+            .filter(|folder| folder["discovered"] != true)
+            .filter_map(|folder| folder["path"].as_str())
+            .filter_map(|path| std::path::absolute(path).ok())
+            .collect())
+    }
+
+    fn task_checkout(&self, repository: &Path, worktree: &Path) -> Result<()> {
+        if !worktree.join(".git").exists() {
+            return self.add(repository, worktree);
+        }
+        // Another checkout in its place is not the thread's: resuming there would work on it.
+        let common = |cwd: &Path| {
+            let folder = git_project_value(cwd, &["rev-parse", "--git-common-dir"]).ok()?;
+            fs::canonicalize(cwd.join(folder)).ok()
+        };
+        let linked = worktree.join(".git").is_file()
+            && common(worktree).is_some_and(|ours| Some(ours) == common(repository));
+        if !linked {
+            return Err(format!(
+                "Another repository is in the place of {}.",
+                worktree.display()
+            )
+            .into());
+        }
+        self.finish_submodules(worktree)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn git(cwd: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .current_dir(cwd)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {:?}", output.stderr);
+    }
+
+    struct Fixture {
+        _temp: tempfile::TempDir,
+        dir: PathBuf,
+        repo: PathBuf,
+        tree: PathBuf,
+        db: Connection,
+    }
+
+    /// Thread `t` of project `p`, bound to a worktree on `task` that cleanup has removed.
+    fn fixture(script: Option<&str>) -> Fixture {
+        let temp = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(temp.path()).unwrap();
+        let home = PathBuf::from(home.to_str().unwrap().trim_start_matches(r"\\?\"));
+        let (dir, repo) = (home.join("userdata"), home.join("repo"));
+        let tree = home.join("worktrees").join("repo").join("task");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(tree.parent().unwrap()).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        let path = tree.to_str().unwrap();
+        git(&repo, &["worktree", "add", "-q", "-b", "task", path]);
+        git(&repo, &["worktree", "remove", path]);
+        let db = Connection::open(dir.join("statev2.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE orchestration_v2_projection_threads(thread_id,project_id,payload_json);
+             CREATE TABLE projection_projects(project_id,workspace_root,scripts_json,tracked_folders_json);
+             CREATE TABLE task_folders(root,real_root,project_id,project_root,anchor,project_path,
+                 project_is_worktree,repositories_json);",
+        )
+        .unwrap();
+        let scripts = script.map_or_else(
+            || json!([]),
+            |command| {
+                json!([{"id":"setup","name":"Setup","command":command,"icon":"play",
+                    "runOnWorktreeCreate":true,"async":false}])
+            },
+        );
+        db.execute(
+            "INSERT INTO projection_projects VALUES('p',?1,?2,'[]')",
+            params![repo.to_str(), scripts.to_string()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES('t','p',?1)",
+            [json!({"worktreePath":tree,"branch":"task"}).to_string()],
+        )
+        .unwrap();
+        Fixture {
+            _temp: temp,
+            dir,
+            repo,
+            tree,
+            db,
+        }
+    }
+
+    impl Fixture {
+        fn restore(&self) -> Result<()> {
+            restore(&self.db, &self.dir, "t", &|| true)
+        }
+    }
+
+    #[test]
+    fn a_removed_worktree_comes_back_on_its_branch() {
+        let f = fixture(None);
+        fs::create_dir_all(f.tree.join("node_modules")).unwrap();
+        f.restore().unwrap();
+        assert!(f.tree.join(".git").is_file());
+        let head = git_project_value(&f.tree, &["symbolic-ref", "--short", "HEAD"]).unwrap();
+        assert_eq!(head, "task");
+    }
+
+    #[test]
+    fn a_lost_branch_starts_again_from_the_project() {
+        let f = fixture(None);
+        git(&f.repo, &["branch", "-q", "-D", "task"]);
+        f.restore().unwrap();
+        let base = git_project_value(&f.tree, &["config", "branch.task.t3-project-base"]).unwrap();
+        assert_eq!(base, revision(&f.repo, "HEAD").unwrap());
+    }
+
+    #[test]
+    fn a_failed_setup_script_fails_the_turn_and_runs_again() {
+        let f = fixture(Some("exit 3"));
+        let failure = f.restore().unwrap_err().to_string();
+        assert!(failure.contains("Setup script exited with 3"), "{failure}");
+        assert!(f.restore().is_err());
+        f.db.execute("UPDATE projection_projects SET scripts_json='[]'", [])
+            .unwrap();
+        f.restore().unwrap();
+    }
+
+    #[test]
+    fn a_folder_with_files_or_outside_the_managed_folder_is_left_alone() {
+        let f = fixture(None);
+        fs::create_dir_all(&f.tree).unwrap();
+        fs::write(f.tree.join("mine"), "x").unwrap();
+        f.restore().unwrap();
+        assert!(!f.tree.join(".git").exists() && f.tree.join("mine").is_file());
+        let outside = f.repo.with_file_name("outside");
+        f.db.execute(
+            "UPDATE orchestration_v2_projection_threads SET payload_json=?1",
+            [json!({"worktreePath":outside,"branch":"task"}).to_string()],
+        )
+        .unwrap();
+        f.restore().unwrap();
+        assert!(!outside.exists());
+    }
+
+    #[test]
+    fn a_task_folder_gets_its_missing_checkouts_back() {
+        let f = fixture(None);
+        let root = f.tree.to_str().unwrap();
+        let repositories = json!([{"repositoryPath":f.repo,"worktreePath":f.tree}]);
+        f.db.execute(
+            "INSERT INTO task_folders VALUES(?1,?1,'p',?2,?2,?1,0,?3)",
+            params![root, f.repo.to_str(), repositories.to_string()],
+        )
+        .unwrap();
+        f.restore().unwrap();
+        assert!(f.tree.join(".git").is_file());
+    }
+
+    #[test]
+    fn a_clone_in_a_checkouts_place_is_refused_unless_the_project_ignores_it() {
+        let f = fixture(None);
+        let dependency = f.repo.join("dependency");
+        let checkout = f.tree.join("dependency");
+        fs::create_dir_all(&dependency).unwrap();
+        fs::create_dir_all(&checkout).unwrap();
+        git(&checkout, &["init", "-q"]);
+        let root = f.tree.to_str().unwrap();
+        let repositories = json!([{"repositoryPath":dependency,"worktreePath":checkout}]);
+        f.db.execute(
+            "INSERT INTO task_folders VALUES(?1,?1,'p',?2,?2,?1,0,?3)",
+            params![root, f.repo.to_str(), repositories.to_string()],
+        )
+        .unwrap();
+        let refused = f.restore().unwrap_err().to_string();
+        assert!(refused.contains("Another repository"), "{refused}");
+        fs::write(
+            f.repo.join("t3.json"),
+            r#"{"ignoreRepositories":["dependency"]}"#,
+        )
+        .unwrap();
+        f.restore().unwrap();
+    }
+
+    #[test]
+    fn a_pruned_scratch_folder_comes_back_empty() {
+        let f = fixture(None);
+        let root = f.dir.parent().unwrap().join("scratch");
+        let folder = root.join("t");
+        f.db.execute(
+            "UPDATE projection_projects SET workspace_root=?1",
+            [root.to_str()],
+        )
+        .unwrap();
+        f.db.execute(
+            "UPDATE orchestration_v2_projection_threads SET payload_json=?1",
+            [json!({"worktreePath":folder}).to_string()],
+        )
+        .unwrap();
+        f.restore().unwrap();
+        assert!(folder.is_dir());
+    }
+}

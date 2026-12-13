@@ -75,6 +75,9 @@ async function withServer(native, run, granted = scopes) {
     T3CODE_DEV_AUTH_TOKEN: devCredential,
     RUST_ANYTHING_FALLBACK_LOG: NodePath.join(home, "fallback.log"),
     CI: "1",
+    // A GitHub Enterprise sign-in for one reserved host, so neither server can reach it.
+    GH_HOST: "ghe.invalid",
+    GH_ENTERPRISE_TOKEN: "parity-enterprise-token",
     ...(liveToken ? { GH_TOKEN: liveToken } : {}),
   });
   const argv = ["serve", "--host", "127.0.0.1", "--port", String(port), "--base-dir", home];
@@ -324,6 +327,15 @@ async function scenario(client) {
   await NodeFSP.writeFile(NodePath.join(project, "new.txt"), "a\nb\n");
   await client.call("vcs.refreshStatus", { cwd: project });
   await record("branch totals", () => held(status).local?.branchChanges?.insertions === 4);
+  // A stream that does not fetch gets the totals another stream asked for.
+  const late = client.stream("subscribeVcsStatus", { cwd: project, includeRemote: false });
+  for (const [step, stream] of [
+    ["shared totals", localOnly],
+    ["shared totals on open", late],
+  ]) {
+    await settled(stream, () => held(stream).local?.branchChanges?.insertions === 4, step);
+    answers.push({ step, local: held(stream).local });
+  }
 
   git(project, "config", "branch.feature.t3-merge-base", "feature");
   git(project, "add", "-A");
@@ -345,6 +357,16 @@ async function scenario(client) {
   git(project, "remote", "set-url", "origin", "https://gitlab.invalid:8443/group/project.git");
   await client.call("vcs.refreshStatus", { cwd: project });
   await record("forge remote", () => held(status).local?.sourceControlProvider?.kind === "gitlab");
+
+  // Hosts no URL rule names: one `gh` holds a sign-in for, one nothing knows.
+  for (const host of ["ghe.invalid", "forge.invalid"]) {
+    git(project, "remote", "set-url", "origin", `https://${host}/group/project.git`);
+    await client.call("vcs.refreshStatus", { cwd: project });
+    await record(
+      host,
+      () => held(status).local?.sourceControlProvider?.baseUrl === `https://${host}`,
+    );
+  }
 
   git(project, "checkout", "-q", "--detach");
   await record("detached head", () => held(status).local?.refName === null);

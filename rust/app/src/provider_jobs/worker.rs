@@ -751,6 +751,7 @@ fn execute(
     let cfg = &policy.settings;
     // Waits out a removal of the folder; the turn then counts as live there until it ends.
     let _live = crate::workspace_lease::start(Path::new(&workspace));
+    super::worktree_restore::restore(&db, dir, tid, &|| !stop.load(Ordering::Acquire))?;
     if check_worktree {
         worktree_freshness::ensure_fresh(Path::new(&workspace), branch.as_deref(), attached, stop)?;
     }

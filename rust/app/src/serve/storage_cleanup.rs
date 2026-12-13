@@ -1,14 +1,21 @@
-//! Node's storageCleanup: deleted threads' checkpoint refs, browser artifacts and rotated logs.
-//! The worktree rules are not served yet, so the capability stays unadvertised.
+//! Node's storageCleanup: deleted threads' checkpoint refs, unused worktrees, browser artifacts
+//! and rotated logs. The capability stays unadvertised until the Node differences are closed.
 
 mod checkpoint_refs;
-// Removal is not wired yet.
-#[allow(dead_code)]
+mod leftovers;
+mod orphans;
 mod runtime_guards;
-// Removal is not wired yet.
-#[allow(dead_code)]
+mod task_folder_removal;
 mod worktree_checks;
+mod worktree_owner;
+mod worktree_removal;
+mod worktree_rules;
+mod worktree_shipped;
+mod worktree_sweep;
 
+pub(crate) use worktree_sweep::managed_worktree_roots;
+
+use super::{auth::Authority, git_pr, terminal::Manager};
 use chrono::{SecondsFormat, Utc};
 use serde_json::{Value, json};
 use sha2::Digest;
@@ -16,9 +23,11 @@ use std::{
     collections::HashSet,
     fs, io,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
 };
+
+const REPORT_ENTRY_LIMIT: usize = 200;
 
 static LATEST: Mutex<Value> = Mutex::new(Value::Null);
 // Node runs sweeps one at a time on a single worker.
@@ -33,15 +42,37 @@ fn retention(dir: &Path, key: &str) -> Option<u64> {
     serde_json::from_str::<Value>(&text).ok()?["storageCleanup"][key].as_u64()
 }
 
-/// Sweeps at start, hourly, and when a file rule changes, as Node does.
-pub(super) async fn run(dir: PathBuf) {
-    let mut swept: Option<(Instant, [Option<u64>; 2])> = None;
+/// The settings whose change asks for a sweep.
+fn cleanup_settings(dir: &Path) -> Value {
+    let settings: Value = fs::read_to_string(dir.join("settings.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    json!([
+        settings["storageCleanup"],
+        settings["worktreeCleanup"],
+        settings["projectSettingsOverrides"],
+    ])
+}
+
+/// Sweeps at start, hourly, and when a cleanup rule changes, as Node does.
+pub(super) async fn run(dir: PathBuf, authority: Option<Arc<Authority>>) {
+    let Some(authority) = authority else {
+        return;
+    };
+    let mut swept: Option<(Instant, Value)> = None;
     loop {
-        let rules = ["browserArtifactsAfterDays", "logsAfterDays"].map(|key| retention(&dir, key));
-        if swept.is_none_or(|(at, before)| before != rules || at.elapsed().as_secs() >= 3600) {
+        let rules = cleanup_settings(&dir);
+        if swept
+            .as_ref()
+            .is_none_or(|(at, before)| *before != rules || at.elapsed().as_secs() >= 3600)
+        {
             swept = Some((Instant::now(), rules));
-            let dir = dir.clone();
-            let _ = tokio::task::spawn_blocking(move || sweep(&dir, "automatic")).await;
+            let (dir, authority) = (dir.clone(), authority.clone());
+            let _ = tokio::task::spawn_blocking(move || {
+                sweep(&dir, "automatic", &authority.terminals)
+            })
+            .await;
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
@@ -52,11 +83,29 @@ fn timestamp() -> String {
 }
 
 /// The `server.runStorageCleanup` result for one sweep.
-pub(super) fn sweep(dir: &Path, trigger: &str) -> Value {
+pub(super) fn sweep(dir: &Path, trigger: &str, terminals: &Manager) -> Value {
     let _running = SWEEPING.lock().unwrap_or_else(|e| e.into_inner());
     let started = timestamp();
     checkpoint_refs::clean(dir);
     let mut entries = Vec::new();
+    let failed = |reason: String, path: Value| {
+        json!({"kind":"worktree","outcome":"failed","reason":reason,"path":path,
+            "projectPath":null,"threadId":null,"threadTitle":null,"bytes":null,"files":null})
+    };
+    if let Err(error) = leftovers::retry(dir, &mut entries) {
+        entries.push(failed(
+            format!("Could not read the record of leftover git metadata: {error}"),
+            json!(leftovers::file(dir)),
+        ));
+    }
+    let mut pull_request = |cwd: &Path, branch: &str, default: &str| {
+        git_pr::branch_pull_request(cwd, branch, default)
+    };
+    let now = Utc::now().timestamp_millis();
+    match worktree_sweep::worktrees(dir, terminals, &mut pull_request, now) {
+        Ok(found) => entries.extend(found),
+        Err(error) => entries.push(failed(error.to_string(), Value::Null)),
+    }
     for (kind, folder, key, label, singular) in [
         (
             "browser-artifacts",
@@ -107,11 +156,14 @@ pub(super) fn sweep(dir: &Path, trigger: &str) -> Value {
     entries.sort_by_key(|e| match e["outcome"].as_str() {
         Some("failed") => 0,
         Some("removed") => 1,
+        _ if e["kind"] == "worktree" && e["threadId"].is_null() => 2,
         _ => 3,
     });
+    let omitted = entries.len().saturating_sub(REPORT_ENTRY_LIMIT);
+    entries.truncate(REPORT_ENTRY_LIMIT);
     let report = json!({
         "trigger": trigger, "startedAt": started, "finishedAt": timestamp(),
-        "entries": entries, "counts": counts, "omittedCount": 0, "bytesFreed": freed,
+        "entries": entries, "counts": counts, "omittedCount": omitted, "bytesFreed": freed,
     });
     *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = report.clone();
     report
@@ -325,7 +377,7 @@ mod tests {
             file(&logs, "provider/events.unknown.log", true),
         ];
 
-        let report = sweep(dir.path(), "manual");
+        let report = sweep(dir.path(), "manual", &Manager::new(dir.path()));
 
         for path in removed {
             assert!(!path.exists(), "{}", path.display());
@@ -352,7 +404,7 @@ mod tests {
     fn only_categories_with_a_rule_are_reported() {
         let dir = state(json!({"logsAfterDays": 7}), &[]);
         let artifact = file(&dir.path().join("browser-artifacts"), "old.webm", true);
-        let report = sweep(dir.path(), "automatic");
+        let report = sweep(dir.path(), "automatic", &Manager::new(dir.path()));
         assert!(artifact.exists());
         assert_eq!(
             report["entries"],
@@ -363,7 +415,7 @@ mod tests {
 
         let unruled = state(json!({}), &[]);
         let log = file(&unruled.path().join("logs"), "server.trace.ndjson.1", true);
-        assert_eq!(sweep(unruled.path(), "manual")["entries"], json!([]));
+        assert_eq!(sweep(unruled.path(), "manual", &Manager::new(unruled.path()))["entries"], json!([]));
         assert!(log.exists());
     }
 
@@ -382,7 +434,7 @@ mod tests {
         fs::create_dir(&logs).unwrap();
         symlink(outside.path(), logs.join("linked")).unwrap();
         symlink(&precious, logs.join("linked.log.1")).unwrap();
-        sweep(dir.path(), "manual");
+        sweep(dir.path(), "manual", &Manager::new(dir.path()));
         assert!(precious.exists());
     }
 }

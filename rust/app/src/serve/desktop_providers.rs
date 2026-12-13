@@ -1,5 +1,5 @@
 mod discovery;
-pub(super) use discovery::{SourceControlDiscovery, capture};
+pub(super) use discovery::{SourceControlDiscovery, capture, gitlab_auth_status};
 pub(in crate::serve) use discovery::{host_settings, tanstack_source_enabled};
 
 use super::{keybindings::parse_lenient_json, rpc_config::effective_saved_settings, usage};

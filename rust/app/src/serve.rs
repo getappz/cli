@@ -42,6 +42,7 @@ pub(crate) mod editors;
 mod gc;
 mod git_branch;
 mod git_branch_name;
+mod forge_probe;
 mod git_create_pr;
 mod git_fetch;
 mod git_message;
@@ -84,11 +85,11 @@ pub(crate) use source_control::handle as handle_source_control;
 pub(crate) mod rpc_config;
 pub(crate) use rpc_config::{idle_compaction_mode, save_project_settings};
 pub(crate) mod provider_configuration;
-mod provider_secret_reference;
+pub(crate) mod provider_secret_reference;
 pub(crate) mod scheduled_tasks;
 pub(crate) mod shell;
 mod share;
-mod storage_cleanup;
+pub(crate) mod storage_cleanup;
 mod socket;
 mod terminal;
 mod thread_detail;
@@ -1307,6 +1308,7 @@ async fn run(config: Config) -> Result<()> {
     let session = json!({"authenticated":false,"auth":{"policy":if remote {"remote-reachable"}else{"loopback-browser"},"bootstrapMethods":["one-time-token"],"sessionMethods":["browser-session-cookie","bearer-access-token","dpop-access-token"],"sessionCookieName":cookie,"serverUpdateScope":"environment:maintain"}});
     descriptor["capabilities"]["htmlPreviewTheme"] = true.into();
     descriptor["capabilities"]["usageLimitSources"] = true.into();
+    descriptor["capabilities"]["secretRequestReferences"] = true.into();
     descriptor["capabilities"]["linkThreadStream"] = true.into();
     descriptor["capabilities"]["linkClientPairing"] = true.into();
     descriptor["capabilities"]["linkPairingForLink"] = true.into();
@@ -1474,7 +1476,7 @@ async fn run(config: Config) -> Result<()> {
         () = database_storage::run(dir.clone()), if local_pairing => Ok(()),
         () = terminal::Manager::reap(authority.as_ref()) => Ok(()),
         () = connect_activity::run(&dir, &id) => Ok(()),
-        () = storage_cleanup::run(dir.clone()), if local_pairing => Ok(()),
+        () = storage_cleanup::run(dir.clone(), authority.clone()), if local_pairing => Ok(()),
         () = crate::provider_jobs::pull_request_sync::run(dir.clone()), if local_execution => Ok(()),
         () = async {
             match crate::legacy_history::import_pending_transcripts(&dir).await {

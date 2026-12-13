@@ -54,7 +54,7 @@ mod tests {
             json!({"type":"model","thread":"child","model":"reported","effort":"high","tier":null})
         );
         assert_eq!(children.children.len(), 1);
-        children.lookups.insert(42, ("child".into(), false));
+        children.lookups.insert(42, ("child".into(), false, Instant::now() + Duration::from_secs(5)));
         children
             .response(
                 &mut server,
@@ -124,6 +124,17 @@ mod tests {
         );
         assert!(children.lookups.is_empty());
     }
+
+    #[test]
+    fn finished_child_waits_for_model_only_until_lookup_deadline() {
+        let mut agents = Subagents::default();
+        agents.children.insert("child".into());
+        agents.lookups.insert(1, ("child".into(), false, Instant::now() + Duration::from_secs(5)));
+        assert!(!agents.idle());
+        agents.lookups.get_mut(&1).unwrap().2 = Instant::now();
+        assert!(agents.idle());
+    }
+
 }
 
 fn event(value: Value, emit: &mut impl FnMut(&Event) -> Result<(), String>) -> Result<(), String> {
@@ -363,17 +374,3 @@ impl Subagents {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn finished_child_waits_for_model_only_until_lookup_deadline() {
-        let mut agents = Subagents::default();
-        agents.children.insert("child".into());
-        agents.lookups.insert(1, ("child".into(), false, Instant::now() + Duration::from_secs(5)));
-        assert!(!agents.idle());
-        agents.lookups.get_mut(&1).unwrap().2 = Instant::now();
-        assert!(agents.idle());
-    }
-}

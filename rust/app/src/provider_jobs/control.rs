@@ -670,15 +670,59 @@ fn request_interrupt(
     reason: Option<&str>,
     at: &str,
 ) -> Result<()> {
+    write_signal(tx, thread_id, run_id, "interrupt-request", reason.unwrap_or("Stopped by user"), at)?;
+    // A running turn gets its result from the worker once its provider has stopped.
+    let running: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM native_provider_jobs WHERE run_id=?1 AND state='running')",
+        [run_id],
+        |row| row.get(0),
+    )?;
+    if !running {
+        interrupt_result(tx, run_id, at)?;
+    }
+    Ok(())
+}
+
+/// Node's `run_interrupt_result` item: the transcript's Stop row, which the clients show in place
+/// of the request it pairs with. It ends a stopped run once, carrying the request's reason.
+pub(super) fn interrupt_result(tx: &Transaction, run_id: &str, at: &str) -> Result<()> {
+    let request: Option<(String, String)> = tx
+        .query_row(
+            "SELECT thread_id,json_extract(payload_json,'$.message') FROM orchestration_v2_projection_turn_items
+             WHERE turn_item_id=?1 AND status<>'cancelled'",
+            [signal_item(run_id, "interrupt-request")],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    match request {
+        Some((thread_id, reason)) => write_signal(tx, &thread_id, run_id, "interrupt-result", &reason, at),
+        None => Ok(()),
+    }
+}
+
+/// Node's `IdAllocator.derive.runSignalTurnItem`.
+fn signal_item(run_id: &str, signal: &str) -> String {
     use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
     // `encodeURIComponent`, as Node's `IdAllocator` joins id parts.
     const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
         .remove(b'-').remove(b'_').remove(b'.').remove(b'!').remove(b'~')
         .remove(b'*').remove(b'\'').remove(b'(').remove(b')');
-    let item = format!(
-        "turn-item:run:{}:signal:interrupt-request",
-        utf8_percent_encode(run_id, COMPONENT)
-    );
+    format!("turn-item:run:{}:signal:{signal}", utf8_percent_encode(run_id, COMPONENT))
+}
+
+fn write_signal(
+    tx: &Transaction,
+    thread_id: &str,
+    run_id: &str,
+    signal: &str,
+    message: &str,
+    at: &str,
+) -> Result<()> {
+    let item = signal_item(run_id, signal);
+    let (kind, status, title, parent) = match signal {
+        "interrupt-request" => ("run_interrupt_request", "completed", "Interrupt requested", None),
+        _ => ("run_interrupt_result", "interrupted", "Interrupted", Some(signal_item(run_id, "interrupt-request"))),
+    };
     let (run, turn, ordinal): (String, Option<String>, i64) = tx.query_row(
         "SELECT run.payload_json,
             (SELECT turn.provider_turn_id FROM orchestration_v2_projection_provider_turns AS turn
@@ -694,13 +738,12 @@ fn request_interrupt(
     let node = run["rootNodeId"].as_str().map_or_else(|| format!("node:{run_id}"), str::to_owned);
     let payload = json!({"id":item,"threadId":thread_id,"runId":run_id,"nodeId":node,
         "providerThreadId":run["providerThreadId"],"providerTurnId":turn,"nativeItemRef":null,
-        "parentItemId":null,"ordinal":ordinal,"status":"completed","title":"Interrupt requested",
-        "startedAt":at,"completedAt":at,"updatedAt":at,"type":"run_interrupt_request",
-        "message":reason.unwrap_or("Stopped by user")});
+        "parentItemId":parent,"ordinal":ordinal,"status":status,"title":title,
+        "startedAt":at,"completedAt":at,"updatedAt":at,"type":kind,"message":message});
     let inserted = tx.execute(
         "INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json)
-         VALUES (?1,?2,?3,?4,?5,'run_interrupt_request','completed',?6,?7) ON CONFLICT(turn_item_id) DO NOTHING",
-        params![item, thread_id, run_id, node, ordinal, at, payload.to_string()],
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(turn_item_id) DO NOTHING",
+        params![item, thread_id, run_id, node, ordinal, kind, status, at, payload.to_string()],
     )?;
     if inserted > 0 {
         projection::event(tx, thread_id, Some(run_id), "turn-item.updated", &payload, at)?;

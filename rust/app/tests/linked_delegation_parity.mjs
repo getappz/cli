@@ -166,6 +166,22 @@ async function cases(parent, peer) {
   const { row, runsThere, woken, outcome, delegate, taskId, running, ended, recorded } =
     await linkPeer(parent, peer, there);
 
+  // The linked environment lists its own providers, and a driver there is picked from that list.
+  const listed = bodyOf(
+    await agent.call("orchestrator_capabilities", { environmentId: peer.environmentId }),
+  );
+  seen.capabilities = (listed.providers ?? [])
+    .filter((provider) => provider.driverKind === "codex")
+    .map(({ providerInstanceId, canRunChildTask }) => ({ providerInstanceId, canRunChildTask }));
+  seen.byDriver = outcome(
+    await delegate({
+      task: "Report back [answer]",
+      target: { environmentId: peer.environmentId, driverKind: "codex" },
+      mode: "wait",
+      timeoutMs: 45_000,
+      clientRequestId: "by-driver",
+    }),
+  );
   seen.worktree = outcome(await delegate({ task: "x", isolation: "worktree" }));
   seen.unlinked = outcome(
     await agent.call("delegate_task", { task: "x", target: { environmentId: "elsewhere" } }),
@@ -292,6 +308,7 @@ async function cases(parent, peer) {
     threadId: "parent",
     runId,
     holdQueue: true,
+    reason: "enough",
   });
   seen.stop = stop._tag;
   await recorded(stopped);
@@ -304,14 +321,17 @@ async function cases(parent, peer) {
     delivery: completionDelivery?.state,
     there: runsThere(stopped),
   };
-  // A task with its result keeps it, and its thread there is stopped again.
-  const again = [started, held];
+  // A finished task keeps its result, and the Stop still reaches its thread there.
+  const finished = [started, held];
   await waitFor(
     () =>
-      again.every((id) => row(id).remoteChild.stopCount === 1 && row(id).remoteChild.stoppedThere),
-    () => "Not stopped again: " + JSON.stringify(again.map(row)),
+      finished.every((id) => {
+        const { stopCount, stoppedThere } = row(id).remoteChild;
+        return stopCount === 1 && stoppedThere === true;
+      }),
+    () => "No stop for finished tasks: " + JSON.stringify(finished.map((id) => row(id))),
   );
-  seen.again = again.map((id) => row(id).status);
+  seen.restopped = finished.map((id) => ({ status: row(id).status, result: row(id).result }));
   return seen;
 }
 
@@ -394,11 +414,14 @@ await withServer(peerBinary, { scratch, settings }, async (server) => {
         outcomes.set(name, seen);
         if (selected || process.env.DUMP) console.log("SEEN " + JSON.stringify(seen));
         NodeAssert.equal(seen.waited.summary, "the report");
+        NodeAssert.ok(seen.capabilities.length > 0, "No providers listed for the linked machine");
+        NodeAssert.equal(seen.byDriver.summary, "the report");
         NodeAssert.equal(seen.later.status, "completed");
         NodeAssert.equal(seen.followed.delivery, "started");
         NodeAssert.equal(seen.cancelled.status, "cancelled");
         NodeAssert.equal(seen.stop, "Success");
         NodeAssert.equal(seen.stopped.delivery, "disposed");
+        NodeAssert.equal(seen.stopped.result, "Stopped with its parent: enough");
       }),
     );
     await NodeTest.test(name + " linked delegation across a restart", { timeout: 300_000 }, () =>

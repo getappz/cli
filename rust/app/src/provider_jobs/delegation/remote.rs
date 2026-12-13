@@ -4,10 +4,16 @@
 use super::super::thread_handoff;
 use super::*;
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 
 /// Remote tasks with a follower (`wait:`) or a stopper (`stop:`) running.
 static FOLLOWING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+/// Stops newly owed to finished tasks, with the stop's count, until their commit can be read.
+static OWED: Mutex<Vec<(String, String, u64)>> = Mutex::new(Vec::new());
+/// State directories already searched for stops owed to finished tasks by an earlier process.
+static SEARCHED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
 
 const WAIT_MS: u64 = 20_000;
 const NO_REPLY: &str = "(The thread in the linked environment ended without a reply.)";
@@ -480,16 +486,19 @@ fn record_task(
 /// Starts a follower for each open remote task, and a stopper for each stop still owed there.
 pub(super) fn follow_open(dir: &Path) -> Result<()> {
     let db = open(dir)?;
-    for task in rows(
+    let mut tasks = owed_finished(dir, &db)?;
+    tasks.extend(rows(
         &db,
         "SELECT payload_json FROM orchestration_v2_projection_subagents WHERE rowid IN (
              SELECT rowid FROM orchestration_v2_projection_subagents
-             WHERE origin='app_owned' AND child_thread_id IS NULL)
+             WHERE status IN ('idle','pending','running','waiting','cancelled','interrupted'))
+           AND origin='app_owned' AND child_thread_id IS NULL
            AND json_type(payload_json,'$.remoteChild')='object'
-           AND (status IN ('idle','pending','running','waiting')
+           AND (status NOT IN ('cancelled','interrupted')
              OR json_extract(payload_json,'$.remoteChild.stoppedThere')=0)",
         [],
-    )? {
+    )?);
+    for task in tasks {
         let parent = text_of(&task, "threadId").to_owned();
         let id = text_of(&task, "id").to_owned();
         let stopping = terminal(text_of(&task, "status"));
@@ -521,6 +530,35 @@ pub(super) fn follow_open(dir: &Path) -> Result<()> {
         });
     }
     Ok(())
+}
+
+/// Finished tasks owed a stop, which the scan of unfinished ones leaves out: once those an
+/// earlier process left, then each newly marked one.
+fn owed_finished(dir: &Path, db: &Connection) -> Result<Vec<Value>> {
+    let mut found = Vec::new();
+    if SEARCHED.lock().unwrap().insert(dir.to_owned()) {
+        found = rows(
+            db,
+            "SELECT payload_json FROM orchestration_v2_projection_subagents
+             WHERE origin='app_owned' AND child_thread_id IS NULL AND status IN ('completed','failed')
+               AND json_extract(payload_json,'$.remoteChild.stoppedThere')=0",
+            [],
+        )?;
+    }
+    let mut owed = OWED.lock().unwrap();
+    let mut waiting = Vec::new();
+    for (parent, id, count) in std::mem::take(&mut *owed) {
+        match task_record(db, &parent, &id)? {
+            Some(task) if task["remoteChild"]["stopCount"].as_u64() >= Some(count) => {
+                if task["remoteChild"]["stoppedThere"] == false {
+                    found.push(task);
+                }
+            }
+            _ => waiting.push((parent, id, count)),
+        }
+    }
+    *owed = waiting;
+    Ok(found)
 }
 
 /// The parent's record and the task, while the task is still open.
@@ -776,10 +814,7 @@ fn stop_owed(dir: &Path, parent: &str, id: &str) -> Result<bool> {
     let remote = &task["remoteChild"];
     // Each Stop here is its own request there, or the other side takes it for a resend. Named
     // for its run too: a follow-up task shares the thread there and counts its own stops.
-    let count = match remote["stopCount"].as_u64() {
-        Some(count) => format!("stop-{count}"),
-        None => "stop".into(),
-    };
+    let count = remote["stopCount"].as_u64().map_or_else(|| "stop".into(), |n| format!("stop-{n}"));
     let key = match remote["runId"].as_str() {
         Some(run) => format!("{count}:{run}"),
         None => count,
@@ -936,25 +971,43 @@ pub(super) fn end_here(
     end_task(tx, task, status, result, false, at)
 }
 
-/// A Stop on `thread` also stops its tasks in linked environments. One with its result keeps it,
-/// but its thread there may run follow-up work, so it is owed another stop.
-pub(in crate::provider_jobs) fn stop_all(tx: &Transaction, thread: &str, at: &str) -> Result<()> {
+/// A Stop on `thread` also stops the tasks it has running in linked environments. A finished
+/// task keeps its result, but its thread there may run follow-up work, so it is owed a stop too.
+pub(in crate::provider_jobs) fn stop_all(
+    tx: &Transaction,
+    thread: &str,
+    reason: Option<&str>,
+    at: &str,
+) -> Result<()> {
+    let result = match reason {
+        Some(reason) => format!("Stopped with its parent: {reason}"),
+        None => "Stopped with its parent.".to_owned(),
+    };
     for mut task in rows(
         tx,
         "SELECT payload_json FROM orchestration_v2_projection_subagents WHERE thread_id=?1
          AND origin='app_owned' AND child_thread_id IS NULL
+         AND status NOT IN ('idle','pending','running','waiting')
          AND json_type(payload_json,'$.remoteChild')='object'",
         [thread],
     )? {
-        if !terminal(text_of(&task, "status")) {
-            end_here(tx, &mut task, "interrupted", "Stopped with its parent.", at)?;
-            continue;
-        }
         let count = task["remoteChild"]["stopCount"].as_u64().unwrap_or(0) + 1;
         task["remoteChild"]["stopCount"] = count.into();
         task["remoteChild"]["stoppedThere"] = false.into();
         task["updatedAt"] = at.into();
         save_task(tx, &task, at)?;
+        let id = text_of(&task, "id").to_owned();
+        OWED.lock().unwrap().push((thread.to_owned(), id, count));
+    }
+    for mut task in rows(
+        tx,
+        "SELECT payload_json FROM orchestration_v2_projection_subagents WHERE thread_id=?1
+         AND origin='app_owned' AND child_thread_id IS NULL
+         AND status IN ('idle','pending','running','waiting')
+         AND json_type(payload_json,'$.remoteChild')='object'",
+        [thread],
+    )? {
+        end_here(tx, &mut task, "interrupted", &result, at)?;
     }
     Ok(())
 }

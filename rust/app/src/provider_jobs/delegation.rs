@@ -1422,6 +1422,7 @@ fn stop_child(
     tx: &Transaction,
     child: &str,
     depth: u8,
+    reason: &str,
     at: &str,
     touched: &mut Vec<String>,
 ) -> Result<()> {
@@ -1434,10 +1435,11 @@ fn stop_child(
             projection::status(tx, &run, "cancelled", at)?;
         } else {
             control::interrupt_run(tx, child, &run, at)?;
+            control::request_interrupt(tx, child, &run, Some(reason), at)?;
         }
     }
     touched.push(child.to_owned());
-    remote::stop_all(tx, child, at)?;
+    remote::stop_all(tx, child, Some(reason), at)?;
     for mut task in rows(tx, "SELECT payload_json FROM orchestration_v2_projection_subagents WHERE thread_id=?1
         AND origin='app_owned' AND child_thread_id IS NOT NULL AND status IN ('idle','pending','running','waiting')", [child])?
     {
@@ -1445,7 +1447,7 @@ fn stop_child(
         task["cancelledRunId"] = latest_run(tx, &grandchild)?.into();
         delivery_state(tx, &mut task, "disposed", at)?;
         if depth < 16 {
-            stop_child(tx, &grandchild, depth + 1, at, touched)?;
+            stop_child(tx, &grandchild, depth + 1, reason, at, touched)?;
         }
     }
     Ok(())
@@ -1500,8 +1502,9 @@ pub(crate) fn task_cancel(dir: &Path, principal: &McpPrincipal, args: &Value) ->
     let mut touched = vec![thread.to_owned()];
     if !done {
         task["cancelledRunId"] = latest_run(&tx, &child).map_err(broken)?.into();
-        task["cancelReason"] = control::agent_stop_reason(args["reason"].as_str()).into();
-        stop_child(&tx, &child, 0, &at, &mut touched).map_err(broken)?;
+        let reason = control::agent_stop_reason(args["reason"].as_str());
+        stop_child(&tx, &child, 0, &reason, &at, &mut touched).map_err(broken)?;
+        task["cancelReason"] = reason.into();
     }
     if task["completionDelivery"]["state"] != "disposed" {
         withdraw(&tx, &mut task, "disposed", &at).map_err(broken)?;

@@ -1024,7 +1024,7 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
             preview_thread_id: None,
             delivery_scope: None,
             preview: None,
-            skill_state_dir: None,
+            skill_state_dir: None, user_mcp_servers: Vec::new(),
             antigravity: None,
             instance: Some("fake".into()),
         };

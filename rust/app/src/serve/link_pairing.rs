@@ -114,20 +114,26 @@ pub(super) fn issue(
 }
 
 pub(super) async fn handle(authority: Arc<Authority>, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    // Node's API routes read up to 1 MiB and answer an empty 413 past it.
+    let Ok(body) = axum::body::to_bytes(body, 1024 * 1024).await else {
+        return (StatusCode::PAYLOAD_TOO_LARGE, [(header::CACHE_CONTROL, "no-store")]).into_response();
+    };
+    // As Node's HttpApi, which decodes the payload before the handler sees the request: an empty 400.
+    let Some((scopes, client_label, link)) = decode(&body) else {
+        return (StatusCode::BAD_REQUEST, [(header::CACHE_CONTROL, "no-store")]).into_response();
+    };
     // A browser never holds a link's token; refuse one before reading credentials, as `/mcp` does.
-    if request.headers().contains_key(header::ORIGIN) {
+    if parts.headers.contains_key(header::ORIGIN) {
         return forbidden("This route does not accept browser requests.");
     }
-    let token = request
-        .headers()
+    let token = parts
+        .headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.split_once(' '))
         .filter(|(scheme, token)| scheme.eq_ignore_ascii_case("Bearer") && !token.trim().is_empty())
         .map(|(_, token)| token.trim().to_owned());
-    let Ok(body) = axum::body::to_bytes(request.into_body(), 64 * 1024).await else {
-        return answer(StatusCode::BAD_REQUEST, "HttpApiDecodeError", "The request could not be read.");
-    };
     tokio::task::spawn_blocking(move || {
         let unauthorized = || {
             answer(StatusCode::UNAUTHORIZED, "EnvironmentHttpUnauthorizedError", "Only a linked environment's session is accepted here.")
@@ -147,9 +153,6 @@ pub(super) async fn handle(authority: Arc<Authority>, request: Request) -> Respo
                 );
             }
             _ => return unauthorized(),
-        };
-        let Some((scopes, client_label, link)) = decode(&body) else {
-            return answer(StatusCode::BAD_REQUEST, "HttpApiDecodeError", "The request is not a client pairing request.");
         };
         match issue(&authority, &caller, &scopes, &client_label, link.as_deref()) {
             Ok(issued) => ([(header::CACHE_CONTROL, "no-store")], Json(issued)).into_response(),

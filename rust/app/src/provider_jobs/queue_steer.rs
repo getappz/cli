@@ -74,6 +74,8 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
         run_next(&tx, thread_id, queued_run_id, &at)?;
         if *live {
             control::interrupt_run(&tx, thread_id, target_run_id, &at)?;
+            let reason = "Skipped compaction to send a queued message";
+            control::request_interrupt(&tx, thread_id, target_run_id, Some(reason), &at)?;
         }
         return control::commit(tx, thread_id, &key, input);
     }

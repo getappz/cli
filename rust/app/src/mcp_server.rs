@@ -66,6 +66,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("t3_thread_update", "Rename a thread (`action:'rename'` with `title`) or regenerate its title. Omit `threadId` for this thread. Workspace and branch cannot change here."),
     ("create_threads", "Create new top-level threads in this checkout. Not delegation. One thread or its own worktree: `t3_thread_launch`. Project, branch, and worktree inherit."),
     ("request_secret", "Ask for secrets in a private card, one value per single-line input; never combine values in one. Open it, don't offer it. Returns one-use `secretRef`, or `delivery: \"file\"` a file read only in its command, e.g. `adb pair <ip:port> \"$(cat <file>)\"`. Asked how: call now. Sign-in link: `url`. Pasted secret for child/script: `value`. Never from an old thread."),
+    ("orchestrator_capabilities", "List providers, models, options, and runtime modes for `delegate_task`. Short list. `search` finds others. Any catalog model works."),
     ("delegate_task", "Start one child agent with only `task`. No parent history. Separate checkout or PR per child: `isolation:'worktree'`. Keep `taskId` for `task_status` and `task_cancel`. No secrets in `task`."),
     ("task_status", "Read one delegated task you started. Do not call it on a running task before its completion wakes you. `workState`: working, waiting_for_children, result_available. A finished turn with live child work is not done. `summary`: final result. Reading it marks it delivered."),
     ("task_cancel", "Stop one delegated task by `taskId`. Stops its running and queued turns, its delegates, and its PR watches, including later runs in its child thread. A finished task keeps its result."),
@@ -467,6 +468,10 @@ fn tool_schema(name: &str) -> Value {
             props["clientRequestId"] = json!({"type":"string","maxLength":256,"description":"Retry key."});
             required.extend(["label", "reason"]);
         }
+        "orchestrator_capabilities" => {
+            props = json!({"environmentId":string,"search":{"type":"string","minLength":1,"maxLength":200,
+                "description":"Match model ids and labels. Replaces the short list."}});
+        }
         "task_status" | "task_cancel" => {
             props["taskId"] = string.clone();
             required.push("taskId");
@@ -677,6 +682,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                         | "t3_thread_import"
                         | "t3_thread_handoff"
                         | "delegate_task"
+                        | "orchestrator_capabilities"
                         | "request_secret"
                         | "task_status"
                         | "task_cancel"
@@ -764,6 +770,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                         .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
                 }
                 let delegation = match tool.as_str() {
+                    "orchestrator_capabilities" => Some(crate::provider_jobs::orchestrator_capabilities(&dir, &principal, &args)),
                     "delegate_task" => Some(crate::provider_jobs::delegate_task(&dir, &principal, &args)),
                     "task_status" => Some(crate::provider_jobs::task_status(&dir, &principal, &args)),
                     "task_cancel" => Some(crate::provider_jobs::task_cancel(&dir, &principal, &args)),

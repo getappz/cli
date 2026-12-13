@@ -86,8 +86,9 @@ pub(super) async fn update(
             .into_iter()
             .map(|(id, thread, item)| {
                 let found = allowed.then(|| {
-                    thread_detail::turn_item(authority.dir(), &thread, &item)
+                    thread_detail::stored_item(authority.dir(), &thread, &item)
                         .ok()
+                        .flatten()
                         .as_ref()
                         .and_then(frame)
                 });

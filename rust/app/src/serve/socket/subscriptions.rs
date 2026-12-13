@@ -352,7 +352,7 @@ impl Subscriptions {
         if !worktree_setup::update(&mut self.setups, authority, sid, socket).await {
             return false;
         }
-        if !dirty_only && !command_output::update(&mut self.outputs, authority, sid, socket).await {
+        if !command_output::update(&mut self.outputs, authority, sid, socket).await {
             return false;
         }
         if self.active.is_empty() {

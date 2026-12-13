@@ -786,7 +786,7 @@ impl Transcript {
             && !model.is_empty()
             && model != "<synthetic>"
         {
-            emit(&Event::Model(crate::provider_jobs::claude_reported_slug(model)))?;
+            emit(&Event::Model(model.to_owned()))?;
         }
         if claude_root && matches!(kind, "assistant" | "user") {
             for item in self.claude_calls.record(&row) {
@@ -1304,7 +1304,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_reports_the_root_reply_model_as_its_catalog_slug() {
+    fn claude_reports_the_root_reply_model() {
         let session = "8d0dafab-45d3-45eb-abef-41b9e55d5ff9";
         let mut state = Transcript {
             session: Some(session.into()),
@@ -1338,7 +1338,7 @@ mod tests {
                 })
                 .unwrap();
         }
-        assert_eq!(models, ["claude-opus-4-6", "someones-model"]);
+        assert_eq!(models, ["claude-opus-4-6-20260205", "someones-model"]);
     }
 
     #[test]

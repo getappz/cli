@@ -8,7 +8,7 @@ use std::{
     fs,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Child, Command, Output, Stdio},
     thread,
     time::{Duration, Instant},
@@ -431,11 +431,15 @@ fn pair_says_why_it_cannot_use_tailscale() {
 fn a_policy_without_remote_clients_refuses_tailscale() {
     let machine = Machine::new("box.tail.invalid");
     let policy = machine.forbid_remote();
-    let refusal = "Acme's policy does not allow remote clients, so Tailscale Serve cannot be turned on.";
+    let refusal =
+        "Acme's policy does not allow remote clients, so Tailscale Serve cannot be turned on.";
     let mut command = machine.command();
     command.env("T3CODE_DEV_MANAGED_POLICY_PATH", &policy);
     let paired = machine.run(&mut command, &["pair", "--tailscale"]);
-    assert!(!paired.status.success() && stderr(&paired).contains(refusal), "{paired:?}");
+    assert!(
+        !paired.status.success() && stderr(&paired).contains(refusal),
+        "{paired:?}"
+    );
     let mut server = machine.server(free_port(), |command| {
         command
             .arg("--tailscale-serve")
@@ -500,12 +504,19 @@ fn route_closing_matches_the_original_case_by_case() {
         for (command, replies) in case["replies"].as_object().unwrap() {
             let command = command.replace(' ', "-");
             let reply = &replies[0];
-            let file = if command == "status" { "status.json" } else { "serve.json" };
+            let file = if command == "status" {
+                "status.json"
+            } else {
+                "serve.json"
+            };
             if reply["missing"] == true {
                 let cli = format!("tailscale{}", std::env::consts::EXE_SUFFIX);
                 fs::remove_file(machine.bin().join(cli)).unwrap();
             } else if reply["code"].is_number() {
-                machine.write(&format!("fail-{command}"), reply["stderr"].as_str().unwrap());
+                machine.write(
+                    &format!("fail-{command}"),
+                    reply["stderr"].as_str().unwrap(),
+                );
             } else {
                 machine.write(file, &here(reply["stdout"].as_str().unwrap()));
             }
@@ -523,14 +534,23 @@ fn route_closing_matches_the_original_case_by_case() {
         });
         match case["error"].as_str() {
             Some(error) => {
-                assert_eq!(server.exit().code(), Some(77), "{name}: {}", machine.output());
+                assert_eq!(
+                    server.exit().code(),
+                    Some(77),
+                    "{name}: {}",
+                    machine.output()
+                );
                 assert!(
                     machine.output().contains(&here(error)),
                     "{name}: {}",
                     machine.output()
                 );
             }
-            None => assert!(server.ready().stop().success(), "{name}: {}", machine.output()),
+            None => assert!(
+                server.ready().stop().success(),
+                "{name}: {}",
+                machine.output()
+            ),
         }
         // A CLI that is not there records nothing.
         let ran = if name == "no cli" {
@@ -574,10 +594,15 @@ fn a_browser_on_the_tailnet_name_can_pair_and_its_address_is_recorded() {
     ] {
         assert_ne!(exchange(host, origin).0, 200, "{host} from {origin}");
     }
-    let (status, head, state) =
-        exchange("box.tail0000.ts.net:8443", "https://box.tail0000.ts.net:8443");
+    let (status, head, state) = exchange(
+        "box.tail0000.ts.net:8443",
+        "https://box.tail0000.ts.net:8443",
+    );
     assert_eq!(status, 200, "{head} {state}");
-    let listed = machine.run(&mut machine.command(), &["auth", "session", "list", "--json"]);
+    let listed = machine.run(
+        &mut machine.command(),
+        &["auth", "session", "list", "--json"],
+    );
     let listed = String::from_utf8_lossy(&listed.stdout);
     assert!(listed.contains("100.64.0.9"), "{listed}");
 }

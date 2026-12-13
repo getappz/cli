@@ -73,7 +73,9 @@ impl Published {
         let port = self.serve_port;
         let ours = super::routes_to(self.host(), self.local_port)
             .and_then(|routes| {
-                let name = super::status()?.magic_dns_name.map(|name| name.to_lowercase());
+                let name = super::status()?
+                    .magic_dns_name
+                    .map(|name| name.to_lowercase());
                 Ok(routes.into_iter().find(|route| {
                     route.serve_port == u64::from(port)
                         && route.mount.as_deref() == Some("/")

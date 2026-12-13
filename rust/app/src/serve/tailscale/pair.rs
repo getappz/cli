@@ -42,13 +42,14 @@ pub(crate) fn local_target(runtime: &Value) -> Result<(u16, Option<String>), Ref
         .and_then(|port| u16::try_from(port).ok())
         .unwrap_or_default();
     if let Some(dev) = runtime["devUrl"].as_str() {
-        let url = url::Url::parse(dev).ok().filter(|url| url.scheme() == "http");
+        let url = url::Url::parse(dev)
+            .ok()
+            .filter(|url| url.scheme() == "http");
         let Some(url) = url else {
             return Err(Refusal::NotProxiable(dev.to_owned()));
         };
         let host = url.host_str().unwrap_or_default();
-        let loopback =
-            matches!(host, "" | "localhost" | "127.0.0.1") || host.starts_with("127.");
+        let loopback = matches!(host, "" | "localhost" | "127.0.0.1") || host.starts_with("127.");
         return Ok((
             url.port_or_known_default().unwrap_or(80),
             (!loopback).then(|| host.to_owned()),

@@ -6,7 +6,10 @@ use serde_json::{Value, json};
 fn fixture(name: &str) -> Value {
     static FIXTURES: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
     FIXTURES.get_or_init(|| {
-        serde_json::from_str(include_str!("../../../tests/fixtures/tailscale_parity.json")).unwrap()
+        serde_json::from_str(include_str!(
+            "../../../tests/fixtures/tailscale_parity.json"
+        ))
+        .unwrap()
     })[name]
         .clone()
 }
@@ -57,7 +60,10 @@ fn status_matches_the_original() {
 fn exit_node_and_ssh_prefs_match_the_original() {
     for case in fixtures("exitNode") {
         let got = or_parse_error(parse_exit_node(text(&case["input"])), |node| {
-            node.map_or(Value::Null, |node| json!({"name": node.name, "online": node.online}))
+            node.map_or(
+                Value::Null,
+                |node| json!({"name": node.name, "online": node.online}),
+            )
         });
         assert_eq!(got, case["output"], "{}", case["input"]);
     }
@@ -71,11 +77,17 @@ fn exit_node_and_ssh_prefs_match_the_original() {
 fn addresses_and_urls_match_the_original() {
     for case in fixtures("ipv4") {
         let input = text(&case["input"]);
-        assert_eq!(Value::from(is_tailscale_ipv4(input)), case["output"], "{input:?}");
+        assert_eq!(
+            Value::from(is_tailscale_ipv4(input)),
+            case["output"],
+            "{input:?}"
+        );
     }
     for case in fixtures("baseUrl") {
         let input = &case["input"];
-        let port = input["servePort"].as_u64().map_or(DEFAULT_SERVE_PORT, |port| port as u16);
+        let port = input["servePort"]
+            .as_u64()
+            .map_or(DEFAULT_SERVE_PORT, |port| port as u16);
         assert_eq!(
             https_base_url(text(&input["magicDnsName"]), port).unwrap(),
             text(&case["output"])
@@ -92,7 +104,11 @@ fn serve_routes_match_the_original() {
             case["port"].as_u64().unwrap() as u16,
         )
         .map_or(Value::Null, |routes| routes.iter().map(route).collect());
-        assert_eq!(got, case["routes"], "{} from {}", case["status"], case["host"]);
+        assert_eq!(
+            got, case["routes"],
+            "{} from {}",
+            case["status"], case["host"]
+        );
     }
 }
 
@@ -155,7 +171,10 @@ fn pair_targets_and_refusals_match_the_original() {
         ("operatorRequired", Refusal::OperatorRequired),
         ("targetRefused", Refusal::TargetRefused("100.64.0.1".into())),
         ("portOccupied", Refusal::PortOccupied(8443)),
-        ("notProxiable", Refusal::NotProxiable("https://dev.test/".into())),
+        (
+            "notProxiable",
+            Refusal::NotProxiable("https://dev.test/".into()),
+        ),
     ] {
         assert_eq!(refusal.to_string(), text(&messages[name]), "{name}");
     }
@@ -187,5 +206,8 @@ fn diagnostics_and_messages_match_the_original() {
         command: "serve",
         limit: std::time::Duration::from_secs(10),
     };
-    assert_eq!(timeout.to_string(), "tailscale serve timed out after 10000ms.");
+    assert_eq!(
+        timeout.to_string(),
+        "tailscale serve timed out after 10000ms."
+    );
 }

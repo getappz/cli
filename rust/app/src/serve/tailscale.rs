@@ -504,15 +504,16 @@ fn run(command: &'static str, args: &[&str], limit: Duration) -> Result<String> 
     let spawn = |missing| Error::Spawn { command, missing };
     let mut process = Command::new(program().ok_or_else(|| spawn(true))?);
     process.arg(command).args(args);
-    let output = super::desktop_providers::capture(&mut process, limit, MAX_OUTPUT).map_err(
-        |error| match error.kind() {
-            io::ErrorKind::TimedOut => Error::Timeout { command, limit },
-            kind => spawn(matches!(
-                kind,
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            )),
-        },
-    )?;
+    let output =
+        super::desktop_providers::capture(&mut process, limit, MAX_OUTPUT).map_err(|error| {
+            match error.kind() {
+                io::ErrorKind::TimedOut => Error::Timeout { command, limit },
+                kind => spawn(matches!(
+                    kind,
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                )),
+            }
+        })?;
     if !output.ok {
         return Err(Error::Exit {
             command,
@@ -567,9 +568,8 @@ pub(crate) fn routes_to(host: &str, port: u16) -> Result<Vec<Route>> {
 /// Whether something accepts connections at `host:port`.
 pub(crate) fn has_listener(host: &str, port: u16) -> bool {
     (host, port).to_socket_addrs().is_ok_and(|mut addresses| {
-        addresses.any(|address| {
-            TcpStream::connect_timeout(&address, Duration::from_millis(250)).is_ok()
-        })
+        addresses
+            .any(|address| TcpStream::connect_timeout(&address, Duration::from_millis(250)).is_ok())
     })
 }
 

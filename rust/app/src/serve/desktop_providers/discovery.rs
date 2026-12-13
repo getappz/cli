@@ -218,6 +218,16 @@ fn run(spec: &Probe, args: &[&str], settings: &Value) -> io::Result<Output> {
     capture(&mut cmd, limit, 8000)
 }
 
+/// What `glab auth status` says about one host, both output streams together.
+pub(in crate::serve) fn gitlab_auth_status(host: &str) -> io::Result<String> {
+    let glab = PROVIDERS
+        .iter()
+        .find(|spec| spec.exe == "glab")
+        .ok_or(io::ErrorKind::NotFound)?;
+    let args = ["auth", "status", "--hostname", host];
+    run(glab, &args, &Value::Null).map(|output| format!("{}\n{}", output.out, output.err))
+}
+
 fn executable(path: &Path) -> bool {
     let Ok(metadata) = path.metadata() else {
         return false;
@@ -520,6 +530,9 @@ impl SourceControlDiscovery {
             return previous.value.clone();
         }
         let value = discover_source_control(hosts);
+        if snapshot.as_ref().is_some_and(|previous| previous.value != value) {
+            crate::serve::forge_probe::forget();
+        }
         *snapshot = Some(DiscoverySnapshot {
             checked_at: Instant::now(),
             settings_digest,

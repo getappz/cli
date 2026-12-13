@@ -42,6 +42,7 @@ pub(crate) mod editors;
 mod gc;
 mod git_branch;
 mod git_branch_name;
+mod forge_probe;
 mod git_fetch;
 mod git_message;
 mod git_pr;

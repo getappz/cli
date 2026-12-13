@@ -8,13 +8,47 @@ use super::super::{
 };
 use crate::serve::git_vcs;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        LazyLock, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::SystemTime,
 };
 
 static CHANGES: AtomicU64 = AtomicU64::new(0);
+
+/// The folders whose change totals a full status stream is showing, on any connection.
+static TOTALS: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Default::default);
+
+struct Demand(PathBuf);
+
+impl Demand {
+    fn new(folder: PathBuf) -> Self {
+        if let Ok(mut totals) = TOTALS.lock() {
+            *totals.entry(folder.clone()).or_default() += 1;
+        }
+        Self(folder)
+    }
+}
+
+impl Drop for Demand {
+    fn drop(&mut self) {
+        if let Ok(mut totals) = TOTALS.lock()
+            && let Some(count) = totals.get_mut(&self.0)
+        {
+            *count -= 1;
+            if *count == 0 {
+                totals.remove(&self.0);
+            }
+        }
+    }
+}
+
+fn totals_wanted(folder: &Path) -> bool {
+    TOTALS.lock().is_ok_and(|totals| totals.contains_key(folder))
+}
 
 /// A call that may have changed a repository's status has finished.
 pub(crate) fn changed() {
@@ -26,6 +60,8 @@ struct Stamp {
     changes: u64,
     settled: u64,
     polls: u64,
+    /// Another stream asked for this folder's totals.
+    totals: bool,
     files: [Option<(SystemTime, u64)>; 4],
 }
 
@@ -36,6 +72,7 @@ impl Stamp {
             changes: CHANGES.load(Ordering::Relaxed),
             settled: crate::provider_jobs::settled_epoch(),
             polls: 0,
+            totals: false,
             files: ["HEAD", "index", "FETCH_HEAD", "logs/HEAD"].map(|name| {
                 let meta = std::fs::metadata(git.as_ref()?.join(name)).ok()?;
                 Some((meta.modified().ok()?, meta.len()))
@@ -95,10 +132,11 @@ fn read_branch(cwd: &Path) -> Value {
     json!({"refName":name,"isRepo":true})
 }
 
-/// Splits one status read into the stream's local and remote halves.
-fn read_status(cwd: &Path, with_changes: bool) -> Result<(Value, Value), Value> {
+/// Splits one status read into the stream's local and remote halves. A `full`
+/// read also looks up the pull request.
+fn read_status(cwd: &Path, full: bool, with_changes: bool) -> Result<(Value, Value), Value> {
     let mut local = git_vcs::vcs_refresh_status(cwd, with_changes)?;
-    if with_changes {
+    if full {
         let default = git_vcs::default_branch(cwd);
         crate::serve::git_pr::apply(cwd, &mut local, default, false);
     }
@@ -128,6 +166,10 @@ pub(super) struct Watch {
     cwd: PathBuf,
     /// `None` for the branch-only stream.
     include_remote: Option<bool>,
+    /// Held while a full status stream is open.
+    _demand: Option<Demand>,
+    /// The canonical `cwd`, to find other streams' demand by.
+    folder: PathBuf,
     seen: Option<Stamp>,
     /// `Err(None)` is a session that may no longer read.
     reading: Option<tokio::task::JoinHandle<Result<(Value, Value), Option<Value>>>>,
@@ -149,8 +191,12 @@ impl Watch {
             }),
             _ => return None,
         };
+        let cwd = PathBuf::from(cwd);
+        let folder = std::fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
         Some(Self {
-            cwd: cwd.into(),
+            _demand: (include_remote == Some(true)).then(|| Demand::new(folder.clone())),
+            folder,
+            cwd,
             include_remote,
             seen: None,
             reading: None,
@@ -245,9 +291,15 @@ pub(super) async fn update(
             if let Some(common) = &polled {
                 stamp.polls = crate::serve::git_fetch::polls(common);
             }
-            if watch.seen.as_ref() == Some(&stamp) {
-                continue;
+            stamp.totals = watch.include_remote == Some(false) && totals_wanted(&watch.folder);
+            // Arriving demand reads again; departing demand waits for the next change, as in Node.
+            if let Some(seen) = &mut watch.seen {
+                seen.totals &= stamp.totals;
+                if *seen == stamp {
+                    continue;
+                }
             }
+            let totals = stamp.totals;
             watch.seen = Some(stamp);
             let (authority, sid) = (authority.clone(), sid.to_owned());
             let (cwd, include_remote) = (watch.cwd.clone(), watch.include_remote);
@@ -258,9 +310,11 @@ pub(super) async fn update(
                 }
                 match include_remote {
                     None => Ok((read_branch(&cwd), Value::Null)),
-                    // Like Node, only a full subscriber gets the branch's change totals.
+                    // Like Node, once one stream of a folder is full, every status stream
+                    // of it gets the branch's change totals.
                     Some(full) => {
-                        let (local, mut remote) = read_status(&cwd, full).map_err(Some)?;
+                        let (local, mut remote) =
+                            read_status(&cwd, full, full || totals).map_err(Some)?;
                         if full
                             && remote.is_object()
                             && let Some(common) = common_dir(&cwd)

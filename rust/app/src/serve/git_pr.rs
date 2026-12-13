@@ -227,7 +227,8 @@ fn api_host(url: &str) -> Option<String> {
             return Some("github.com".to_owned());
         }
     }
-    (crate::forge_urls::provider_info(url)?["kind"] == "github").then_some(host)
+    // The status read before this has asked `gh` about an unknown host.
+    (super::forge_probe::known(url)?["kind"] == "github").then_some(host)
 }
 
 #[derive(Clone, PartialEq, Debug)]

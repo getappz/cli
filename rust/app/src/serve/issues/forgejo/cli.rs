@@ -100,7 +100,8 @@ fn match_login(logins: &[Login], remote: &Remote, host_only: bool) -> Option<Log
                 if let Some(hostname) = &remote.ssh_hostname {
                     let alias = login.ssh_host.as_deref().map(str::to_ascii_lowercase);
                     return alias.is_some_and(|a| a == remote.host || a == *hostname)
-                        || url.host.split(':').next() == Some(hostname);
+                        || Url::parse(&login.url)
+                            .is_ok_and(|login| login.host_str() == Some(hostname.as_str()));
                 }
                 url.host == remote.host
                     && ((host_only && remote.path.is_empty())

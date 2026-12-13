@@ -17,6 +17,7 @@ const READ_BUFFER_BYTES: usize = 256 * 1024;
 const STREAMING_RPC_METHODS: &[&str] = &[
     "orchestration.subscribeShell",
     "orchestration.subscribeThread",
+    "orchestration.subscribeCommandOutput",
     "orchestration.subscribeProjectRuns",
     "subscribeServerConfig",
     "subscribeServerLifecycle",

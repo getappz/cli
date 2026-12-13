@@ -142,37 +142,58 @@ fn token(dir: &Path, host: &str) -> Result<String, Failure> {
     Ok(found)
 }
 
-/// A read of `/api{path}` on `origin`, following redirects only within that API, so the token
-/// never leaves it.
-fn get(origin: &str, token: &str, path: &str) -> Result<String, Failure> {
-    let unreachable = || refused("Could not reach GitCafe.");
+/// A bearer request for `{origin}{prefix}{path}`, following redirects only within that API, so
+/// the token never leaves it. `None` when the server could not be reached.
+pub(super) fn exchange(
+    origin: &str,
+    prefix: &str,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Option<ureq::Response> {
     let agent = ureq::AgentBuilder::new()
         .redirects(0)
         .timeout(TIMEOUT)
         .build();
-    let mut url = Url::parse(&format!("{origin}/api{path}")).map_err(|_| unreachable())?;
+    let mut url = Url::parse(&format!("{origin}{prefix}{path}")).ok()?;
     let send = |url: &Url| {
-        agent
-            .request_url("GET", url)
+        let request = agent
+            .request_url(method, url)
             .set("Authorization", &format!("Bearer {token}"))
             .set("Accept", "application/json")
-            .set("User-Agent", "t3code")
-            .call()
-            .or_else(|error| match error {
-                ureq::Error::Status(_, response) => Ok(response),
-                ureq::Error::Transport(_) => Err(unreachable()),
-            })
+            .set("User-Agent", "t3code");
+        match body {
+            Some(body) => request
+                .set("Content-Type", "application/json")
+                .send_string(body),
+            None => request.call(),
+        }
+        .map_or_else(
+            |error| match error {
+                ureq::Error::Status(_, response) => Some(response),
+                ureq::Error::Transport(_) => None,
+            },
+            Some,
+        )
     };
     let mut response = send(&url)?;
+    let below = format!("{prefix}/");
     for _ in 0..3 {
-        let next = matches!(response.status(), 301 | 302 | 303 | 307 | 308)
+        // Only 307 and 308 keep the method and body; the others safely repeat only a read.
+        let follows = match response.status() {
+            307 | 308 => true,
+            301..=303 => method == "GET",
+            _ => false,
+        };
+        let next = follows
             .then(|| url.join(response.header("location")?).ok())
             .flatten()
             .filter(|next| {
                 next.origin() == url.origin()
                     && next.username().is_empty()
                     && next.password().is_none()
-                    && next.path().starts_with("/api/")
+                    && next.path().starts_with(&below)
             });
         let Some(next) = next else {
             break;
@@ -180,6 +201,21 @@ fn get(origin: &str, token: &str, path: &str) -> Result<String, Failure> {
         url = next;
         response = send(&url)?;
     }
+    Some(response)
+}
+
+/// A problem response's own words on one line, bounded.
+pub(super) fn problem_text(said: Option<&str>) -> Option<String> {
+    let line = said?.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(300) {
+        Some((end, _)) => Some(format!("{}…", &line[..end])),
+        None => (!line.is_empty()).then_some(line),
+    }
+}
+
+fn get(origin: &str, token: &str, path: &str) -> Result<String, Failure> {
+    let response = exchange(origin, "/api", token, "GET", path, None)
+        .ok_or_else(|| refused("Could not reach GitCafe."))?;
     let status = response.status();
     let mut text = String::new();
     response
@@ -191,15 +227,7 @@ fn get(origin: &str, token: &str, path: &str) -> Result<String, Failure> {
         return Ok(text);
     }
     let problem: Value = serde_json::from_str(&text).unwrap_or_default();
-    let said = problem["detail"]
-        .as_str()
-        .or(problem["title"].as_str())
-        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|line| !line.is_empty())
-        .map(|line| match line.char_indices().nth(300) {
-            Some((end, _)) => format!("{}…", &line[..end]),
-            None => line,
-        });
+    let said = problem["detail"].as_str().or(problem["title"].as_str());
     Err(failure(
         match status {
             401 => "unauthenticated",
@@ -207,7 +235,7 @@ fn get(origin: &str, token: &str, path: &str) -> Result<String, Failure> {
             404 => "not-found",
             _ => "failed",
         },
-        said.unwrap_or_else(|| format!("GitCafe answered HTTP {status}.")),
+        problem_text(said).unwrap_or_else(|| format!("GitCafe answered HTTP {status}.")),
     ))
 }
 

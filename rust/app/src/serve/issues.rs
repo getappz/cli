@@ -1,4 +1,4 @@
-//! Node's `issue/IssueService.ts` for GitHub, GitLab, Azure DevOps, Forgejo, GitCafe, Linear and Jira: which repositories and
+//! Node's `issue/IssueService.ts` for GitHub, GitLab, Azure DevOps, Forgejo, GitCafe, TanStack Source, Linear and Jira: which repositories and
 //! teams a project's issues come from, which project reads a given issue, and the reads on it.
 use crate::forge_urls::{self, Forge};
 use rusqlite::{Connection, OptionalExtension};
@@ -18,6 +18,7 @@ mod list;
 pub(crate) mod mcp;
 pub(crate) mod rpc;
 pub(crate) mod standalone;
+pub(crate) mod tanstack;
 mod templates;
 pub(crate) mod trackers;
 
@@ -95,6 +96,9 @@ fn binding(remote: &str) -> Option<Binding> {
             (forgejo::TRACKER, parsed.path)
         }
         Forge::GitCafe if parsed.path.contains('/') => (gitcafe::TRACKER, parsed.path),
+        Forge::TanStack if crate::serve::desktop_providers::tanstack_source_enabled() => {
+            (tanstack::TRACKER, tanstack::repository_path(&parsed.path)?)
+        }
         _ => return None,
     };
     Some(Binding {
@@ -186,6 +190,9 @@ fn parse_issue_url(value: &str) -> Option<(&'static str, String, String, u64)> {
     }
     if let Some((host, scope, number)) = azure::parse_url(value) {
         return Some((azure::TRACKER, host, scope, number));
+    }
+    if let Some((host, scope, number)) = tanstack::parse_url(value) {
+        return Some((tanstack::TRACKER, host, scope, number));
     }
     let url = url::Url::parse(value.trim()).ok()?;
     if !matches!(url.scheme(), "http" | "https") {
@@ -373,6 +380,9 @@ pub(crate) fn read_metadata(dir: &Path, target: &Target) -> Result<Metadata, Ref
             &target.scope,
             &target.key,
         ))
+    } else if target.tracker == tanstack::TRACKER {
+        let api = tanstack::api(dir, &target.host);
+        Some(tanstack::detail(&api, &target.scope, &target.key))
     } else {
         None
     };

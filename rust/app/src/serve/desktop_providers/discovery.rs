@@ -541,6 +541,11 @@ impl SourceControlDiscovery {
     }
 }
 
+/// Node offers TanStack Source only while its feature flag is on.
+pub(in crate::serve) fn tanstack_source_enabled() -> bool {
+    feature("tanstack_source").as_deref() == Some("true")
+}
+
 fn discover_source_control(hosts: &Value) -> Value {
     let (systems, providers) = thread::scope(|scope| {
         let systems: Vec<_> = VCS
@@ -549,7 +554,7 @@ fn discover_source_control(hosts: &Value) -> Value {
             .collect();
         let providers: Vec<_> = PROVIDERS
             .iter()
-            .filter(|p| p.exe != "src" || feature("tanstack_source").as_deref() == Some("true"))
+            .filter(|p| p.exe != "src" || tanstack_source_enabled())
             .map(|p| {
                 scope.spawn(move || {
                     let host = &hosts[p.kind];

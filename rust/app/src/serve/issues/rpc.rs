@@ -6,6 +6,7 @@ use super::forgejo;
 use super::gitcafe;
 use super::gitlab;
 use super::standalone::Standalone;
+use super::tanstack;
 use super::{Binding, TRACKER, bindings_of, valid_number, valid_scope};
 use crate::serve::pull_requests;
 use serde_json::{Map, Value, json};
@@ -58,7 +59,8 @@ pub(super) fn message(error: &Value) -> String {
         || tracker == Some(gitlab::TRACKER)
         || tracker == Some(azure::TRACKER)
         || tracker == Some(forgejo::TRACKER)
-        || tracker == Some(gitcafe::TRACKER))
+        || tracker == Some(gitcafe::TRACKER)
+        || tracker == Some(tanstack::TRACKER))
         && let Some(detail) = error["detail"].as_str()
     {
         return detail.to_owned();
@@ -311,6 +313,7 @@ pub(crate) fn handle(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Va
         azure::TRACKER,
         forgejo::TRACKER,
         gitcafe::TRACKER,
+        tanstack::TRACKER,
     ]
     .into_iter()
     .find(|tracker| payload["tracker"] == *tracker);
@@ -331,6 +334,9 @@ pub(crate) fn handle(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Va
             } else if tracker == gitcafe::TRACKER {
                 let api = gitcafe::api(dir, &served.host);
                 gitcafe::run(name, &served.host, &served.scope, payload, &api)
+            } else if tracker == tanstack::TRACKER {
+                let api = tanstack::api(dir, &served.host);
+                tanstack::run(name, &served.scope, payload, &api)
             } else {
                 let api = gitlab::api(&served.host, &cwd);
                 gitlab::run(name, &served.scope, payload, &api)
@@ -343,6 +349,8 @@ pub(crate) fn handle(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Va
                 azure::capabilities()
             } else if tracker == gitcafe::TRACKER {
                 gitcafe::capabilities()
+            } else if tracker == tanstack::TRACKER {
+                tanstack::capabilities()
             } else {
                 capabilities()
             };

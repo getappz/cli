@@ -5,6 +5,7 @@ use super::gitcafe;
 use super::gitlab;
 use super::rpc::{actor, capabilities, message, nodes, state, translate, trimmed};
 use super::standalone::{Api, Failure, Standalone};
+use super::tanstack;
 use super::{Binding, TRACKER, bound, project_bindings, valid_scope};
 use crate::serve::pull_requests;
 use serde_json::{Map, Value, json};
@@ -77,6 +78,7 @@ pub(super) fn handle(dir: &Path, input: &Value) -> Result<Value, Value> {
             azure::TRACKER,
             forgejo::TRACKER,
             gitcafe::TRACKER,
+            tanstack::TRACKER,
         ]
         .contains(&binding.tracker)
         {
@@ -88,6 +90,8 @@ pub(super) fn handle(dir: &Path, input: &Value) -> Result<Value, Value> {
                 forgejo::api(host, &binding.scope, cwd)(query, variables)
             } else if binding.tracker == gitcafe::TRACKER {
                 gitcafe::api(dir, host)(query, variables)
+            } else if binding.tracker == tanstack::TRACKER {
+                tanstack::api(dir, host)(query, variables)
             } else {
                 gitlab::api(host, cwd)(query, variables)
             }
@@ -141,6 +145,34 @@ fn standalone<T>(
     })
 }
 
+/// Source's two states are read at once, so its reads are shared across threads.
+fn tanstack_page(
+    binding: &Binding,
+    input: &Value,
+    viewer: Option<&str>,
+    cursor: Option<&Value>,
+    limit: u64,
+    query: &Query,
+) -> Result<(Vec<Value>, Value), Value> {
+    let refused = std::sync::Mutex::new(None);
+    let api = |path: &str, options: Value| {
+        query(binding, path, options).map_err(|error| {
+            if let Ok(mut refused) = refused.lock() {
+                *refused = Some(error);
+            }
+            Failure {
+                reason: "failed",
+                detail: String::new(),
+                retry_at: None,
+            }
+        })
+    };
+    tanstack::list(&api, &binding.scope, input, viewer, cursor, limit).map_err(|error| {
+        let wire = refused.lock().ok().and_then(|mut refused| refused.take());
+        wire.unwrap_or_else(|| error.wire(binding.tracker, "list"))
+    })
+}
+
 fn viewer_of(binding: &Binding, query: &Query) -> Result<String, Value> {
     if let Some(kind) = Standalone::of(binding.tracker) {
         return standalone(binding, query, |api| kind.viewer(api));
@@ -156,6 +188,9 @@ fn viewer_of(binding: &Binding, query: &Query) -> Result<String, Value> {
     }
     if binding.tracker == gitcafe::TRACKER {
         return standalone(binding, query, gitcafe::viewer);
+    }
+    if binding.tracker == tanstack::TRACKER {
+        return standalone(binding, query, tanstack::viewer);
     }
     let data = query(binding, VIEWER, json!({}))?;
     Ok(data["viewer"]["login"]
@@ -197,6 +232,10 @@ fn page(
         return standalone(binding, query, |api| {
             gitcafe::list(api, &binding.host, &binding.scope, input, cursor, limit)
         });
+    }
+    if binding.tracker == tanstack::TRACKER {
+        // Its two states are read at once, which the list's read closure cannot be shared for.
+        return tanstack_page(binding, input, viewer, cursor, limit, query);
     }
     let variables = json!({"q":search(input, &binding.scope, viewer),
         "cursor":cursor,"rows":limit});

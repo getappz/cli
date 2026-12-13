@@ -275,6 +275,12 @@ fn dispatch_command(
         crate::provider_jobs::settlement::dispatch(authority.dir(), payload, authorized, |thread| {
             authority.terminals.close_on_settle(thread);
         })
+    } else if command_type == "thread.delete" {
+        crate::provider_jobs::delete::dispatch(authority.dir(), payload, authorized, |thread| {
+            let _ = authority
+                .terminals
+                .rpc("terminal.close", &json!({"threadId":thread,"deleteHistory":true}));
+        })
     } else {
         crate::provider_jobs::dispatch_browser_command(authority.dir(), payload, authorized)
     };

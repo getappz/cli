@@ -31,6 +31,22 @@ pub(super) fn children(
     }
     Ok(())
 }
+/// One thread's deletion, recorded under `cmd`.
+pub(crate) fn thread(
+    tx: &Transaction<'_>,
+    thread: &str,
+    cmd: &str,
+    now: &str,
+    payload: Value,
+) -> Result<()> {
+    Delete {
+        tx,
+        thread,
+        cmd,
+        now,
+    }
+    .apply(payload)
+}
 struct Delete<'a, 'db> {
     tx: &'a Transaction<'db>,
     thread: &'a str,

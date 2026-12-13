@@ -16,6 +16,7 @@ const { responses } = JSON.parse(
 const write = (message) => process.stdout.write(JSON.stringify(message) + "\n");
 let thread;
 let testThread;
+let ending;
 
 for await (const line of NodeReadline.createInterface({ input: process.stdin })) {
   const { id, method, params } = JSON.parse(line);
@@ -48,18 +49,22 @@ for await (const line of NodeReadline.createInterface({ input: process.stdin }))
     const turn = { ...responses.turnStart.turn, threadId: thread, id: NodeCrypto.randomUUID() };
     reply({ ...responses.turnStart, turn });
     write({ method: "turn/started", params: { threadId: params.threadId, turn } });
-    // The test ends its own thread's open turn by creating this file.
+    // The test ends its own thread's open turn by creating this file, which may already be there:
+    // in a Git workspace the turn can reach the provider after the test has acted.
     if (params.threadId === testThread) {
       const end = process.env.T3_PEER_MCP + ".end";
-      // Not persistent: the provider still exits when the server closes its input.
-      NodeFS.watchFile(end, { interval: 50, persistent: false }, ({ size }) => {
-        if (size === 0) return;
-        NodeFS.unwatchFile(end);
+      clearInterval(ending);
+      ending = setInterval(() => {
+        if (!NodeFS.statSync(end, { throwIfNoEntry: false })?.size) return;
+        clearInterval(ending);
+        NodeFS.rmSync(end);
         write({
           method: "turn/completed",
           params: { threadId: params.threadId, turn: { ...turn, status: "completed" } },
         });
-      });
+      }, 50);
+      // Not persistent: the provider still exits when the server closes its input.
+      ending.unref();
     }
     // A turn whose prompt says `[answer]` reports and ends at once; every other turn stays open.
     const prompt = params.input.find(({ type }) => type === "text")?.text ?? "";

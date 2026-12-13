@@ -184,7 +184,7 @@ pub(super) fn read(dir: &Path, tool: &str, args: &Value) -> Result<Value> {
 
 const TRUNCATED_NOTE: &str = "Some items are cut off (`textTruncated`). For the rest, raise `maxCharsPerItem`, or read again with that `itemId` and `textOffset=nextTextOffset`.";
 
-fn text_boundary(text: &str, offset: usize, forward: bool) -> (usize, usize) {
+pub(crate) fn text_boundary(text: &str, offset: usize, forward: bool) -> (usize, usize) {
     let mut units = 0;
     for (index, character) in text.char_indices() {
         let next = units + character.len_utf16();

@@ -188,6 +188,53 @@ pub(crate) fn mcp_call(
     Ok(answer(Some(&url), "alreadyLinked", false))
 }
 
+/// Links a workflow agent's thread to the issue its step names: by web address within a project,
+/// or as a trigger or listing gave it.
+pub(super) fn link_for_workflow(
+    dir: &Path,
+    thread_id: &str,
+    issue: &Value,
+) -> std::result::Result<Value, Refusal> {
+    let failed = || {
+        (
+            "IssueLinkFailedError",
+            "Could not change the issue link.".to_owned(),
+        )
+    };
+    let db = open(dir).map_err(|_| failed())?;
+    let target = match (issue["url"].as_str(), issue["project"].as_str()) {
+        (Some(url), Some(project)) => {
+            let project_id = if Path::new(project).is_absolute() {
+                db.query_row(
+                    "SELECT project_id FROM projection_projects WHERE workspace_root=?1
+                     AND deleted_at IS NULL",
+                    [project],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|_| failed())?
+                .ok_or_else(|| {
+                    (
+                        "IssueProjectNotFoundError",
+                        format!("No project is registered at {project}"),
+                    )
+                })?
+            } else {
+                project.to_owned()
+            };
+            issues::resolve(dir, &db, &json!({"url": url}), &project_id)?
+        }
+        _ => issues::target_of(&db, issue)?,
+    };
+    let read = issues::read_metadata(dir, &target)?;
+    let link = json!({"type":COMMANDS[0],"projectId":target.project_id,"tracker":target.tracker,
+        "host":target.host,"scope":target.scope,"key":target.key,
+        "commandId":format!("server:thread-issue:{thread_id}:{}", id()),"threadId":thread_id,
+        "url":target.url.unwrap_or(read.url),"displayKey":read.display_key,"title":read.title,
+        "source":"agent"});
+    dispatch(dir, &link, || true).map_err(|_| failed())
+}
+
 /// `issues.linkedThreads`: most recently active first, side chats left out.
 pub(crate) fn linked_threads(dir: &Path, input: &Value) -> Result<Value> {
     let wanted = identity(input).ok_or("Invalid issue key")?;

@@ -2340,7 +2340,8 @@ async fn process(
                             Ok(value) => exit(&request_id, Some(value)),
                             Err(message) => failure(
                                 &request_id,
-                                json!({"_tag":"ProjectMutationError","commandId":payload["commandId"],"message":message}),
+                                json!({"_tag":"ProjectMutationError","commandId":payload["commandId"],
+                                    "message":crate::project_cli::client_message(message)}),
                             ),
                         }
                     })

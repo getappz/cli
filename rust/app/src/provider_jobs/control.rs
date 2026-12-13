@@ -353,7 +353,7 @@ fn dispatch_command(
                 hold_stopped_thread(
                     &tx,
                     thread_id,
-                    reason.as_deref().unwrap_or("Stopped by user"),
+                    reason.as_deref(),
                     &at,
                     &mut stopped,
                 )?;
@@ -601,7 +601,7 @@ pub(crate) fn stop_thread(
     }
     let at = now();
     let mut stopped = Vec::new();
-    let run = stop_tree(&tx, thread_id, reason, &at, &mut stopped)?;
+    let run = stop_tree(&tx, thread_id, Some(reason), &at, &mut stopped)?;
     save_receipt(&tx, &key, &input, &json!({"runId": run}))?;
     tx.commit()?;
     for thread in &stopped {
@@ -614,7 +614,7 @@ pub(crate) fn stop_thread(
 fn stop_tree(
     tx: &Transaction,
     thread_id: &str,
-    reason: &str,
+    reason: Option<&str>,
     at: &str,
     stopped: &mut Vec<String>,
 ) -> Result<Option<String>> {
@@ -647,7 +647,7 @@ fn stop_tree(
         }
     };
     if let Some(run) = &run {
-        request_interrupt(tx, thread_id, run, Some(reason), at)?;
+        request_interrupt(tx, thread_id, run, reason, at)?;
     }
     hold_stopped_thread(tx, thread_id, reason, at, stopped)?;
     Ok(run)
@@ -663,7 +663,7 @@ pub(crate) fn agent_stop_reason(reason: Option<&str>) -> String {
 
 /// Node's `run_interrupt_request` item: the transcript's record of a Stop and why. A run keeps
 /// the first one, as Node's `markStoppedRun` does.
-fn request_interrupt(
+pub(super) fn request_interrupt(
     tx: &Transaction,
     thread_id: &str,
     run_id: &str,
@@ -771,14 +771,14 @@ fn delegating_run(tx: &Transaction, thread_id: &str) -> Result<Option<String>> {
 fn hold_stopped_thread(
     tx: &Transaction,
     thread_id: &str,
-    reason: &str,
+    reason: Option<&str>,
     at: &str,
     stopped: &mut Vec<String>,
 ) -> Result<()> {
     set_queue_held(tx, thread_id, true, at)?;
     link_request::close_pending(tx, thread_id, at)?;
     delegation::drop_wakes(tx, thread_id, None, at)?;
-    delegation::remote::stop_all(tx, thread_id, at)?;
+    delegation::remote::stop_all(tx, thread_id, reason, at)?;
     if let Ok(mut thread) = organize::read_thread(tx, thread_id) {
         let mut ended = false;
         for link in thread["pullRequests"]

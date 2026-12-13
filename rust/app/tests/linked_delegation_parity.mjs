@@ -259,6 +259,7 @@ async function cases(parent, peer) {
     threadId: "parent",
     runId,
     holdQueue: true,
+    reason: "enough",
   });
   seen.stop = stop._tag;
   await recorded(stopped);
@@ -271,6 +272,17 @@ async function cases(parent, peer) {
     delivery: completionDelivery?.state,
     there: runsThere(stopped),
   };
+  // A finished task keeps its result, and the Stop still reaches its thread there.
+  const finished = [started, held];
+  await waitFor(
+    () =>
+      finished.every((id) => {
+        const { stopCount, stoppedThere } = row(id).remoteChild;
+        return stopCount === 1 && stoppedThere === true;
+      }),
+    () => "No stop for finished tasks: " + JSON.stringify(finished.map((id) => row(id))),
+  );
+  seen.restopped = finished.map((id) => ({ status: row(id).status, result: row(id).result }));
   return seen;
 }
 
@@ -358,6 +370,7 @@ await withServer(peerBinary, { scratch, settings }, async (server) => {
         NodeAssert.equal(seen.cancelled.status, "cancelled");
         NodeAssert.equal(seen.stop, "Success");
         NodeAssert.equal(seen.stopped.delivery, "disposed");
+        NodeAssert.equal(seen.stopped.result, "Stopped with its parent: enough");
       }),
     );
     await NodeTest.test(name + " linked delegation across a restart", { timeout: 300_000 }, () =>

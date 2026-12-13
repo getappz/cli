@@ -233,6 +233,15 @@ export default T3.workflow("agent-restart", {
     wait(&db, &turn, "interrupted");
     wait(&db, sibling["runId"].as_str().unwrap(), "completed");
     assert_eq!(status(&cancelled), "cancelled");
+    let stopped: String = db
+        .query_row(
+            "SELECT json_extract(payload_json,'$.message') FROM orchestration_v2_projection_turn_items
+             WHERE run_id=?1 AND type='run_interrupt_request'",
+            [&turn],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stopped, "Its workflow run was cancelled");
 
     fs::remove_file(home.join("design-gate-ready")).unwrap();
     let recovering = launch("recover", true);

@@ -94,7 +94,9 @@ async function withServer(native, run) {
                 "pair",
                 "--base-dir",
                 home,
-                ...[read, operate, "preview:operate"].flatMap((s) => ["--scope", s]),
+                ...[read, operate, "preview:operate", "settings:write", "providers:manage"].flatMap(
+                  (s) => ["--scope", s],
+                ),
               ],
               { cwd: root, env, encoding: "utf8", timeout: 30_000, windowsHide: true },
             ).match(/^Token: (\S+)/m)[1]

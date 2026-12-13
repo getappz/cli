@@ -40,6 +40,88 @@ const listedNames = async (client) =>
     .filter((name) => name !== "orchestrator_capabilities")
     .toSorted();
 
+paired("saving MCP servers, their secrets and project overrides", async (context, seen) => {
+  seedProject(context.state, context.home);
+  const update = async (label, patch) => {
+    const exit = await context.rpc("server.updateSettings", { patch });
+    const secretsDir = NodePath.join(context.state, "secrets");
+    const names = (await NodeFSP.readdir(secretsDir)).filter((name) =>
+      /^mcp-(env|project)-/.test(name),
+    );
+    const file = await NodeFSP.readFile(NodePath.join(context.state, "settings.json"), "utf8");
+    const onDisk = JSON.parse(file);
+    seen[label] = {
+      result:
+        exit._tag === "Success"
+          ? {
+              servers: exit.value.mcpServers,
+              projects: exit.value.projectSettingsOverrides,
+            }
+          : "Failure",
+      file: { servers: onDisk.mcpServers, projects: onDisk.projectSettingsOverrides },
+      secrets: Object.fromEntries(
+        await Promise.all(
+          names
+            .toSorted()
+            .map(async (name) => [
+              name,
+              await NodeFSP.readFile(NodePath.join(secretsDir, name), "utf8"),
+            ]),
+        ),
+      ),
+    };
+  };
+  const variable = (name, rest) => ({ name, value: "", sensitive: true, ...rest });
+  const stdio = (env) => ({ transport: { type: "stdio", command: "db-mcp", env } });
+  const web = (clientSecret) => ({
+    enabled: false,
+    transport: {
+      type: "http",
+      url: "https://example.test/mcp",
+      headers: [{ name: "X-Plain", value: "shown" }],
+      oauth: { clientId: "client", clientSecret },
+    },
+  });
+  await update("added", {
+    mcpServers: {
+      db: stdio([variable("TOKEN", { value: "first" }), { name: "PLAIN", value: "shown" }]),
+      web: web({ value: "oauth", sensitive: true }),
+    },
+  });
+  await update("echoed", {
+    mcpServers: {
+      db: stdio([variable("TOKEN", { valueRedacted: true })]),
+      web: web({ value: "", sensitive: true, valueRedacted: true }),
+    },
+  });
+  await update("renamed", {
+    mcpServers: {
+      db: null,
+      database: stdio([
+        variable("API_TOKEN", {
+          valueRedacted: true,
+          storedAs: { server: "db", variable: "TOKEN" },
+        }),
+      ]),
+    },
+  });
+  await update("project", {
+    projectSettingsOverrides: {
+      "parity-project": {
+        mcpServers: {
+          web: { enabled: true },
+          local: stdio([variable("KEY", { value: "project-key" })]),
+        },
+      },
+    },
+  });
+  await update("removed", {
+    mcpServers: { database: null, web: null },
+    projectSettingsOverrides: { "parity-project": null },
+  });
+  await update("reserved", { mcpServers: { "t3-code": stdio([]) } });
+});
+
 paired("tool search, tool call, tool listing and command output", async (context, seen) => {
   seedProject(context.state, context.home);
   seedThread(context.state, "search-thread");
@@ -50,14 +132,10 @@ paired("tool search, tool call, tool listing and command output", async (context
   seen.outsideCall = outcome(await outside.call("tool_call", { name: "t3_project_list" }));
 
   const server = { enabled: true, transport: { type: "http", url: "https://example.test/mcp" } };
-  // Rust's `server.updateSettings` does not write `mcpServers` yet, so it reads them from the file.
-  const patch = { mcpServers: { docs: server } };
-  if (context.native) {
-    await NodeFSP.writeFile(NodePath.join(context.state, "settings.json"), JSON.stringify(patch));
-  } else {
-    const saved = await context.rpc("server.updateSettings", { patch });
-    NodeAssert.equal(saved._tag, "Success");
-  }
+  const saved = await context.rpc("server.updateSettings", {
+    patch: { mcpServers: { docs: server } },
+  });
+  NodeAssert.equal(saved._tag, "Success");
   const list = async (payload) => {
     const exit = await context.rpc("tools.list", payload);
     // Skills come from the providers' scans of this machine.

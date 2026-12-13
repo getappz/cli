@@ -23,7 +23,7 @@ pub(crate) mod access;
 mod configure;
 mod environment;
 mod links;
-mod mcp_servers;
+pub(crate) mod mcp_servers;
 pub(crate) mod forward;
 pub(crate) mod link_origin;
 mod preview_tabs;

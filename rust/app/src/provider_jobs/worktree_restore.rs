@@ -61,6 +61,14 @@ pub(super) fn checkout(
     recreate(db, dir, thread, authorized, false)
 }
 
+/// The workspace lease of the thread's worktree, which cleanup removes it under. Not reentrant.
+pub(super) fn lease(
+    db: &Connection,
+    thread: &str,
+) -> Result<Option<crate::workspace_lease::Lease>> {
+    Ok(worktree_of(db, thread)?.map(|path| crate::workspace_lease::acquire(&path)))
+}
+
 /// Node's `makePrepareTerminalLaunch`: a terminal inside the thread's worktree is launched as that
 /// worktree's, which also names its lease. `None` leaves the launch as it is.
 pub(crate) fn terminal_launch(dir: &Path, input: &Value) -> Option<Value> {
@@ -555,6 +563,78 @@ pub(crate) mod tests {
         assert!(f.tree.join(".git").is_file());
         let head = git_project_value(&f.tree, &["symbolic-ref", "--short", "HEAD"]).unwrap();
         assert_eq!(head, "task");
+    }
+
+    #[test]
+    fn a_send_waits_for_cleanup_to_finish_before_restoring() {
+        let f = fixture(None);
+        let dir = f.dir.with_file_name("send");
+        fs::create_dir_all(&dir).unwrap();
+        crate::migrations::startup::standalone(&dir.join("statev2.sqlite"), |_| Ok(())).unwrap();
+        let _workers = super::super::worker::prepare(&dir, None).unwrap();
+        let mut db = super::super::open(&dir).unwrap();
+        let at = super::super::now();
+        let tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at,tracked_folders_json)
+            VALUES('p','Project',?1,'[]',?2,?2,'[]')", params![f.repo.to_str(), at]).unwrap();
+        let selection = json!({"instanceId":"codex","model":"gpt-5","options":[]});
+        projection::create_thread(
+            &tx,
+            "t",
+            "p",
+            "Thread",
+            &selection,
+            "codex",
+            "approval-required",
+            "default",
+            "web",
+            None,
+            None,
+            None,
+            None,
+            &at,
+        )
+        .unwrap();
+        tx.execute(
+            "UPDATE orchestration_v2_projection_threads
+             SET payload_json=json_set(payload_json,'$.worktreePath',?1,'$.branch','task')",
+            [f.tree.to_str()],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        // Cleanup holds the lease and has not removed the folder yet.
+        git(
+            &f.repo,
+            &["worktree", "add", "-q", f.tree.to_str().unwrap(), "task"],
+        );
+        let lease = crate::workspace_lease::acquire(&f.tree);
+        let (done, wait) = std::sync::mpsc::channel();
+        let sending = std::thread::spawn(move || {
+            let args = json!({"threadId":"t","message":"go"});
+            let scopes = ["orchestration:operate".into()];
+            let sent = super::super::restore_for_send(
+                &mut db,
+                &dir,
+                "t3_thread_send",
+                &args,
+                &scopes,
+                "full-access",
+                None,
+                &|| true,
+            );
+            done.send(sent.map_err(|error| error.to_string())).unwrap();
+        });
+        assert!(
+            wait.recv_timeout(std::time::Duration::from_millis(500))
+                .is_err()
+        );
+        git(&f.repo, &["worktree", "remove", f.tree.to_str().unwrap()]);
+        drop(lease);
+        wait.recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap()
+            .unwrap();
+        sending.join().unwrap();
+        assert!(f.tree.join(".git").is_file());
     }
 
     #[test]

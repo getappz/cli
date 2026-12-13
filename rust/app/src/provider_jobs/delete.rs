@@ -127,14 +127,36 @@ mod tests {
         let selection = json!({"instanceId":"codex","model":"gpt-5","options":[]});
         for thread in ["parent", "child", "grandchild", "side", "fork", "used"] {
             projection::create_thread(
-                &tx, thread, "project", "Thread", &selection, "codex", "approval-required",
-                "default", "web", None, None, None, None, &at,
+                &tx,
+                thread,
+                "project",
+                "Thread",
+                &selection,
+                "codex",
+                "approval-required",
+                "default",
+                "web",
+                None,
+                None,
+                None,
+                None,
+                &at,
             )
             .unwrap();
         }
         for (thread, parent, path, value) in [
-            ("child", "parent", "$.lineage.relationshipToParent", "'subagent'"),
-            ("grandchild", "child", "$.lineage.relationshipToParent", "'subagent'"),
+            (
+                "child",
+                "parent",
+                "$.lineage.relationshipToParent",
+                "'subagent'",
+            ),
+            (
+                "grandchild",
+                "child",
+                "$.lineage.relationshipToParent",
+                "'subagent'",
+            ),
             ("side", "parent", "$.lineage.sideChat", "json('true')"),
             ("fork", "parent", "$.lineage.relationshipToParent", "'fork'"),
         ] {
@@ -150,8 +172,16 @@ mod tests {
         for thread in ["child", "used"] {
             let run = format!("{thread}-run");
             projection::create_run(
-                &tx, thread, &run, &format!("{thread}-message"), &selection, "codex", "queued",
-                false, None, &at,
+                &tx,
+                thread,
+                &run,
+                &format!("{thread}-message"),
+                &selection,
+                "codex",
+                "queued",
+                false,
+                None,
+                &at,
             )
             .unwrap();
             tx.execute(
@@ -161,6 +191,42 @@ mod tests {
             )
             .unwrap();
         }
+        // The parent is mid-turn with a steer its provider has not read.
+        projection::create_run(
+            &tx,
+            "parent",
+            "parent-run",
+            "parent-message",
+            &selection,
+            "codex",
+            "running",
+            false,
+            None,
+            &at,
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO native_provider_jobs(run_id,thread_id,project_id,selection,mode,prompt,state)
+             VALUES('parent-run','parent','project','{}','default','go','running')",
+            [],
+        )
+        .unwrap();
+        projection::message(
+            &tx,
+            "parent",
+            "parent-run",
+            "steer",
+            "user",
+            "web",
+            "also",
+            &[],
+            None,
+            None,
+            None,
+            &at,
+        )
+        .unwrap();
+        control::enqueue_steer(&tx, "parent", "parent-run", "steer", "also", &at).unwrap();
         tx.commit().unwrap();
         let deleted = || -> Vec<String> {
             db.prepare(
@@ -182,7 +248,10 @@ mod tests {
         let command = json!({"type":"thread.delete", "commandId":"delete", "threadId":"parent"});
         let first = dispatch_browser_command(dir, &command, || true).unwrap();
         assert_eq!(deleted(), ["child", "grandchild", "parent", "side"]);
-        assert_eq!(dispatch_browser_command(dir, &command, || true).unwrap(), first);
+        assert_eq!(
+            dispatch_browser_command(dir, &command, || true).unwrap(),
+            first
+        );
         let state = |run: &str| -> (String, String) {
             db.query_row(
                 "SELECT job.state,run.status FROM native_provider_jobs job
@@ -192,10 +261,30 @@ mod tests {
             )
             .unwrap()
         };
-        assert_eq!(state("child-run"), ("interrupted".into(), "cancelled".into()));
+        assert_eq!(
+            state("child-run"),
+            ("interrupted".into(), "cancelled".into())
+        );
         assert_eq!(state("used-run"), ("queued".into(), "queued".into()));
+        // The stopped worker recovers unread steers; a deleted thread gets no run from them.
+        let mut ending = open(dir).unwrap();
+        let tx = ending.transaction().unwrap();
+        control::recover_steers(&tx, "parent", "parent-run", &now()).unwrap();
+        let left: (i64, i64) = tx
+            .query_row(
+                "SELECT (SELECT count(*) FROM orchestration_v2_projection_runs WHERE thread_id='parent'),
+                        (SELECT count(*) FROM native_provider_steers)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(left, (1, 0));
+        drop(tx);
         let again = json!({"type":"thread.delete", "commandId":"again", "threadId":"parent"});
-        assert_eq!(dispatch_browser_command(dir, &again, || true).unwrap(), first);
+        assert_eq!(
+            dispatch_browser_command(dir, &again, || true).unwrap(),
+            first
+        );
         let unknown = json!({"type":"thread.delete", "commandId":"unknown", "threadId":"nope"});
         assert!(dispatch_browser_command(dir, &unknown, || true).is_err());
     }

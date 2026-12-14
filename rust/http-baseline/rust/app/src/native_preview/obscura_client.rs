@@ -88,6 +88,7 @@ impl Client {
             let _child = child;
             let mut sequence = 0u64;
             let mut target_session = None;
+            let mut main_frame = None;
             let mut pending = HashMap::<u64, Request>::new();
             loop {
                 tokio::select! {
@@ -135,6 +136,9 @@ impl Client {
                                     Some(message) => Err(message.to_owned().into()),
                                     None => Ok(wire["result"].clone()),
                                 };
+                                if request.method == "Page.getFrameTree" && wire.get("error").is_none() {
+                                    main_frame = wire["result"]["frameTree"]["frame"]["id"].as_str().map(str::to_owned);
+                                }
                                 let _ = request.reply.send(result);
                             }
                             continue;
@@ -142,6 +146,18 @@ impl Client {
                         if wire["sessionId"].as_str() != target_session.as_deref() {
                             continue;
                         }
+                        if wire["method"] == "Page.frameNavigated" && wire["params"]["frame"].get("parentId").is_none() {
+                            main_frame = wire["params"]["frame"]["id"].as_str().map(str::to_owned);
+                        }
+                        let abandons_auth = wire["method"] == "Network.requestWillBeSent"
+                            && wire["params"]["type"] == "Document"
+                            && main_frame.is_some()
+                            && wire["params"]["frameId"].as_str() == main_frame.as_deref()
+                            && wire["params"]["request"]["url"].as_str()
+                                .and_then(|raw| url::Url::parse(raw).ok())
+                                .is_none_or(|url| matches!(url.scheme(),
+                                    "about" | "blob" | "chrome" | "data" | "devtools" | "file"
+                                    | "filesystem" | "http" | "https" | "javascript" | "view-source"));
                         if wire["method"] == "Fetch.requestPaused" || (wire["method"] == "Fetch.authRequired" && !state.borrow().1.is_null()) {
                             sequence += 1;
                             let auth = wire["method"] == "Fetch.authRequired";
@@ -155,13 +171,16 @@ impl Client {
                             if socket.send(Frame::Text(response.to_string().into())).await.is_err() { break; }
                             continue;
                         }
-                        if wire["method"] == "Page.javascriptDialogOpening" && state.borrow().1["type"] == "auth" {
+                        if (wire["method"] == "Page.javascriptDialogOpening" || abandons_auth) && state.borrow().1["type"] == "auth" {
                             sequence += 1;
                             let mut response = json!({"id":sequence,"method":"Fetch.continueWithAuth",
                                 "params":{"requestId":state.borrow().1["requestId"],
                                     "authChallengeResponse":{"response":"CancelAuth"}}});
                             if let Some(session) = &target_session { response["sessionId"] = json!(session); }
                             if socket.send(Frame::Text(response.to_string().into())).await.is_err() { break; }
+                        }
+                        if abandons_auth && state.borrow().1["type"] == "auth" {
+                            state.send_modify(|state| state.1 = Value::Null);
                         }
                         let mut opened = false;
                         state.send_if_modified(|state| {
@@ -287,6 +306,8 @@ impl Client {
                 .ok_or("Missing Obscura CDP session")?
                 .to_owned(),
         );
+        client.command("Page.getFrameTree", json!({})).await?;
+        client.command("Network.enable", json!({})).await?;
         Ok(client)
     }
 
@@ -432,6 +453,96 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn main_navigation_abandons_auth_but_subframes_and_app_links_do_not() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        let (navigate, navigation) = oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            for wire in [
+                json!({"method":"Page.frameNavigated","params":{"frame":{"id":"main"}}}),
+                json!({"method":"Fetch.authRequired","params":{"requestId":"protected",
+                    "authChallenge":{"origin":"https://example.test"}}}),
+            ] {
+                socket
+                    .send(Frame::Text(wire.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            navigation.await.unwrap();
+            for wire in [
+                json!({"method":"Network.requestWillBeSent","params":{"type":"Document","frameId":"child"}}),
+                json!({"method":"Network.requestWillBeSent","params":{"type":"Document","frameId":"main","request":{"url":"mailto:person@example.test"}}}),
+                json!({"method":"Fetch.authRequired","params":{"requestId":"second",
+                    "authChallenge":{"origin":"https://example.test"}}}),
+            ] {
+                socket
+                    .send(Frame::Text(wire.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            let rejected = socket.next().await.unwrap().unwrap();
+            let rejected: Value = serde_json::from_str(rejected.to_text().unwrap()).unwrap();
+            assert_eq!(
+                rejected["params"],
+                json!({"requestId":"second",
+                "authChallengeResponse":{"response":"CancelAuth"}})
+            );
+            socket
+                .send(Frame::Text(
+                    json!({"method":"Network.requestWillBeSent",
+                "params":{"type":"Document","frameId":"main"}})
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            let cancelled = tokio::time::timeout(BUDGET, socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let cancelled: Value = serde_json::from_str(cancelled.to_text().unwrap()).unwrap();
+            assert_eq!(cancelled["method"], "Fetch.continueWithAuth");
+            assert_eq!(
+                cancelled["params"],
+                json!({"requestId":"protected",
+                "authChallengeResponse":{"response":"CancelAuth"}})
+            );
+            let request = socket.next().await.unwrap().unwrap();
+            let request: Value = serde_json::from_str(request.to_text().unwrap()).unwrap();
+            assert_eq!(request["method"], "Runtime.evaluate");
+            socket
+                .send(Frame::Text(
+                    json!({"id":request["id"],"result":{}}).to_string().into(),
+                ))
+                .await
+                .unwrap();
+        });
+        let mut client = Client::test_connection(endpoint).await.unwrap();
+        tokio::time::timeout(BUDGET, client.wait_for_dialog())
+            .await
+            .unwrap();
+        navigate.send(()).unwrap();
+        tokio::time::timeout(
+            BUDGET,
+            client
+                .dialog
+                .subscribe()
+                .wait_for(|state| state.1.is_null()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        client
+            .command("Runtime.evaluate", json!({"expression":"1"}))
+            .await
+            .unwrap();
+        peer.await.unwrap();
+    }
+
     #[tokio::test]
     async fn queued_reply_cannot_answer_a_replacement_javascript_dialog() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

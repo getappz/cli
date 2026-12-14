@@ -5,6 +5,8 @@ use serde_json::{Map, Value, json};
 use std::sync::{Mutex, MutexGuard};
 use tokio::sync::mpsc;
 
+mod profiles;
+
 const MAX_URL_UNITS: usize = 2_048;
 const MAX_TITLE_UNITS: usize = 512;
 const MAX_TAB_ID_UNITS: usize = 128;
@@ -66,6 +68,8 @@ pub(super) fn scope(method: &str) -> Option<&'static str> {
         | "preview.adjust"
         | "preview.close"
         | "preview.reportStatus" => Some("preview:operate"),
+        "preview.reportProfiles" => Some("preview:operate"),
+        "preview.stopLocalServer" if cfg!(windows) => Some("terminal:operate"),
         _ => None,
     }
 }
@@ -78,6 +82,7 @@ pub(super) type Events = mpsc::UnboundedReceiver<Value>;
 pub(super) struct Sessions {
     epoch: String,
     state: Mutex<State>,
+    profiles: Mutex<profiles::Profiles>,
 }
 
 #[derive(Default)]
@@ -94,6 +99,7 @@ impl Default for Sessions {
         Self {
             epoch: uuid::Uuid::new_v4().to_string(),
             state: Mutex::default(),
+            profiles: Mutex::default(),
         }
     }
 }
@@ -106,6 +112,11 @@ impl Sessions {
     }
 
     pub(super) fn call(&self, method: &str, payload: &Value) -> Reply {
+        if method == "preview.stopLocalServer" && cfg!(windows) {
+            payload["pid"].as_u64().filter(|pid| *pid > 0 && *pid <= 9_007_199_254_740_991).ok_or(Value::Null)?;
+            payload["port"].as_u64().filter(|port| (1..65536).contains(port)).ok_or(Value::Null)?;
+            return Err(json!({"_tag":"PreviewStopLocalServerError","reason":"unsupported"}));
+        }
         let thread = trimmed(&payload["threadId"], usize::MAX).ok_or(Value::Null)?;
         match method {
             "preview.open" => self.open(thread, payload),

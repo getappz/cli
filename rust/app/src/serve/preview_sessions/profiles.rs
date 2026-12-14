@@ -3,7 +3,6 @@ use serde_json::{Value, json};
 use std::{io::Write, path::Path};
 
 #[derive(Default)]
-// shortcut: catalog and frame rate have no browser consumers yet; wire them when profile-aware browser contexts are ported.
 pub(super) struct Profiles {
     reports: Vec<(String, Value)>,
     catalog: Option<Value>,
@@ -16,6 +15,33 @@ pub(crate) struct Reporter<'a> {
 }
 
 impl Sessions {
+    pub(in crate::serve) fn recording_frame_rate(&self) -> u32 {
+        let rate = self.profiles.lock().unwrap().frame_rate;
+        if rate == 60 { 60 } else { 30 }
+    }
+
+    pub(in crate::serve) fn profile_status(&self) -> Value {
+        let state = self.profiles.lock().unwrap();
+        let builtins = json!([
+            {"id":"default","name":"Default","kind":"persistent"},
+            {"id":"incognito","name":"Incognito","kind":"incognito"}
+        ]);
+        let profiles = state
+            .catalog
+            .as_ref()
+            .map(|catalog| &catalog["profiles"])
+            .unwrap_or(&builtins);
+        let mut status = json!({"profiles": profiles.as_array().unwrap().iter().map(|profile| {
+            let mut value = json!({"id":profile["id"],"name":profile["name"]});
+            if profile["kind"] == "incognito" { value["incognito"] = json!(true); }
+            value
+        }).collect::<Vec<_>>()});
+        if let Some(catalog) = &state.catalog {
+            status["defaultProfileId"] = catalog["defaultProfileId"].clone();
+        }
+        status
+    }
+
     pub(in crate::serve) fn new(dir: &Path) -> Self {
         let sessions = Self::default();
         let path = dir.join("server-browser/reported-profiles.json");
@@ -222,6 +248,11 @@ mod tests {
         a.report(dir.path(), &report("a")).unwrap();
         b.report(dir.path(), &report("b")).unwrap();
         assert_eq!(
+            sessions.profile_status()["profiles"][3],
+            json!({"id":"b","name":"b"})
+        );
+        assert_eq!(sessions.profile_status()["defaultProfileId"], "b");
+        assert_eq!(
             sessions.profiles.lock().unwrap().catalog.as_ref().unwrap()["profiles"]
                 .as_array()
                 .unwrap()
@@ -229,6 +260,7 @@ mod tests {
             4
         );
         drop(b);
+        assert_eq!(sessions.profile_status()["defaultProfileId"], "a");
         assert_eq!(
             sessions.profiles.lock().unwrap().catalog.as_ref().unwrap()["defaultProfileId"],
             "a"
@@ -247,6 +279,9 @@ mod tests {
     fn validates_reports_before_mutating_or_saving() {
         let sessions = Sessions::default();
         let dir = tempfile::tempdir().unwrap();
+        assert_eq!(sessions.recording_frame_rate(), 30);
+        assert_eq!(sessions.profile_status()["profiles"][1]["incognito"], true);
+        assert!(sessions.profile_status().get("defaultProfileId").is_none());
         let client = sessions.reporter();
         for input in [
             json!({}),
@@ -263,9 +298,22 @@ mod tests {
                 &json!({"profiles":[],"defaultProfileId":"missing","recordingFrameRate":60}),
             )
             .unwrap();
-        assert_eq!(
-            sessions.profiles.lock().unwrap().catalog.as_ref().unwrap()["defaultProfileId"],
-            "default"
-        );
+        assert_eq!(sessions.recording_frame_rate(), 60);
+        assert_eq!(sessions.profile_status()["defaultProfileId"], "default");
+        client
+            .report(
+                dir.path(),
+                &json!({"profiles":[],"defaultProfileId":"default"}),
+            )
+            .unwrap();
+        assert_eq!(sessions.recording_frame_rate(), 60);
+        client
+            .report(
+                dir.path(),
+                &json!({"profiles":[],"defaultProfileId":"default","recordingFrameRate":30}),
+            )
+            .unwrap();
+        drop(client);
+        assert_eq!(sessions.recording_frame_rate(), 30);
     }
 }

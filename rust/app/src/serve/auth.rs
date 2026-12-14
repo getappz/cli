@@ -366,7 +366,7 @@ pub(crate) struct Authority {
     pub(super) mcp_uploads: super::attachments::McpUploads,
     pub(crate) html_preview_themes: super::html_preview_theme::Viewers,
     pub(crate) tool_exposure: crate::mcp_server::tool_search::Loaded,
-    pub(super) previews: super::preview_sessions::Sessions,
+    pub(super) previews: Arc<super::preview_sessions::Sessions>,
     path: PathBuf,
     state_reads: Mutex<Option<Connection>>,
     key: [u8; 32],
@@ -446,7 +446,7 @@ impl Authority {
             mcp_uploads: Default::default(),
             html_preview_themes: Default::default(),
             tool_exposure: Default::default(),
-            previews: super::preview_sessions::Sessions::new(dir),
+            previews: Arc::new(super::preview_sessions::Sessions::new(dir)),
         })
     }
     fn sockets(&self) -> MutexGuard<'_, Vec<String>> {

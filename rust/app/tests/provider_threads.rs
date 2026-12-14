@@ -1816,6 +1816,11 @@ fn check_codex_subagents(prompt: &str) {
         "SELECT json_extract(payload_json,'$.text') FROM orchestration_v2_projection_messages WHERE thread_id=?1 AND json_extract(payload_json,'$.text')='Finishing up.'",
         [&tasks[0].0], |row| row.get(0)).unwrap();
     assert_eq!(commentary, "Finishing up.");
+    let thoughts: Vec<String> = db.prepare(
+        "SELECT json_extract(payload_json,'$.text') FROM orchestration_v2_projection_turn_items
+         WHERE thread_id=?1 AND type='reasoning' ORDER BY ordinal").unwrap()
+        .query_map([&tasks[0].0], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+    assert_eq!(thoughts, ["Checking.", "Detailed reasoning."]);
 }
 
 /// The Node server projects each Codex item as it arrives, on a provider turn of the run's active

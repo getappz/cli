@@ -267,13 +267,16 @@ fn headless_open_url(args: &Value) -> Option<&str> {
     let url = args["url"].as_str()?;
     (args["open"] == false
         && args["reuseExistingTab"] == false
+        && args.get("profileId").is_none_or(|profile| profile == "incognito")
         && safe_url(&args["url"])
         && url.trim() == url
         && url.len() <= 2048
         && args
             .as_object()?
             .keys()
-            .all(|key| matches!(key.as_str(), "url" | "open" | "reuseExistingTab")))
+            .all(|key| {
+                matches!(key.as_str(), "url" | "open" | "reuseExistingTab" | "profileId")
+            }))
     .then_some(url)
 }
 
@@ -359,6 +362,22 @@ mod tests {
             None
         );
         assert_eq!(find_executable(None, None, None), None);
+    }
+
+    #[test]
+    fn explicit_incognito_profiles_use_the_isolated_obscura_context() {
+        let mut args = json!({
+            "url":"https://example.test/", "open":false,
+            "reuseExistingTab":false, "profileId":"incognito",
+        });
+        assert_eq!(headless_open_url(&args), Some("https://example.test/"));
+        for profile in [
+            json!("default"), json!("Work"), json!("Incognito"),
+            json!(""), json!(null), json!(42),
+        ] {
+            args["profileId"] = profile;
+            assert_eq!(headless_open_url(&args), None);
+        }
     }
 
     #[test]

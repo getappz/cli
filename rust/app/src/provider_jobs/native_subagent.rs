@@ -60,7 +60,7 @@ fn save_item(tx: &Transaction, item: &Value, at: &str) -> Result<()> {
     tx.execute(
         "INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(turn_item_id) DO UPDATE SET status=excluded.status,
-           updated_at=excluded.updated_at,payload_json=excluded.payload_json",
+           run_id=excluded.run_id,updated_at=excluded.updated_at,payload_json=excluded.payload_json",
         params![item["id"].as_str(), item["threadId"].as_str(), item["runId"].as_str(), item["nodeId"].as_str(),
             item["ordinal"].as_i64(), item["type"].as_str(), item["status"].as_str(), at, item.to_string()],
     )?;
@@ -785,6 +785,10 @@ mod tests {
         let next_run = record(&tx, "SELECT payload_json FROM orchestration_v2_projection_runs WHERE run_id=?1", "next-run").unwrap().unwrap();
         assert_eq!(task("one")["runId"], "next-run");
         assert_eq!(task("one")["parentNodeId"], next_run["rootNodeId"]);
+        let indexed_run: String = tx.query_row(
+            "SELECT run_id FROM orchestration_v2_projection_turn_items WHERE node_id=?1 AND type='subagent'",
+            [task("one")["id"].as_str().unwrap()], |row| row.get(0)).unwrap();
+        assert_eq!(indexed_run, "next-run");
         let parent_node: String = tx.query_row(
             "SELECT parent_node_id FROM orchestration_v2_projection_subagents WHERE child_thread_id=?1",
             ["thread:subagent:thread:one"], |row| row.get(0)).unwrap();

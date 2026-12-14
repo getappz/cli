@@ -506,14 +506,25 @@ impl Preview {
 
     async fn open(self: &Arc<Self>, id: &str, args: &Value) -> Result<(Tab, Value)> {
         let args_map = args.as_object().ok_or("Supply Preview open arguments.")?;
-        if args_map
-            .keys()
-            .any(|key| !matches!(key.as_str(), "open" | "reuseExistingTab" | "url"))
-            || args
-                .get("reuseExistingTab")
-                .is_some_and(|value| value != false)
+        if args_map.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "open" | "reuseExistingTab" | "url" | "profileId"
+            )
+        }) || args
+            .get("reuseExistingTab")
+            .is_some_and(|value| value != false)
         {
             return Err("Native Preview opens new tabs only.".into());
+        }
+        let requested = args
+            .get("profileId")
+            .map(|value| value.as_str().ok_or("profileId must be a string."))
+            .transpose()?;
+        let profile = self.profiles.resolve_open_profile(requested)?;
+        // Each native tab owns a fresh browser; persistent context storage is not available yet.
+        if profile.as_deref().is_some_and(|id| id != "incognito") {
+            return Err("Persistent browser profiles are not supported by native Preview yet. Use profileId: incognito.".into());
         }
         let url = match args.get("url") {
             None => None,
@@ -530,6 +541,9 @@ impl Preview {
             None => self.relay.is_some(),
             _ => return Err("open must be a boolean.".into()),
         };
+        if shown && profile.is_some() {
+            return Err("Profile selection is not supported by visible native Preview yet. Use open:false with profileId: incognito.".into());
+        }
         match shown {
             true => {
                 let relay = self
@@ -754,7 +768,7 @@ fn schema(tool: &str) -> Value {
     let boolean = json!({"type":"boolean"});
     let (properties, required) = match tool {
         "preview_open" => (
-            json!({"url":string,"open":boolean,"reuseExistingTab":{"const":false}}),
+            json!({"url":string,"open":boolean,"profileId":string,"reuseExistingTab":{"const":false}}),
             vec![],
         ),
         "preview_status" | "preview_recording_start" | "preview_recording_stop" => {
@@ -824,6 +838,40 @@ mod tests {
             runs: Mutex::default(),
             runtime: tokio::runtime::Handle::current(),
         })
+    }
+
+    #[tokio::test]
+    async fn open_validates_profiles_before_launching_a_browser() {
+        let state = headless_state();
+        for (args, expected) in [
+            (
+                json!({"open":true,"profileId":"incognito"}),
+                "Profile selection is not supported by visible native Preview",
+            ),
+            (
+                json!({"open":false,"profileId":"Personal"}),
+                "No browser profile is named",
+            ),
+            (
+                json!({"open":false,"profileId":42}),
+                "profileId must be a string",
+            ),
+            (
+                json!({"open":false,"profileId":"DEFAULT"}),
+                "Persistent browser profiles are not supported",
+            ),
+        ] {
+            let error = state.open("test", &args).await.err().unwrap().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let reporter = state.profiles.reporter();
+        reporter.report(dir.path(), &json!({
+            "profiles":[{"id":"work","name":"Work","kind":"persistent"}],
+            "defaultProfileId":"work"
+        })).unwrap();
+        let error = state.open("test", &json!({"open":false})).await.err().unwrap().to_string();
+        assert!(error.contains("Persistent browser profiles are not supported"), "{error}");
     }
 
     #[tokio::test]

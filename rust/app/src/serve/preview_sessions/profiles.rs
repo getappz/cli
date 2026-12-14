@@ -15,6 +15,43 @@ pub(crate) struct Reporter<'a> {
 }
 
 impl Sessions {
+    pub(in crate::serve) fn resolve_open_profile(
+        &self,
+        requested: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let status = self.profile_status();
+        let Some(requested) = requested else {
+            return Ok(status["defaultProfileId"].as_str().map(str::to_owned));
+        };
+        let profiles = status["profiles"].as_array().unwrap();
+        let wanted = requested.to_lowercase();
+        let matched = profiles
+            .iter()
+            .find(|profile| profile["id"] == requested)
+            .or_else(|| {
+                profiles
+                    .iter()
+                    .find(|profile| profile["name"].as_str().unwrap().to_lowercase() == wanted)
+            });
+        if let Some(profile) = matched {
+            return Ok(Some(profile["id"].as_str().unwrap().to_owned()));
+        }
+        let choices = profiles
+            .iter()
+            .map(|profile| {
+                format!(
+                    "{} (id {})",
+                    profile["name"].as_str().unwrap(),
+                    profile["id"].as_str().unwrap()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        Err(format!(
+            "No browser profile is named \"{requested}\". Use one of: {choices}."
+        ))
+    }
+
     pub(in crate::serve) fn recording_frame_rate(&self) -> u32 {
         let rate = self.profiles.lock().unwrap().frame_rate;
         if rate == 60 { 60 } else { 30 }
@@ -175,6 +212,55 @@ fn decode(input: &Value, max_profiles: usize) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_profile_selection_matches_node() {
+        let sessions = Sessions::default();
+        assert_eq!(sessions.resolve_open_profile(None).unwrap(), None);
+        assert_eq!(
+            sessions.resolve_open_profile(Some("INCOGNITO")).unwrap(),
+            Some("incognito".into())
+        );
+        assert!(
+            sessions
+                .resolve_open_profile(Some("missing"))
+                .unwrap_err()
+                .contains("Default (id default), Incognito (id incognito)")
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let reporter = sessions.reporter();
+        reporter
+            .report(
+                dir.path(),
+                &json!({"profiles":[
+            {"id":"profile-work","name":"Work","kind":"persistent"},
+            {"id":"Work","name":"Other","kind":"persistent"}
+        ],"defaultProfileId":"profile-work"}),
+            )
+            .unwrap();
+        assert_eq!(
+            sessions.resolve_open_profile(None).unwrap(),
+            Some("profile-work".into())
+        );
+        assert_eq!(
+            sessions.resolve_open_profile(Some("WORK")).unwrap(),
+            Some("profile-work".into())
+        );
+        assert_eq!(
+            sessions.resolve_open_profile(Some("Work")).unwrap(),
+            Some("Work".into())
+        );
+        drop(reporter);
+        let loaded = Sessions::new(dir.path());
+        assert_eq!(
+            loaded.resolve_open_profile(Some("work")).unwrap(),
+            Some("profile-work".into())
+        );
+        assert_eq!(
+            loaded.resolve_open_profile(None).unwrap(),
+            Some("profile-work".into())
+        );
+    }
 
     #[test]
     fn reloads_saved_union_without_applying_the_client_report_limit() {

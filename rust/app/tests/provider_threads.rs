@@ -1821,6 +1821,14 @@ fn check_codex_subagents(prompt: &str) {
          WHERE thread_id=?1 AND type='reasoning' ORDER BY ordinal").unwrap()
         .query_map([&tasks[0].0], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
     assert_eq!(thoughts, ["Checking.", "Detailed reasoning."]);
+    let work: Vec<(String, String, Option<String>)> = db.prepare(
+        "SELECT type,status,json_extract(payload_json,'$.output') FROM orchestration_v2_projection_turn_items
+         WHERE thread_id=?1 AND type IN ('command_execution','dynamic_tool') ORDER BY ordinal").unwrap()
+        .query_map([&tasks[0].0], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap()
+        .collect::<Result<_, _>>().unwrap();
+    assert_eq!(work, [("command_execution".into(), "completed".into(), Some("workspace\n".into())),
+        ("dynamic_tool".into(), "completed".into(), Some(r#"{"content":[]}"#.into()))]);
+
 }
 
 /// The Node server projects each Codex item as it arrives, on a provider turn of the run's active

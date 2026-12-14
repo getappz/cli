@@ -12,6 +12,7 @@ pub(super) struct Subagents {
     /// Threads other than the parent with a turn in progress. A child's `turn/started` can
     /// arrive before the parent names it.
     working: HashSet<String>,
+    active_turns: HashMap<String, String>,
     /// Pending model lookups: request id to child, and whether it is the `thread/resume` retry.
     lookups: HashMap<u64, (String, bool, Instant)>,
     selections: HashMap<String, Value>,
@@ -22,6 +23,45 @@ pub(super) struct Subagents {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_child_completion_does_not_end_a_newer_native_turn() {
+        let mut agents = Subagents::default();
+        agents.children.insert("child".into());
+        let mut events = Vec::new();
+        let mut emit = |event: &Event| {
+            if let Event::Subagent(value) = event {
+                events.push(value.clone());
+            }
+            Ok(())
+        };
+        for (method, turn) in [
+            ("turn/started", "old"),
+            ("turn/started", "new"),
+            ("turn/completed", "old"),
+        ] {
+            agents
+                .notification(
+                    method,
+                    &json!({"threadId":"child","turn":{"id":turn,"status":"completed"}}),
+                    &mut emit,
+                )
+                .unwrap();
+        }
+        assert!(
+            !agents.idle(),
+            "an old turn must not release the active child"
+        );
+        assert_eq!(events.len(), 2);
+        agents
+            .notification(
+                "turn/completed",
+                &json!({"threadId":"child","turn":{"id":"new","status":"completed"}}),
+                &mut |_: &Event| Ok(()),
+            )
+            .unwrap();
+        assert!(agents.idle());
+    }
 
     #[test]
     fn nested_activity_registers_and_replays_descendants_under_their_owner() {
@@ -344,6 +384,7 @@ impl Subagents {
     pub(super) fn next_turn(&mut self) {
         self.commands.clear();
         self.working.clear();
+        self.active_turns.clear();
         self.lookups.clear();
         self.pending.clear();
     }
@@ -614,12 +655,23 @@ impl Subagents {
                 }
             }
             "turn/started" => {
+                if let Some(turn) = params["turn"]["id"].as_str().filter(|id| !id.is_empty()) {
+                    self.active_turns.insert(thread.to_owned(), turn.to_owned());
+                } else {
+                    self.active_turns.remove(thread);
+                }
                 self.working.insert(thread.to_owned());
                 if known {
                     event(json!({"type":"turn","thread":thread}), emit)?;
                 }
             }
             "turn/completed" => {
+                if let (Some(active), Some(completed)) = (self.active_turns.get(thread), params["turn"]["id"].as_str())
+                    && active != completed
+                {
+                    return Ok(());
+                }
+                self.active_turns.remove(thread);
                 self.working.remove(thread);
                 if known {
                     let status = match params["turn"]["status"].as_str() {

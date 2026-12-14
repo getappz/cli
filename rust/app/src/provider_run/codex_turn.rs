@@ -482,15 +482,16 @@ fn run_on(
             if requests.values().any(|request| request.wire_id == frame["id"]) {
                 continue;
             }
+            let child_owner = subagents.approval_owner(params, request.is_some_and(|(_, protocol)| protocol == "legacy"));
             if let Some((kind, protocol)) = request
                 && turn_id.is_some() && cancel_deadline.is_none()
-                && if protocol == "legacy" {
+                && (child_owner.is_some() || if protocol == "legacy" {
                     params["conversationId"] == session
                 } else {
                     params["threadId"] == session
                         && ((protocol == "elicitation" && params["turnId"].is_null())
                             || params["turnId"].as_str() == turn_id.as_deref())
-                }
+                })
             {
                 if matches!(protocol, "legacy" | "approval") && approvals.contains(params, kind) {
                     let decision = if protocol == "legacy" { "approved_for_session" } else { "acceptForSession" };
@@ -498,6 +499,8 @@ fn run_on(
                     continue;
                 }
                 let mut projection = params.clone();
+                if let Some(fields) = projection.as_object_mut() { fields.remove("approvalOwnerThreadId"); }
+                if let Some(owner) = child_owner { projection["approvalOwnerThreadId"] = owner.into(); }
                 if protocol == "elicitation" {
                     let acceptance = elicitation::result(params, "accept");
                     // Keep requests under T3's own MCP names interactive without an ownership lookup.

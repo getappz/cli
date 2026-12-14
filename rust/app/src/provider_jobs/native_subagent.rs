@@ -675,6 +675,25 @@ mod tests {
         let nested_task: Value = serde_json::from_str(&nested_task).unwrap();
         assert_eq!(nested_task["threadId"], "thread:subagent:thread:one");
         assert!(nested_task["runId"].is_null());
+        provider_turn::request(
+            &tx,
+            "thread",
+            "run",
+            &native,
+            "nested-approval",
+            "command",
+            &json!({"itemId":"command","approvalOwnerThreadId":"one"}),
+            &at,
+        )
+        .unwrap();
+        let approval: String = tx.query_row("SELECT payload_json FROM orchestration_v2_projection_nodes WHERE node_id='node:runtime-request:nested-approval'", [], |row| row.get(0)).unwrap();
+        let approval: Value = serde_json::from_str(&approval).unwrap();
+        assert_eq!(approval["parentNodeId"], task("one")["id"]);
+        assert_eq!(approval["providerTurnId"], native.turn);
+        assert_eq!(approval["threadId"], "thread");
+        tx.execute("UPDATE orchestration_v2_projection_runtime_requests SET status='resolved',payload_json=json_set(payload_json,'$.decision','accept') WHERE runtime_request_id='nested-approval'", []).unwrap();
+        assert_eq!(interactive::poll(&tx, "run", "nested-approval").unwrap().unwrap()["decision"], "accept");
+        assert!(interactive::poll(&tx, "other-run", "nested-approval").unwrap().is_none());
         let nested_run: Option<String> = tx.query_row(
             "SELECT run_id FROM orchestration_v2_projection_subagents WHERE child_thread_id=?1",
             [nested_thread], |row| row.get(0)).unwrap();

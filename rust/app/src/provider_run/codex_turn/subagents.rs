@@ -25,6 +25,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn approvals_require_the_active_child_turn_and_use_the_outermost_owner() {
+        let mut agents = Subagents::default();
+        agents.children.extend(["child".into(), "nested".into()]);
+        agents.parents.insert("nested".into(), "child".into());
+        agents.active_turns.insert("nested".into(), "new".into());
+        assert_eq!(
+            agents
+                .approval_owner(&json!({"threadId":"nested","turnId":"new"}), false)
+                .as_deref(),
+            Some("child")
+        );
+        assert!(
+            agents
+                .approval_owner(&json!({"threadId":"nested","turnId":"old"}), false)
+                .is_none()
+        );
+        assert!(
+            agents
+                .approval_owner(&json!({"threadId":"unknown","turnId":"new"}), false)
+                .is_none()
+        );
+        assert!(
+            agents
+                .approval_owner(&json!({"threadId":"child","turnId":"new"}), false)
+                .is_none()
+        );
+        assert_eq!(
+            agents
+                .approval_owner(&json!({"conversationId":"nested"}), true)
+                .as_deref(),
+            Some("child")
+        );
+        agents.next_turn();
+        assert!(
+            agents
+                .approval_owner(&json!({"conversationId":"nested"}), true)
+                .is_none()
+        );
+    }
+
+    #[test]
     fn late_child_completion_does_not_end_a_newer_native_turn() {
         let mut agents = Subagents::default();
         agents.children.insert("child".into());
@@ -381,6 +422,23 @@ fn owners(parents: &HashMap<String, String>, thread: &str) -> Vec<String> {
 }
 
 impl Subagents {
+    pub(super) fn approval_owner(&self, params: &Value, legacy: bool) -> Option<String> {
+        let thread = params[if legacy { "conversationId" } else { "threadId" }].as_str()?;
+        if !self.children.contains(thread) || !self.active_turns.contains_key(thread) {
+            return None;
+        }
+        if !legacy && params["turnId"].as_str() != self.active_turns.get(thread).map(String::as_str)
+        {
+            return None;
+        }
+        Some(
+            owners(&self.parents, thread)
+                .last()
+                .map_or(thread, String::as_str)
+                .to_owned(),
+        )
+    }
+
     pub(super) fn next_turn(&mut self) {
         self.commands.clear();
         self.working.clear();

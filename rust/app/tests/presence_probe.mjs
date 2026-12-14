@@ -8,7 +8,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import { buildFixtureCodex, withServer, overHttp } from "./fixtures/paired_server.mjs";
-import { signIn } from "./fixtures/paired_parent.mjs";
+import { signIn, withParent } from "./fixtures/paired_parent.mjs";
 
 const root = NodeURL.fileURLToPath(new URL("../../../", import.meta.url));
 const [binary, output] = process.argv.slice(2);
@@ -21,17 +21,20 @@ await NodeFSP.writeFile(
   "[user]\nname = Offline Probe\nemail = probe@example.invalid\n",
 );
 const report = {
-  base: NodeChildProcess.execFileSync("git", ["rev-parse", "HEAD"], {
+  base: "0cf5fa866d59576eb5775f2330518ca7b5aaf244",
+  sourceHead: NodeChildProcess.execFileSync("git", ["rev-parse", "HEAD"], {
     cwd: root,
     encoding: "utf8",
   }).trim(),
   complete: false,
+  semantics:
+    "Presence observations only; a listed tool or typed failure does not establish successful behavior.",
   counts: "unverified: focused six-method reconstruction, no global RPC/MCP baseline",
   evidence: {},
   limitations: [
     "Provider subscriptions use custom-path fake Codex: typed unsupported replies, not successful provider setup streams.",
     "Update uses an unknown provider and verifies routing/scopes without downloading or installing.",
-    "MCP covers only a threadless read credential: launched-thread, device, preview and delegation visibility remain unverified.",
+    "MCP covers a threadless read credential and a launched full-access fake-Codex thread; other scopes, capabilities and exposure modes remain unverified.",
     "No global RPC enumeration, behavior parity, macOS, live accounts or network-traffic proof.",
   ],
 };
@@ -188,10 +191,63 @@ try {
           `${label} ${tag}: missing typed reply`,
         );
       }
+      for (const tag of ["provider.auth.subscribe", "server.updateProvider"]) {
+        NodeAssert.ok(
+          report.evidence[label][tag].read.some((frame) =>
+            frame.exit?.cause?.some(
+              (cause) => cause.error?._tag === "EnvironmentAuthorizationError",
+            ),
+          ),
+          `${label} ${tag}: missing scope denial`,
+        );
+      }
+      NodeAssert.ok(
+        report.evidence[label]["audit.unknown.control"].full.some((frame) =>
+          frame.exit?.cause?.some((cause) => cause._tag === "Die"),
+        ),
+        `${label}: unknown control did not fail`,
+      );
       report.evidence[label].mcpCompleteness =
         "incomplete: threadless read scope only; no launched-thread/device/preview/delegation visibility proof";
     });
+    await withParent(
+      native,
+      { scratch, template, offline: true, settings, runtimeMode: "full-access" },
+      async ({ agent }) => {
+        const tools = await agent.tools();
+        NodeAssert.ok(
+          Array.isArray(tools) && tools.length > 0,
+          `${label}: missing launched-thread tool list`,
+        );
+        report.evidence[label].launchedThreadTools = tools.map((tool) => tool.name).sort();
+        for (const name of ["delegate_task", "task_status", "task_cancel"]) {
+          NodeAssert.ok(
+            report.evidence[label].launchedThreadTools.includes(name),
+            `${label}: missing ${name}`,
+          );
+        }
+        report.evidence[label].mcpCompleteness =
+          "incomplete: threadless read and launched full-access thread listed; device/preview capability visibility and global RPC baseline remain unverified";
+      },
+    );
   }
+  const difference = (left, right) => left.filter((name) => !right.includes(name));
+  report.scopedMcpPresence = Object.fromEntries(
+    ["threadlessTools", "launchedThreadTools"].map((scope) => {
+      const node = report.evidence.node[scope];
+      const rust = report.evidence.rust[scope];
+      NodeAssert.ok(Array.isArray(node) && Array.isArray(rust), `${scope}: missing listing`);
+      return [
+        scope,
+        {
+          node: node.length,
+          rust: rust.length,
+          nodeOnly: difference(node, rust),
+          rustOnly: difference(rust, node),
+        },
+      ];
+    }),
+  );
 } catch (error) {
   report.error = error.stack;
   process.exitCode = 1;

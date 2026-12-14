@@ -1,6 +1,7 @@
 {
   "base": "0cf5fa866d59576eb5775f2330518ca7b5aaf244",
   "complete": false,
+  "semantics": "Presence observations only; a listed tool or typed failure does not establish successful behavior.",
   "counts": "unverified: focused six-method reconstruction, no global RPC/MCP baseline",
   "evidence": {
     "node": {
@@ -144,7 +145,7 @@
               "cause": [
                 {
                   "_tag": "Interrupt",
-                  "fiberId": 1857
+                  "fiberId": 1896
                 }
               ]
             }
@@ -164,7 +165,7 @@
               "cause": [
                 {
                   "_tag": "Interrupt",
-                  "fiberId": 1884
+                  "fiberId": 1923
                 }
               ]
             }
@@ -191,7 +192,7 @@
               "cause": [
                 {
                   "_tag": "Interrupt",
-                  "fiberId": 1911
+                  "fiberId": 1950
                 }
               ]
             }
@@ -216,7 +217,7 @@
               "cause": [
                 {
                   "_tag": "Interrupt",
-                  "fiberId": 1972
+                  "fiberId": 2011
                 }
               ]
             }
@@ -238,7 +239,7 @@
                   "refName": "master",
                   "hasWorkingTreeChanges": false,
                   "workingTree": {
-                    "rootPath": "<scratch>\\home-8hLuSD\\workspace",
+                    "rootPath": "<scratch>\\home-v16iz0\\workspace",
                     "files": [],
                     "insertions": 0,
                     "deletions": 0
@@ -256,7 +257,7 @@
               "cause": [
                 {
                   "_tag": "Interrupt",
-                  "fiberId": 2021
+                  "fiberId": 2060
                 }
               ]
             }
@@ -276,7 +277,7 @@
                   "refName": "master",
                   "hasWorkingTreeChanges": false,
                   "workingTree": {
-                    "rootPath": "<scratch>\\home-8hLuSD\\workspace",
+                    "rootPath": "<scratch>\\home-v16iz0\\workspace",
                     "files": [],
                     "insertions": 0,
                     "deletions": 0
@@ -294,7 +295,7 @@
               "cause": [
                 {
                   "_tag": "Interrupt",
-                  "fiberId": 2132
+                  "fiberId": 2171
                 }
               ]
             }
@@ -397,7 +398,90 @@
         "watch_pull_request",
         "write_pull_request_guides"
       ],
-      "mcpCompleteness": "incomplete: threadless read scope only; no launched-thread/device/preview/delegation visibility proof"
+      "mcpCompleteness": "incomplete: threadless read and launched full-access thread listed; device/preview capability visibility and global RPC baseline remain unverified",
+      "launchedThreadTools": [
+        "comment_on_issue",
+        "create_issue",
+        "create_threads",
+        "delegate_task",
+        "delete_scheduled_task",
+        "device_close",
+        "device_list",
+        "device_open",
+        "device_screenshot",
+        "html_preview",
+        "html_render",
+        "link_issue",
+        "link_pull_request",
+        "link_pull_requests",
+        "list_issues",
+        "list_scheduled_tasks",
+        "list_thread_issues",
+        "list_thread_pull_requests",
+        "orchestrator_capabilities",
+        "preview_act",
+        "preview_dialog",
+        "preview_evaluate",
+        "preview_navigate",
+        "preview_open",
+        "preview_recording_start",
+        "preview_recording_stop",
+        "preview_resize",
+        "preview_set_appearance",
+        "preview_snapshot",
+        "preview_status",
+        "preview_wait_for",
+        "read_issue",
+        "read_pull_request_guide",
+        "request_secret",
+        "run_scheduled_task_now",
+        "schedule_task",
+        "send_to_user",
+        "set_issue_state",
+        "t3_attachment_discard",
+        "t3_attachment_prepare_upload",
+        "t3_environment_preferences_update",
+        "t3_environment_read",
+        "t3_mcp_server_update",
+        "t3_mcp_servers_read",
+        "t3_pending_request",
+        "t3_preview_close",
+        "t3_preview_list",
+        "t3_project_clone",
+        "t3_project_create",
+        "t3_project_delete",
+        "t3_project_list",
+        "t3_project_read",
+        "t3_project_update",
+        "t3_queue",
+        "t3_submit_output",
+        "t3_theme_read",
+        "t3_theme_set",
+        "t3_thread_configure",
+        "t3_thread_interrupt",
+        "t3_thread_launch",
+        "t3_thread_list",
+        "t3_thread_organize",
+        "t3_thread_read",
+        "t3_thread_search",
+        "t3_thread_send",
+        "t3_thread_send_attachments",
+        "t3_thread_transfer",
+        "t3_thread_update",
+        "t3_thread_wait",
+        "t3_workflow_stop",
+        "t3_worktree_handoff",
+        "t3_worktree_list",
+        "t3_worktree_status",
+        "task_cancel",
+        "task_status",
+        "unlink_issue",
+        "unlink_pull_request",
+        "unlink_pull_requests",
+        "unwatch_pull_request",
+        "watch_pull_request",
+        "write_pull_request_guides"
+      ]
     },
     "rust": {
       "provider.auth.subscribe": {
@@ -637,7 +721,7 @@
                     "files": [],
                     "insertions": 0,
                     "deletions": 0,
-                    "rootPath": "C:/Users/shiva/AppData/Local/Temp/t3-presence-1zsiiG/home-equTaD/workspace"
+                    "rootPath": "C:/Users/shiva/AppData/Local/Temp/t3-presence-J2duKy/home-Vd3Kgy/workspace"
                   }
                 },
                 "remote": null
@@ -675,7 +759,7 @@
                     "files": [],
                     "insertions": 0,
                     "deletions": 0,
-                    "rootPath": "C:/Users/shiva/AppData/Local/Temp/t3-presence-1zsiiG/home-equTaD/workspace"
+                    "rootPath": "C:/Users/shiva/AppData/Local/Temp/t3-presence-J2duKy/home-Vd3Kgy/workspace"
                   }
                 },
                 "remote": null
@@ -794,13 +878,133 @@
         "watch_pull_request",
         "write_pull_request_guides"
       ],
-      "mcpCompleteness": "incomplete: threadless read scope only; no launched-thread/device/preview/delegation visibility proof"
+      "mcpCompleteness": "incomplete: threadless read and launched full-access thread listed; device/preview capability visibility and global RPC baseline remain unverified",
+      "launchedThreadTools": [
+        "ci_logs",
+        "ci_rerun",
+        "comment_on_issue",
+        "create_issue",
+        "create_threads",
+        "delegate_task",
+        "delete_scheduled_task",
+        "html_preview",
+        "html_render",
+        "link_issue",
+        "link_pull_request",
+        "link_pull_requests",
+        "list_issues",
+        "list_scheduled_tasks",
+        "list_thread_issues",
+        "list_thread_pull_requests",
+        "orchestrator_capabilities",
+        "pull_request_create",
+        "pull_request_list",
+        "pull_request_merge",
+        "pull_request_read",
+        "pull_request_respond",
+        "pull_request_review",
+        "pull_request_update",
+        "read_issue",
+        "read_pull_request_guide",
+        "request_secret",
+        "run_scheduled_task_now",
+        "schedule_task",
+        "send_to_user",
+        "set_issue_state",
+        "t3_attachment_discard",
+        "t3_attachment_prepare_upload",
+        "t3_environment_preferences_update",
+        "t3_environment_read",
+        "t3_mcp_server_update",
+        "t3_mcp_servers_read",
+        "t3_pending_request",
+        "t3_preview_close",
+        "t3_preview_list",
+        "t3_project_clone",
+        "t3_project_create",
+        "t3_project_delete",
+        "t3_project_list",
+        "t3_project_read",
+        "t3_project_update",
+        "t3_queue",
+        "t3_submit_output",
+        "t3_theme_read",
+        "t3_theme_set",
+        "t3_thread_configure",
+        "t3_thread_interrupt",
+        "t3_thread_launch",
+        "t3_thread_list",
+        "t3_thread_organize",
+        "t3_thread_read",
+        "t3_thread_search",
+        "t3_thread_send",
+        "t3_thread_send_attachments",
+        "t3_thread_transfer",
+        "t3_thread_update",
+        "t3_thread_wait",
+        "t3_workflow",
+        "t3_workflow_stop",
+        "t3_worktree_list",
+        "t3_worktree_status",
+        "task_cancel",
+        "task_status",
+        "unlink_issue",
+        "unlink_pull_request",
+        "unlink_pull_requests",
+        "unwatch_pull_request",
+        "watch_pull_request",
+        "write_pull_request_guides"
+      ]
     }
   },
   "limitations": [
     "Provider subscriptions use custom-path fake Codex: typed unsupported replies, not successful provider setup streams.",
     "Update uses an unknown provider and verifies routing/scopes without downloading or installing.",
-    "MCP covers only a threadless read credential: launched-thread, device, preview and delegation visibility remain unverified.",
+    "MCP covers a threadless read credential and a launched full-access fake-Codex thread; other scopes, capabilities and exposure modes remain unverified.",
     "No global RPC enumeration, behavior parity, macOS, live accounts or network-traffic proof."
-  ]
+  ],
+  "scopedMcpPresence": {
+    "threadlessTools": {
+      "node": 62,
+      "rust": 63,
+      "nodeOnly": [],
+      "rustOnly": ["request_secret"]
+    },
+    "launchedThreadTools": {
+      "node": 81,
+      "rust": 74,
+      "nodeOnly": [
+        "device_close",
+        "device_list",
+        "device_open",
+        "device_screenshot",
+        "preview_act",
+        "preview_dialog",
+        "preview_evaluate",
+        "preview_navigate",
+        "preview_open",
+        "preview_recording_start",
+        "preview_recording_stop",
+        "preview_resize",
+        "preview_set_appearance",
+        "preview_snapshot",
+        "preview_status",
+        "preview_wait_for",
+        "t3_worktree_handoff"
+      ],
+      "rustOnly": [
+        "ci_logs",
+        "ci_rerun",
+        "pull_request_create",
+        "pull_request_list",
+        "pull_request_merge",
+        "pull_request_read",
+        "pull_request_respond",
+        "pull_request_review",
+        "pull_request_update",
+        "t3_workflow"
+      ]
+    }
+  },
+  "sourceHead": "d9685e01ff6a57f9f42bdd65af0f4037b8d4f7cd"
 }

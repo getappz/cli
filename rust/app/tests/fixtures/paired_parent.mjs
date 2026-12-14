@@ -97,8 +97,12 @@ export async function signIn({ origin, cli }, scopes = []) {
 }
 
 /** Starts one server with one running parent thread and runs `run` as that thread. */
-export async function withParent(native, { scratch, settings, runtimeMode, scopes = [] }, run) {
-  await withServer(native, { scratch, settings }, async (server) => {
+export async function withParent(
+  native,
+  { scratch, settings, runtimeMode, scopes = [], template, offline = false },
+  run,
+) {
+  await withServer(native, { scratch, settings, template, offline }, async (server) => {
     const { state, env, mcpFile, restart, logs } = server;
     const children = [];
     try {

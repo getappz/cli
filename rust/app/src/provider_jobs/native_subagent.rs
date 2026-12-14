@@ -248,7 +248,7 @@ fn spawn(
     let instance = run["providerInstanceId"].clone();
     let reported = change["model"]
         .as_str()
-        .map(|model| selection(&instance, model, &change["effort"], &Value::Null));
+        .map(|model| selection(&instance, model, &change["effort"], &change["tier"]));
     // A child's effort can differ from the parent's. Until Codex reports it, show none.
     let model_selection = reported.clone().unwrap_or_else(|| {
         let mut inherited = run["modelSelection"].clone();
@@ -541,11 +541,11 @@ mod tests {
         // Multi-agent v1 names the model and the prompt when the spawn completes.
         apply(
             json!({"type":"spawn","thread":"one","item":"call:one","toolCall":"call","prompt":"Read package.json",
-            "title":null,"model":"gpt-5-mini","effort":"medium"}),
+            "title":null,"model":"gpt-5-mini","effort":"medium","tier":"fast"}),
         );
         assert_eq!(
             task("one")["modelSelection"],
-            json!({"instanceId":"codex","model":"gpt-5-mini","options":[{"id":"reasoningEffort","value":"medium"}]})
+            json!({"instanceId":"codex","model":"gpt-5-mini","options":[{"id":"reasoningEffort","value":"medium"},{"id":"serviceTier","value":"fast"}]})
         );
         apply(json!({"type":"message","thread":"one","item":"reply","text":"It is private."}));
         apply(

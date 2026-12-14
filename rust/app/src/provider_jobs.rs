@@ -1160,6 +1160,7 @@ fn prepare_submission(
         }
         let mut sel = selected.cloned()
             .unwrap_or_else(|| json!({"instanceId":"codex","model":"gpt-6-astra"}));
+        let automatic_selection = sel["model"].as_str() == Some("auto");
         let instance = sel["instanceId"]
             .as_str()
             .ok_or("Missing provider instance")?
@@ -1196,7 +1197,7 @@ fn prepare_submission(
             [&tid], |row| row.get(0))? {
             return Err(THREAD_ID_TAKEN.into());
         }
-        if args["modelSelection"].is_null() && prompt.is_some()
+        if (args["modelSelection"].is_null() || automatic_selection) && prompt.is_some()
             && let Some((fallback, fallback_provider)) =
                 quota_fallback(
                     dir,

@@ -152,7 +152,12 @@ impl Client {
                         let abandons_auth = wire["method"] == "Network.requestWillBeSent"
                             && wire["params"]["type"] == "Document"
                             && main_frame.is_some()
-                            && wire["params"]["frameId"].as_str() == main_frame.as_deref();
+                            && wire["params"]["frameId"].as_str() == main_frame.as_deref()
+                            && wire["params"]["request"]["url"].as_str()
+                                .and_then(|raw| url::Url::parse(raw).ok())
+                                .is_none_or(|url| matches!(url.scheme(),
+                                    "about" | "blob" | "chrome" | "data" | "devtools" | "file"
+                                    | "filesystem" | "http" | "https" | "javascript" | "view-source"));
                         if wire["method"] == "Fetch.requestPaused" || (wire["method"] == "Fetch.authRequired" && !state.borrow().1.is_null()) {
                             sequence += 1;
                             let auth = wire["method"] == "Fetch.authRequired";
@@ -449,7 +454,7 @@ impl Client {
 mod tests {
     use super::*;
     #[tokio::test]
-    async fn main_navigation_abandons_auth_but_subframe_navigation_does_not() {
+    async fn main_navigation_abandons_auth_but_subframes_and_app_links_do_not() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("ws://{}", listener.local_addr().unwrap());
         let (navigate, navigation) = oneshot::channel();
@@ -469,6 +474,7 @@ mod tests {
             navigation.await.unwrap();
             for wire in [
                 json!({"method":"Network.requestWillBeSent","params":{"type":"Document","frameId":"child"}}),
+                json!({"method":"Network.requestWillBeSent","params":{"type":"Document","frameId":"main","request":{"url":"mailto:person@example.test"}}}),
                 json!({"method":"Fetch.authRequired","params":{"requestId":"second",
                     "authChallenge":{"origin":"https://example.test"}}}),
             ] {

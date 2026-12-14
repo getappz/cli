@@ -455,6 +455,35 @@ pub(super) fn apply(
             task["updatedAt"] = at.into();
             save_state(tx, &task, at)
         }
+        Some("reasoning") => {
+            let Some(native_item) = change["item"].as_str() else { return Ok(()) };
+            let child = task["childThreadId"].as_str().unwrap_or_default();
+            let root = format!("{}:thread-root", task["id"].as_str().unwrap_or_default());
+            for stream in ["summary", "content"] {
+                for (index, part) in change[stream].as_array().into_iter().flatten().enumerate() {
+                    let Some(text) = part.as_str().filter(|text| !text.is_empty()) else { continue };
+                    let id = format!("{}:reasoning:{native_item}:{stream}:{index}", task["id"].as_str().unwrap_or_default());
+                    let item_id = format!("turn-item:{id}");
+                    let previous = record(tx,
+                        "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE turn_item_id=?1", &item_id)?;
+                    let ordinal = match &previous {
+                        Some(item) => item["ordinal"].as_i64().unwrap_or_default(),
+                        None => next_ordinal(tx, child)?,
+                    };
+                    let started = previous.as_ref().and_then(|item| item["startedAt"].as_str()).unwrap_or(at);
+                    let native_ref = json!({"driver":"codex","nativeId":native_item,"strength":"strong"});
+                    save_node(tx, &json!({"id":id,"threadId":child,"runId":null,"parentNodeId":root,
+                        "rootNodeId":root,"kind":"reasoning","status":"completed","countsForRun":false,
+                        "providerThreadId":task["providerThreadId"],"providerTurnId":null,"nativeItemRef":native_ref,
+                        "runtimeRequestId":null,"checkpointScopeId":null,"startedAt":started,"completedAt":at}), at)?;
+                    save_item(tx, &json!({"id":item_id,"threadId":child,"runId":null,"nodeId":id,
+                        "providerThreadId":task["providerThreadId"],"providerTurnId":null,"nativeItemRef":native_ref,
+                        "parentItemId":null,"ordinal":ordinal,"type":"reasoning","status":"completed","title":null,
+                        "startedAt":started,"completedAt":at,"updatedAt":at,"text":text,"streaming":false}), at)?;
+                }
+            }
+            Ok(())
+        }
         Some("message") => {
             let (Some(item), Some(text)) = (change["item"].as_str(), change["text"].as_str())
             else {
@@ -551,6 +580,16 @@ mod tests {
         apply(
             json!({"type":"message","thread":"one","item":"comment","text":"Finishing up.","final":false}),
         );
+        assert_eq!(task("one")["result"], "It is private.");
+        let reasoning = json!({"type":"reasoning","thread":"one","item":"thought",
+            "summary":["Checking.",""],"content":["Detailed reasoning."]});
+        apply(reasoning.clone());
+        apply(reasoning);
+        let thoughts: Vec<String> = tx.prepare(
+            "SELECT json_extract(payload_json,'$.text') FROM orchestration_v2_projection_turn_items
+             WHERE thread_id='thread:subagent:thread:one' AND type='reasoning' ORDER BY ordinal").unwrap()
+            .query_map([], |row| row.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(thoughts, ["Checking.", "Detailed reasoning."]);
         assert_eq!(task("one")["result"], "It is private.");
         apply(json!({"type":"status","thread":"one","status":"completed"}));
         assert_eq!(

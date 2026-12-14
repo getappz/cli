@@ -95,6 +95,8 @@ pub fn run(args: &[String]) {
                         notification("turn/completed", &session, json!({"turn":{"id":TURN,"status":"completed"}}));
                     }
                     notification("turn/started", "child-one", json!({"turn":{"id":"one"}}));
+                    notification("item/completed", "child-one", json!({"turnId":"one","item":{
+                        "id":"thought","type":"reasoning","summary":["Checking.",""],"content":["Detailed reasoning."]}}));
                     notification("item/completed", "child-one",
                         json!({"turnId":"one","item":{"id":"reply","type":"agentMessage","text":"It is private.","phase":"final_answer"}}));
                     notification("item/completed", "child-one",

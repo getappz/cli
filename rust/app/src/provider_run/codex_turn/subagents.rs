@@ -380,6 +380,13 @@ impl Subagents {
                     )?;
                 }
             }
+            "item/completed" if known && params["item"]["type"] == "reasoning" => {
+                let item = &params["item"];
+                if let Some(id) = item["id"].as_str() {
+                    event(json!({"type":"reasoning","thread":thread,"item":id,
+                        "summary":item["summary"],"content":item["content"]}), emit)?;
+                }
+            }
             "item/completed" if known && params["item"]["type"] == "agentMessage" => {
                 let item = &params["item"];
                 if let (Some(id), Some(text)) = (item["id"].as_str(), item["text"].as_str())

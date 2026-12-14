@@ -90,6 +90,13 @@ mod tests {
             .unwrap();
         children
             .notification(
+                "thread/settings/updated",
+                &json!({"threadId":"child","threadSettings":{"model":"updated"}}),
+                &mut emit,
+            )
+            .unwrap();
+        children
+            .notification(
                 "model/rerouted",
                 &json!({"threadId":"child","toModel":"latest"}),
                 &mut emit,
@@ -123,6 +130,19 @@ mod tests {
             ]
         );
         assert!(children.lookups.is_empty());
+        children.notification(
+            "thread/settings/updated",
+            &json!({"threadId":"child","threadSettings":{"model":"cleared","effort":null}}),
+            &mut |_| Ok(()),
+        ).unwrap();
+        assert_eq!(children.selections["child"]["effort"], Value::Null);
+        assert_eq!(children.selections["child"]["tier"], "fast");
+        children.notification(
+            "thread/settings/updated",
+            &json!({"threadId":"child","threadSettings":{"model":"cleared","serviceTier":null}}),
+            &mut |_| Ok(()),
+        ).unwrap();
+        assert_eq!(children.selections["child"]["tier"], Value::Null);
     }
 
     #[test]
@@ -308,11 +328,16 @@ impl Subagents {
                     .map(str::trim)
                     .filter(|model| !model.is_empty())
                 {
-                    let selection = json!({"type":"model","thread":thread,"model":model,
-                        "effort":settings["effort"],"tier":settings["serviceTier"]});
-                    self.selections.insert(thread.to_owned(), selection.clone());
+                    let selection = self.selections.entry(thread.to_owned())
+                        .or_insert_with(|| json!({"type":"model","thread":thread,"effort":null,"tier":null}));
+                    selection["model"] = model.into();
+                    for (source, target) in [("effort", "effort"), ("serviceTier", "tier")] {
+                        if let Some(value) = settings.get(source) {
+                            selection[target] = value.clone();
+                        }
+                    }
                     if known {
-                        event(selection, emit)?;
+                        event(selection.clone(), emit)?;
                     }
                 }
             }

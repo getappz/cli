@@ -15,17 +15,42 @@ pub fn run(args: &[String]) {
     let mut config = Value::Null;
     let mut missing_completion = false;
     let mut snapshot_reads = 0;
+    let mut subagent_recovery = false;
     for line in std::io::stdin().lock().lines() {
         let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
         let params = &request["params"];
         let id = &request["id"];
         match request["method"].as_str() {
             Some("initialize") => println!("{}", json!({"id":id,"result":{}})),
+            // The second child of "fixture subagents" names its model only on the resume retry.
+            Some("thread/read") if params["threadId"] == "child-two" => {
+                println!("{}", json!({"id":id,"result":{"thread":{"id":"child-two"}}}));
+            }
+            Some("thread/resume") if params["threadId"] == "child-two" => {
+                notification("item/completed", "child-two",
+                    json!({"turnId":"two","item":{"id":"reply","type":"agentMessage","text":"Hello."}}));
+                if !subagent_recovery {
+                    notification("item/completed", &session, json!({"turnId":TURN,"item":{
+                        "id":"wait","type":"collabAgentToolCall","tool":"wait",
+                        "agentsStates":{"child-two":{"status":"completed","message":"Hello."}}}}));
+                }
+                println!("{}", json!({"id":id,"result":{"thread":{"id":"child-two"},"model":"gpt-6","reasoningEffort":"low"}}));
+            }
             Some("thread/start" | "thread/resume") => {
                 resumed = request["method"] == "thread/resume";
                 session = params["threadId"].as_str().unwrap_or(SESSION).into();
                 config = params["config"].clone();
                 println!("{}", json!({"id":id,"result":{"thread":{"id":session}}}));
+            }
+            Some("thread/read") if subagent_recovery => {
+                snapshot_reads += 1;
+                let items = if snapshot_reads == 1 { json!([]) } else { json!([
+                    {"id":"wait","type":"collabAgentToolCall","tool":"wait",
+                     "agentsStates":{"child-one":{"status":"completed","message":"It is private."}}},
+                    {"id":"done","type":"subAgentActivity","kind":"completed","agentThreadId":"child-two"}
+                ]) };
+                println!("{}", json!({"id":id,"result":{"thread":{"id":session,"turns":[
+                    {"id":TURN,"status":"completed","items":items}]}}}));
             }
             Some("thread/read") if missing_completion => {
                 assert_eq!(params["threadId"], session);
@@ -50,6 +75,41 @@ pub fn run(args: &[String]) {
                     notification("model/rerouted", &session,
                         json!({"turnId":TURN,"fromModel":"gpt-5","toModel":"gpt-5.4-mini","reason":"highRiskCyberActivity"}));
                     notification("turn/completed", &session, json!({"turn":{"id":TURN,"status":"completed"}}));
+                    continue;
+                }
+                if matches!(params["input"][0]["text"].as_str(), Some("fixture subagents" | "fixture recovered subagents")) {
+                    subagent_recovery = params["input"][0]["text"] == "fixture recovered subagents";
+                    println!("{}", json!({"id":id,"result":{"turn":{"id":TURN}}}));
+                    notification("item/completed", &session, json!({"turnId":TURN,"item":{
+                        "id":"spawn","type":"collabAgentToolCall","tool":"spawnAgent","status":"completed",
+                        "receiverThreadIds":["child-one"],"prompt":"Read package.json","model":"gpt-5.4-mini",
+                        "reasoningEffort":"medium","agentsStates":{"child-one":{"status":"running","message":null}}}}));
+                    notification("item/started", &session, json!({"turnId":TURN,"item":{
+                        "id":"activity","type":"subAgentActivity","kind":"started",
+                        "agentThreadId":"child-two","agentPath":"/root/say_hello"}}));
+                    notification("turn/started", "child-two", json!({"turn":{"id":"two"}}));
+                    // The parent ends first; both children report afterwards.
+                    notification("item/completed", &session,
+                        json!({"turnId":TURN,"item":{"id":"answer","type":"agentMessage","text":"Delegated"}}));
+                    if !subagent_recovery {
+                        notification("turn/completed", &session, json!({"turn":{"id":TURN,"status":"completed"}}));
+                    }
+                    notification("turn/started", "child-one", json!({"turn":{"id":"one"}}));
+                    notification("item/started", "child-one", json!({"turnId":"one","item":{
+                        "id":"cmd","type":"commandExecution","command":"pwd","status":"inProgress"}}));
+                    notification("item/commandExecution/outputDelta", "child-one", json!({"turnId":"one","itemId":"cmd","delta":"workspace\n"}));
+                    notification("item/completed", "child-one", json!({"turnId":"one","item":{
+                        "id":"cmd","type":"commandExecution","command":"pwd","status":"completed","exitCode":0}}));
+                    notification("item/completed", "child-one", json!({"turnId":"one","item":{
+                        "id":"tool","type":"mcpToolCall","server":"docs","tool":"search","arguments":{"q":"x"},"result":{"content":[]}}}));
+                    notification("item/completed", "child-one", json!({"turnId":"one","item":{
+                        "id":"thought","type":"reasoning","summary":["Checking.",""],"content":["Detailed reasoning."]}}));
+                    notification("item/completed", "child-one",
+                        json!({"turnId":"one","item":{"id":"reply","type":"agentMessage","text":"It is private.","phase":"final_answer"}}));
+                    notification("item/completed", "child-one",
+                        json!({"turnId":"one","item":{"id":"comment","type":"agentMessage","text":"Finishing up.","phase":"commentary"}}));
+                    if subagent_recovery { continue; }
+                    notification("turn/completed", "child-one", json!({"turn":{"id":"one","status":"completed"}}));
                     continue;
                 }
                 if params["input"][0]["text"] == "fixture missing completion" {

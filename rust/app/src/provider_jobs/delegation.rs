@@ -983,7 +983,7 @@ pub(super) fn drop_wakes(
 }
 
 /// The first non-empty line, cut as Node's `subagentThreadTitle` cuts it.
-fn child_title(parent: &str, title: Option<&str>, task: &str, ordinal: i64) -> String {
+pub(super) fn child_title(parent: &str, title: Option<&str>, task: &str, ordinal: i64) -> String {
     let Some(detail) = title
         .or(Some(task))
         .map(str::trim)

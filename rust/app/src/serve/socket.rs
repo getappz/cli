@@ -550,6 +550,7 @@ async fn process(
     connector: Arc<crate::connect_cli::reachability::ConnectorState>,
 ) {
     let activity = authority.activity.connect();
+    let profile_reporter = authority.previews.reporter();
     let mut pending: Option<Pending> = None;
     let mut updating: Option<update::Update> = None;
     let mut streams = subscriptions::Subscriptions::new(lifecycle, http_sources);
@@ -2571,6 +2572,15 @@ async fn process(
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "preview.reportProfiles" {
+                    if !authority.has_scope(&sid, "preview:operate") {
+                        scope_denied(id, "preview:operate")
+                    } else {
+                        match profile_reporter.report(authority.dir(), &input["payload"]) {
+                            Ok(value) => exit(id, Some(value)),
+                            Err(_) => exit(id, None),
+                        }
+                    }
                 } else if let Some((tag, scope)) = input["tag"]
                     .as_str()
                     .and_then(|tag| Some((tag.to_owned(), preview_sessions::scope(tag)?)))
@@ -2583,7 +2593,12 @@ async fn process(
                         if !a.has_scope(&session, scope) {
                             return scope_denied(&request_id, scope);
                         }
-                        match a.previews.call(&tag, &payload) {
+                        let result = if tag == "preview.clearProfile" {
+                            preview_sessions::clear_profile(a.dir(), &payload)
+                        } else {
+                            a.previews.call(&tag, &payload)
+                        };
+                        match result {
                             Ok(value) => exit(&request_id, Some(value)),
                             Err(Value::Null) => exit(&request_id, None),
                             Err(cause) => failure(&request_id, cause),

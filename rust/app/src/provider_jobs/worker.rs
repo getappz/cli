@@ -392,6 +392,10 @@ fn is_rate_limit_error(message: &str) -> bool {
         || lower.contains("rate_limit")
         || lower.contains("too many requests")
         || lower.contains("usage limit")
+        || lower.contains("credit balance is too low")
+        || lower.contains("out of credits")
+        || lower.contains("out of extra usage")
+        || lower.contains("hit your limit")
         || lower.contains("insufficient_quota")
         || lower.contains("quota")
 }
@@ -411,7 +415,7 @@ fn try_failover_same_turn(dir: &Path, rid: &str, reason: &str) -> Option<String>
     let overrides = &policy.settings["projectSettingsOverrides"][&project_id];
     let plan = crate::auto_router::plan_for_settings(
         dir,
-        &policy.settings,
+        &policy,
         Some(overrides),
         "",
         false,

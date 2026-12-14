@@ -2,9 +2,9 @@ use super::{Provider, Result, rank, resolve_instance, settings};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-pub(super) struct ExecutionPolicy {
+pub(crate) struct ExecutionPolicy {
     document: Value,
-    pub(super) settings: Value,
+    pub(crate) settings: Value,
 }
 
 impl ExecutionPolicy {
@@ -90,7 +90,7 @@ impl ExecutionPolicy {
 
     /// The instance's provider and executable, plus the instance settings after the policy's
     /// pins, so launch configuration and environment come from the policy-adjusted item.
-    pub(super) fn driver(&self, instance: &str) -> Result<(Provider, PathBuf, Value)> {
+    pub(crate) fn driver(&self, instance: &str) -> Result<(Provider, PathBuf, Value)> {
         let resolve = |item: &Value| {
             let (provider, executable) = resolve_instance(item, instance, false)?;
             Ok((provider, executable, item.clone()))

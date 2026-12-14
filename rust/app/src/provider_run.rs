@@ -819,6 +819,16 @@ impl Transcript {
             }),
             _ => None,
         };
+        if provider == Provider::Claude && kind == "assistant"
+            && row["parent_tool_use_id"].is_null()
+            && row["is_api_error_message"] == true
+        {
+            if row["api_error_status"] == 429 || row["error"] == "rate_limit" {
+                return Err("Claude API rate limit reached".into());
+            }
+            return Err(text.filter(|text| !text.trim().is_empty())
+                .unwrap_or_else(|| "Claude reported an API error".into()));
+        }
         if let Some(text) = text.filter(|s| !s.trim().is_empty()) {
             emit(&Event::AssistantText(text.clone()))?;
             self.messages.push(text);
@@ -841,7 +851,15 @@ impl Transcript {
                     return Err(CONVERSATION_LOST.into());
                 }
                 if row["is_error"] == true || row["subtype"] != "success" {
-                    return Err("Claude reported a failed turn".into());
+                    if row["api_error_status"] == 429 {
+                        return Err("Claude API rate limit reached".into());
+                    }
+                    let details = row["result"].as_str().into_iter()
+                        .chain(row["errors"].as_array().into_iter().flatten().filter_map(Value::as_str))
+                        .filter(|text| !text.trim().is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    return Err(if details.is_empty() { "Claude reported a failed turn".into() } else { details });
                 }
                 if let Some(text) = row["result"].as_str().filter(|s| !s.trim().is_empty()) {
                     self.final_text = Some(text.into());
@@ -1341,6 +1359,36 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(models, ["claude-opus-4-6-20260205", "someones-model"]);
+    }
+
+    #[test]
+    fn claude_surfaces_credit_errors_without_emitting_a_reply() {
+        let message = "Credit balance is too low";
+        for row in [
+            json!({
+                "type": "assistant", "is_api_error_message": true,
+                "message": {"content": [{"type": "text", "text": message}]}
+            }),
+            json!({"type": "result", "subtype": "success", "is_error": true, "result": message}),
+            json!({"type": "result", "subtype": "error_during_execution", "errors": [message]}),
+        ] {
+            let mut state = Transcript {
+                session: None,
+                started: false,
+                cursor: None,
+                messages: Vec::new(),
+                final_text: None,
+                complete: false,
+                context_tokens: None,
+                claude_request_at: SystemTime::now(),
+                prompt_cache_expires_at: None,
+                claude_calls: Default::default(),
+            };
+            let error = state
+                .record(Provider::Claude, row, &mut |_| panic!("error emitted as a reply"))
+                .unwrap_err();
+            assert!(error.contains(message), "{error}");
+        }
     }
 
     #[test]

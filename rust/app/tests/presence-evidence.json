@@ -1,0 +1,806 @@
+{
+  "base": "0cf5fa866d59576eb5775f2330518ca7b5aaf244",
+  "complete": false,
+  "counts": "unverified: focused six-method reconstruction, no global RPC/MCP baseline",
+  "evidence": {
+    "node": {
+      "provider.auth.subscribe": {
+        "full": [
+          {
+            "_tag": "Exit",
+            "requestId": "1",
+            "exit": {
+              "_tag": "Failure",
+              "cause": [
+                {
+                  "_tag": "Fail",
+                  "error": {
+                    "_tag": "ProviderSetupError",
+                    "instanceId": "codex",
+                    "operation": "subscribe",
+                    "detail": "This provider does not support sign-in in T3 Code."
+                  }
+                }
+              ]
+            }
+          }
+        ],
+        "read": [
+          {
+            "_tag": "Exit",
+            "requestId": "1",
+            "exit": {
+              "_tag": "Failure",
+              "cause": [
+                {
+                  "_tag": "Fail",
+                  "error": {
+                    "_tag": "EnvironmentAuthorizationError",
+                    "message": "The authenticated token is missing required scope: providers:manage.",
+                    "requiredScope": "orchestration:operate",
+                    "requiredPermission": "providers:manage"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "provider.install.subscribe": {
+        "full": [
+          {
+            "_tag": "Exit",
+            "requestId": "1",
+            "exit": {
+              "_tag": "Failure",
+              "cause": [
+                {
+                  "_tag": "Fail",
+                  "error": {
+                    "_tag": "ProviderSetupError",
+                    "instanceId": "codex",
+                    "operation": "observe-install",
+                    "detail": "Choose managed setup to install Codex in T3 Code."
+                  }
+                }
+              ]
+            }
+          }
+        ],
+        "read": [
+          {
+            "_tag": "Exit",
+            "requestId": "1",
+            "exit": {
+              "_tag": "Failure",
+              "cause": [
+                {
+                  "_tag": "Fail",
+                  "error": {
+                    "_tag": "ProviderSetupError",
+                    "instanceId": "codex",
+                    "operation": "observe-install",
+                    "detail": "Choose managed setup to install Codex in T3 Code."
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "server.updateProvider": {
+        "full": [
+          {
+            "_tag": "Exit",
+            "requestId": "1",
+            "exit": {
+              "_tag": "Failure",
+              "cause": [
+                {
+                  "_tag": "Fail",
+                  "error": {
+                    "_tag": "ServerProviderUpdateError",
+                    "provider": "audit-unknown",
+                    "reason": "This provider does not support one-click updates."
+                  }
+                }
+              ]
+            }
+          }
+        ],
+        "read": [
+          {
+            "_tag": "Exit",
+            "requestId": "1",
+            "exit": {
+              "_tag": "Failure",
+              "cause": [
+                {
+                  "_tag": "Fail",
+                  "error": {
+                    "_tag": "EnvironmentAuthorizationError",
+                    "message": "The authenticated token is missing required scope: providers:manage.",
+                    "requiredScope": "orchestration:operate",
+                    "requiredPermission": "providers:manage"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "subscribeHtmlPreviewTheme": {
+        "full": [
+          {
+            "_tag": "Chunk",
+            "requestId": "1",
+            "values": [true]
+          },
+          {
+            "_tag": "Exit",
+            "requestId": "1",
+            "exit": {
+              "_tag": "Failure",
+              "cause": [
+                {
+                  "_tag": "Interrupt",
+                  "fiberId": 1857
+                }
+              ]
+            }
+          }
+        ],
+        "read": [
+          {
+            "_tag": "Chunk",
+            "requestId": "1",
+            "values": [true]
+          },
+          {
+            "_tag": "Exit",
+            "requestId": "1",
+            "exit": {
+              "_tag": "Failure",
+              "cause": [
+                {
+                  "_tag": "Interrupt",
+                  "fiberId": 1884
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "subscribeVcsBranch": {
+        "full": [
+          {
+            "_tag": "Chunk",
+            "requestId": "1",
+            "values": [
+              {
+                "refName": "master",
+                "isRepo": true
+              }
+            ]
+          },
+          {
+            "_tag": "Exit",
+            "requestId": "1",
+            "exit": {
+              "_tag": "Failure",
+              "cause": [
+                {
+                  "_tag": "Interrupt",
+                  "fiberId": 1911
+                }
+              ]
+            }
+          }
+        ],
+        "read": [
+          {
+            "_tag": "Chunk",
+            "requestId": "1",
+            "values": [
+              {
+                "refName": "master",
+                "isRepo": true
+              }
+            ]
+          },
+          {
+            "_tag": "Exit",
+            "requestId": "1",
+            "exit": {
+              "_tag": "Failure",
+              "cause": [
+                {
+                  "_tag": "Interrupt",
+                  "fiberId": 1972
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "subscribeVcsStatus": {
+        "full": [
+          {
+            "_tag": "Chunk",
+            "requestId": "1",
+            "values": [
+              {
+                "_tag": "snapshot",
+                "local": {
+                  "isRepo": true,
+                  "hasPrimaryRemote": false,
+                  "isDefaultRef": true,
+                  "refName": "master",
+                  "hasWorkingTreeChanges": false,
+                  "workingTree": {
+                    "rootPath": "<scratch>\\home-8hLuSD\\workspace",
+                    "files": [],
+                    "insertions": 0,
+                    "deletions": 0
+                  }
+                },
+                "remote": null
+              }
+            ]
+          },
+          {
+            "_tag": "Exit",
+            "requestId": "1",
+            "exit": {
+              "_tag": "Failure",
+              "cause": [
+                {
+                  "_tag": "Interrupt",
+                  "fiberId": 2021
+                }
+              ]
+            }
+          }
+        ],
+        "read": [
+          {
+            "_tag": "Chunk",
+            "requestId": "1",
+            "values": [
+              {
+                "_tag": "snapshot",
+                "local": {
+                  "isRepo": true,
+                  "hasPrimaryRemote": false,
+                  "isDefaultRef": true,
+                  "refName": "master",
+                  "hasWorkingTreeChanges": false,
+                  "workingTree": {
+                    "rootPath": "<scratch>\\home-8hLuSD\\workspace",
+                    "files": [],
+                    "insertions": 0,
+                    "deletions": 0
+                  }
+                },
+                "remote": null
+              }
+            ]
+          },
+          {
+            "_tag": "Exit",
+            "requestId": "1",
+            "exit": {
+              "_tag": "Failure",
+              "cause": [
+                {
+                  "_tag": "Interrupt",
+                  "fiberId": 2132
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "audit.unknown.control": {
+        "full": [
+          {
+            "_tag": "Exit",
+            "requestId": "1",
+            "exit": {
+              "_tag": "Failure",
+              "cause": [
+                {
+                  "_tag": "Die",
+                  "defect": "Unknown request tag: audit.unknown.control"
+                }
+              ]
+            }
+          }
+        ],
+        "read": [
+          {
+            "_tag": "Exit",
+            "requestId": "1",
+            "exit": {
+              "_tag": "Failure",
+              "cause": [
+                {
+                  "_tag": "Die",
+                  "defect": "Unknown request tag: audit.unknown.control"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "threadlessTools": [
+        "ci_logs",
+        "ci_rerun",
+        "comment_on_issue",
+        "create_issue",
+        "delete_scheduled_task",
+        "link_issue",
+        "link_pull_request",
+        "link_pull_requests",
+        "list_issues",
+        "list_scheduled_tasks",
+        "list_thread_issues",
+        "list_thread_pull_requests",
+        "orchestrator_capabilities",
+        "pull_request_create",
+        "pull_request_list",
+        "pull_request_merge",
+        "pull_request_read",
+        "pull_request_respond",
+        "pull_request_review",
+        "pull_request_update",
+        "read_issue",
+        "read_pull_request_guide",
+        "run_scheduled_task_now",
+        "schedule_task",
+        "set_issue_state",
+        "t3_attachment_discard",
+        "t3_attachment_prepare_upload",
+        "t3_environment_preferences_update",
+        "t3_environment_read",
+        "t3_mcp_server_update",
+        "t3_mcp_servers_read",
+        "t3_pending_request",
+        "t3_project_clone",
+        "t3_project_create",
+        "t3_project_delete",
+        "t3_project_list",
+        "t3_project_read",
+        "t3_project_update",
+        "t3_queue",
+        "t3_theme_read",
+        "t3_theme_set",
+        "t3_thread_configure",
+        "t3_thread_interrupt",
+        "t3_thread_launch",
+        "t3_thread_list",
+        "t3_thread_organize",
+        "t3_thread_read",
+        "t3_thread_search",
+        "t3_thread_send",
+        "t3_thread_send_attachments",
+        "t3_thread_transfer",
+        "t3_thread_update",
+        "t3_thread_wait",
+        "t3_workflow",
+        "t3_workflow_stop",
+        "t3_worktree_list",
+        "unlink_issue",
+        "unlink_pull_request",
+        "unlink_pull_requests",
+        "unwatch_pull_request",
+        "watch_pull_request",
+        "write_pull_request_guides"
+      ],
+      "mcpCompleteness": "incomplete: threadless read scope only; no launched-thread/device/preview/delegation visibility proof"
+    },
+    "rust": {
+      "provider.auth.subscribe": {
+        "full": [
+          {
+            "_tag": "Exit",
+            "requestId": "1",
+            "exit": {
+              "_tag": "Failure",
+              "cause": [
+                {
+                  "_tag": "Fail",
+                  "error": {
+                    "_tag": "ProviderSetupError",
+                    "instanceId": "codex",
+                    "operation": "subscribe",
+                    "detail": "This provider does not support sign-in in Appz Studio."
+                  }
+                }
+              ]
+            }
+          }
+        ],
+        "read": [
+          {
+            "_tag": "Exit",
+            "requestId": "1",
+            "exit": {
+              "_tag": "Failure",
+              "cause": [
+                {
+                  "_tag": "Fail",
+                  "error": {
+                    "_tag": "EnvironmentAuthorizationError",
+                    "message": "The authenticated token is missing required scope: providers:manage.",
+                    "requiredScope": "orchestration:operate",
+                    "requiredPermission": "providers:manage"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "provider.install.subscribe": {
+        "full": [
+          {
+            "_tag": "Exit",
+            "requestId": "1",
+            "exit": {
+              "_tag": "Failure",
+              "cause": [
+                {
+                  "_tag": "Fail",
+                  "error": {
+                    "_tag": "ProviderSetupError",
+                    "instanceId": "codex",
+                    "operation": "observe-install",
+                    "detail": "Choose managed setup to install Codex in Appz Studio."
+                  }
+                }
+              ]
+            }
+          }
+        ],
+        "read": [
+          {
+            "_tag": "Exit",
+            "requestId": "1",
+            "exit": {
+              "_tag": "Failure",
+              "cause": [
+                {
+                  "_tag": "Fail",
+                  "error": {
+                    "_tag": "ProviderSetupError",
+                    "instanceId": "codex",
+                    "operation": "observe-install",
+                    "detail": "Choose managed setup to install Codex in Appz Studio."
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "server.updateProvider": {
+        "full": [
+          {
+            "_tag": "Exit",
+            "requestId": "1",
+            "exit": {
+              "_tag": "Failure",
+              "cause": [
+                {
+                  "_tag": "Fail",
+                  "error": {
+                    "_tag": "ServerProviderUpdateError",
+                    "provider": "audit-unknown",
+                    "reason": "This provider does not support one-click updates."
+                  }
+                }
+              ]
+            }
+          }
+        ],
+        "read": [
+          {
+            "_tag": "Exit",
+            "requestId": "1",
+            "exit": {
+              "_tag": "Failure",
+              "cause": [
+                {
+                  "_tag": "Fail",
+                  "error": {
+                    "_tag": "EnvironmentAuthorizationError",
+                    "message": "The authenticated token is missing required scope: providers:manage.",
+                    "requiredScope": "orchestration:operate",
+                    "requiredPermission": "providers:manage"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "subscribeHtmlPreviewTheme": {
+        "full": [
+          {
+            "_tag": "Chunk",
+            "requestId": "1",
+            "values": [true]
+          },
+          {
+            "_tag": "Exit",
+            "requestId": "1",
+            "exit": {
+              "_tag": "Failure",
+              "cause": [
+                {
+                  "_tag": "Interrupt",
+                  "fiberId": null
+                }
+              ]
+            }
+          }
+        ],
+        "read": [
+          {
+            "_tag": "Chunk",
+            "requestId": "1",
+            "values": [true]
+          },
+          {
+            "_tag": "Exit",
+            "requestId": "1",
+            "exit": {
+              "_tag": "Failure",
+              "cause": [
+                {
+                  "_tag": "Interrupt",
+                  "fiberId": null
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "subscribeVcsBranch": {
+        "full": [
+          {
+            "_tag": "Chunk",
+            "requestId": "1",
+            "values": [
+              {
+                "refName": "master",
+                "isRepo": true
+              }
+            ]
+          },
+          {
+            "_tag": "Exit",
+            "requestId": "1",
+            "exit": {
+              "_tag": "Failure",
+              "cause": [
+                {
+                  "_tag": "Interrupt",
+                  "fiberId": null
+                }
+              ]
+            }
+          }
+        ],
+        "read": [
+          {
+            "_tag": "Chunk",
+            "requestId": "1",
+            "values": [
+              {
+                "refName": "master",
+                "isRepo": true
+              }
+            ]
+          },
+          {
+            "_tag": "Exit",
+            "requestId": "1",
+            "exit": {
+              "_tag": "Failure",
+              "cause": [
+                {
+                  "_tag": "Interrupt",
+                  "fiberId": null
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "subscribeVcsStatus": {
+        "full": [
+          {
+            "_tag": "Chunk",
+            "requestId": "1",
+            "values": [
+              {
+                "_tag": "snapshot",
+                "local": {
+                  "isRepo": true,
+                  "hasPrimaryRemote": false,
+                  "isDefaultRef": false,
+                  "refName": "master",
+                  "hasWorkingTreeChanges": false,
+                  "workingTree": {
+                    "files": [],
+                    "insertions": 0,
+                    "deletions": 0,
+                    "rootPath": "C:/Users/shiva/AppData/Local/Temp/t3-presence-1zsiiG/home-equTaD/workspace"
+                  }
+                },
+                "remote": null
+              }
+            ]
+          },
+          {
+            "_tag": "Exit",
+            "requestId": "1",
+            "exit": {
+              "_tag": "Failure",
+              "cause": [
+                {
+                  "_tag": "Interrupt",
+                  "fiberId": null
+                }
+              ]
+            }
+          }
+        ],
+        "read": [
+          {
+            "_tag": "Chunk",
+            "requestId": "1",
+            "values": [
+              {
+                "_tag": "snapshot",
+                "local": {
+                  "isRepo": true,
+                  "hasPrimaryRemote": false,
+                  "isDefaultRef": false,
+                  "refName": "master",
+                  "hasWorkingTreeChanges": false,
+                  "workingTree": {
+                    "files": [],
+                    "insertions": 0,
+                    "deletions": 0,
+                    "rootPath": "C:/Users/shiva/AppData/Local/Temp/t3-presence-1zsiiG/home-equTaD/workspace"
+                  }
+                },
+                "remote": null
+              }
+            ]
+          },
+          {
+            "_tag": "Exit",
+            "requestId": "1",
+            "exit": {
+              "_tag": "Failure",
+              "cause": [
+                {
+                  "_tag": "Interrupt",
+                  "fiberId": null
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "audit.unknown.control": {
+        "full": [
+          {
+            "_tag": "Exit",
+            "requestId": "1",
+            "exit": {
+              "_tag": "Failure",
+              "cause": [
+                {
+                  "_tag": "Die",
+                  "defect": "RPC unavailable or unauthorized"
+                }
+              ]
+            }
+          }
+        ],
+        "read": [
+          {
+            "_tag": "Exit",
+            "requestId": "1",
+            "exit": {
+              "_tag": "Failure",
+              "cause": [
+                {
+                  "_tag": "Die",
+                  "defect": "RPC unavailable or unauthorized"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "threadlessTools": [
+        "ci_logs",
+        "ci_rerun",
+        "comment_on_issue",
+        "create_issue",
+        "delete_scheduled_task",
+        "link_issue",
+        "link_pull_request",
+        "link_pull_requests",
+        "list_issues",
+        "list_scheduled_tasks",
+        "list_thread_issues",
+        "list_thread_pull_requests",
+        "orchestrator_capabilities",
+        "pull_request_create",
+        "pull_request_list",
+        "pull_request_merge",
+        "pull_request_read",
+        "pull_request_respond",
+        "pull_request_review",
+        "pull_request_update",
+        "read_issue",
+        "read_pull_request_guide",
+        "request_secret",
+        "run_scheduled_task_now",
+        "schedule_task",
+        "set_issue_state",
+        "t3_attachment_discard",
+        "t3_attachment_prepare_upload",
+        "t3_environment_preferences_update",
+        "t3_environment_read",
+        "t3_mcp_server_update",
+        "t3_mcp_servers_read",
+        "t3_pending_request",
+        "t3_project_clone",
+        "t3_project_create",
+        "t3_project_delete",
+        "t3_project_list",
+        "t3_project_read",
+        "t3_project_update",
+        "t3_queue",
+        "t3_theme_read",
+        "t3_theme_set",
+        "t3_thread_configure",
+        "t3_thread_interrupt",
+        "t3_thread_launch",
+        "t3_thread_list",
+        "t3_thread_organize",
+        "t3_thread_read",
+        "t3_thread_search",
+        "t3_thread_send",
+        "t3_thread_send_attachments",
+        "t3_thread_transfer",
+        "t3_thread_update",
+        "t3_thread_wait",
+        "t3_workflow",
+        "t3_workflow_stop",
+        "t3_worktree_list",
+        "unlink_issue",
+        "unlink_pull_request",
+        "unlink_pull_requests",
+        "unwatch_pull_request",
+        "watch_pull_request",
+        "write_pull_request_guides"
+      ],
+      "mcpCompleteness": "incomplete: threadless read scope only; no launched-thread/device/preview/delegation visibility proof"
+    }
+  },
+  "limitations": [
+    "Provider subscriptions use custom-path fake Codex: typed unsupported replies, not successful provider setup streams.",
+    "Update uses an unknown provider and verifies routing/scopes without downloading or installing.",
+    "MCP covers only a threadless read credential: launched-thread, device, preview and delegation visibility remain unverified.",
+    "No global RPC enumeration, behavior parity, macOS, live accounts or network-traffic proof."
+  ]
+}

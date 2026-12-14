@@ -120,13 +120,14 @@ export function overHttp({ url, http_headers }) {
  * Starts Node, or the `native` binary, with one project over a new home under `scratch`, and
  * runs `run`. A native server must not have fallen back to Node for anything.
  */
-export async function withServer(native, { scratch, settings }, run) {
+export async function withServer(native, { scratch, settings, template, offline = false }, run) {
   const reservation = NodeNet.createServer().listen(0, "127.0.0.1");
   await NodeEvents.once(reservation, "listening");
   const { port } = reservation.address();
   await new Promise((done) => reservation.close(done));
   const origin = "http://127.0.0.1:" + port;
   const home = await NodeFSP.mkdtemp(NodePath.join(scratch, "home-"));
+  if (template) await NodeFSP.cp(template, home, { recursive: true });
   const state = NodePath.join(home, "userdata");
   const workspace = NodePath.join(home, "workspace");
   await NodeFSP.mkdir(state, { recursive: true });
@@ -151,6 +152,15 @@ export async function withServer(native, { scratch, settings }, run) {
     T3CODE_IGNORE_HOST_LOAD: "1",
     CI: "1",
   });
+  if (offline)
+    Object.assign(env, {
+      HTTP_PROXY: "http://127.0.0.1:1",
+      HTTPS_PROXY: "http://127.0.0.1:1",
+      ALL_PROXY: "http://127.0.0.1:1",
+      NO_PROXY: "localhost,127.0.0.1,::1",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: NodePath.join(home, "gitconfig"),
+    });
   const command = native ?? process.execPath;
   const prefix = native ? [] : [source];
   let child;

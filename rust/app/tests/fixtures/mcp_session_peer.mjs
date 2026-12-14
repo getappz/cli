@@ -14,7 +14,7 @@ const { responses } = JSON.parse(
   ),
 );
 const write = (message) => process.stdout.write(JSON.stringify(message) + "\n");
-let thread;
+const threads = new Map();
 let testThread;
 let ending;
 
@@ -32,21 +32,29 @@ for await (const line of NodeReadline.createInterface({ input: process.stdin }))
   } else if (method === "account/read") {
     reply({ account: { type: "apiKey" }, requiresOpenaiAuth: false });
   } else if (method === "thread/start" || method === "thread/resume") {
-    thread = params.threadId ?? NodeCrypto.randomUUID();
+    const thread = params.threadId ?? NodeCrypto.randomUUID();
     const mcp = params.config?.["mcp_servers.t3"] ?? params.config?.["mcp_servers.t3-code"];
-    try {
-      // Only the first thread's: the test's own.
-      NodeFS.writeFileSync(process.env.T3_PEER_MCP, JSON.stringify(mcp), { flag: "wx" });
-      testThread = thread;
-    } catch (error) {
-      if (error.code !== "EEXIST") throw error;
-    }
+    threads.set(thread, mcp);
     reply({
       ...responses.threadStart,
       thread: { ...responses.threadStart.thread, id: thread, sessionId: thread },
     });
   } else if (method === "turn/start") {
-    const turn = { ...responses.turnStart.turn, threadId: thread, id: NodeCrypto.randomUUID() };
+    // Publishing on thread/start lets the probe observe tools before a turn ever reaches us.
+    const mcp = threads.get(params.threadId);
+    if (mcp) {
+      try {
+        NodeFS.writeFileSync(process.env.T3_PEER_MCP, JSON.stringify(mcp), { flag: "wx" });
+        testThread = params.threadId;
+      } catch (error) {
+        if (error.code !== "EEXIST") throw error;
+      }
+    }
+    const turn = {
+      ...responses.turnStart.turn,
+      threadId: params.threadId,
+      id: NodeCrypto.randomUUID(),
+    };
     reply({ ...responses.turnStart, turn });
     write({ method: "turn/started", params: { threadId: params.threadId, turn } });
     // The test ends its own thread's open turn by creating this file, which may already be there:

@@ -35,6 +35,8 @@ struct Idle {
     thread_id: String,
     ordinal: i64,
     unsubscribe: u64,
+    // shortcut: child identity survives warm reuse only; persist it when supporting cold-session carryover.
+    subagents: subagents::Subagents,
     since: Instant,
     // Declared after `server` so the process stops before managed Codex can be pruned.
     _runtime_lease: Option<std::fs::File>,
@@ -123,7 +125,7 @@ impl Pool {
         idle.remove(index)
     }
 
-    fn put(&self, key: Key, mut server: AppServer, session: String, thread_id: &str, ordinal: i64) {
+    fn put(&self, key: Key, mut server: AppServer, session: String, thread_id: &str, ordinal: i64, subagents: subagents::Subagents) {
         let Ok(runtime_lease) = crate::codex_install::managed::executable_lease(&key.executable) else {
             return;
         };
@@ -136,7 +138,7 @@ impl Pool {
             let mut idle = self.idle.lock().unwrap();
             let evicted = if idle.len() >= IDLE_LIMIT { idle.pop_front() } else { None };
             idle.push_back(Idle {
-                key, server, session, thread_id: thread_id.into(), ordinal, unsubscribe,
+                key, server, session, thread_id: thread_id.into(), ordinal, unsubscribe, subagents,
                 since: Instant::now(), _runtime_lease: runtime_lease,
             });
             evicted
@@ -175,17 +177,21 @@ pub(super) fn run(
     };
     let startup = Instant::now() + Duration::from_secs(25);
     let warm = pool.take(&key).and_then(|mut idle| {
-        if idle.ready(&mut active) { Some(idle.server) } else { None }
+        if idle.ready(&mut active) { Some((idle.server, idle.session, idle.subagents)) } else { None }
     });
     let warm = match warm {
-        Some(mut server) => match open_thread(&mut server, turn, sandbox, startup, &mut active) {
-            Ok(session) => Some((server, session)),
+        Some((mut server, previous_session, mut subagents)) => match open_thread(&mut server, turn, sandbox, startup, &mut active) {
+            Ok(session) => {
+                if session == previous_session { subagents.next_turn(); }
+                else { subagents = subagents::Subagents::default(); }
+                Some((server, session, subagents))
+            },
             Err(error) if error == "Codex app server exited" || !server.running() => None,
             Err(error) => return Err(error),
         },
         None => None,
     };
-    let (mut server, session) = match warm {
+    let (mut server, session, mut subagents) = match warm {
         Some(connection) => connection,
         None => {
             if !active() {
@@ -194,13 +200,13 @@ pub(super) fn run(
             let mut server = AppServer::spawn(command)?;
             server.initialize(turn_client(), startup, &mut active)?;
             let session = open_thread(&mut server, turn, sandbox, startup, &mut active)?;
-            (server, session)
+            (server, session, subagents::Subagents::default())
         }
     };
     let approval_key = (key.clone(), session.clone());
     let mut approvals = pool.approvals.lock().unwrap().remove(&approval_key)
         .filter(|(mode, _)| mode == &turn.runtime_mode).map(|(_, kinds)| kinds).unwrap_or_default();
-    let result = run_on(&mut server, turn, &session, sandbox, startup, active, &force_stopped, response, steer, &mut approvals, emit);
+    let result = run_on(&mut server, turn, &session, sandbox, startup, active, &force_stopped, response, steer, &mut approvals, &mut subagents, emit);
     // A force stop ends the provider session, along with what it was allowed to do.
     if force_stopped() {
         return result;
@@ -209,7 +215,7 @@ pub(super) fn run(
         pool.approvals.lock().unwrap().insert(approval_key, (turn.runtime_mode.clone(), approvals));
     }
     if result.is_ok() {
-        pool.put(key, server, session, thread_id, ordinal);
+        pool.put(key, server, session, thread_id, ordinal, subagents);
     }
     result
 }
@@ -278,6 +284,7 @@ fn run_on(
     mut response: impl FnMut(&str) -> Result<Option<Value>, String>,
     mut steer: impl FnMut() -> Result<Option<Steer>, String>,
     approvals: &mut std::collections::HashSet<&'static str>,
+    subagents: &mut subagents::Subagents,
     mut emit: impl FnMut(&Event) -> Result<(), String>,
 ) -> Result<Completed, String> {
     if !active() {
@@ -333,7 +340,6 @@ fn run_on(
     let mut steering = None::<(u64, String)>;
     let mut next_steer = Instant::now();
     let mut requests = HashMap::<String, PendingRequest>::new();
-    let mut subagents = subagents::Subagents::default();
     // The parent's completed turn, held while a subagent it started is still working.
     let mut finished = None::<Completed>;
     loop {
@@ -659,16 +665,7 @@ fn run_on(
                     (params["itemId"].as_str(), params["delta"].as_str())
                     && let Some(item) = commands.get_mut(item_id)
                 {
-                    let mut output = item["aggregated_output"].as_str().unwrap_or("").to_owned();
-                    // The projection needs bounded progress while Codex owns the full transcript.
-                    const OUTPUT_TAIL: usize = 64 * 1024;
-                    let offset = delta.ceil_char_boundary(delta.len().saturating_sub(OUTPUT_TAIL));
-                    output.push_str(&delta[offset..]);
-                    if output.len() > OUTPUT_TAIL {
-                        let boundary = output.ceil_char_boundary(output.len() - OUTPUT_TAIL);
-                        output.drain(..boundary);
-                    }
-                    item["aggregated_output"] = output.into();
+                    append_command_output(item, delta);
                     emit(&Event::Item(item.clone()))?;
                 }
             }
@@ -804,6 +801,11 @@ fn work_item(raw: &Value, complete: bool) -> Option<Value> {
             }
             "file_change"
         }
+        "dynamicToolCall" => {
+            item["item_type"] = "dynamic_tool".into();
+            item["fields"] = json!({"toolName":raw["tool"],"input":raw["arguments"],"output":raw["contentItems"]});
+            "tool"
+        }
         "mcpToolCall" => "mcp_tool_call",
         "webSearch" => "web_search",
         "reasoning" => {
@@ -828,4 +830,17 @@ fn work_item(raw: &Value, complete: bool) -> Option<Value> {
     }
     .into();
     Some(item)
+}
+
+fn append_command_output(item: &mut Value, delta: &str) {
+    let mut output = item["aggregated_output"].as_str().unwrap_or("").to_owned();
+    // The projection needs bounded progress while Codex owns the full transcript.
+    const OUTPUT_TAIL: usize = 64 * 1024;
+    let offset = delta.ceil_char_boundary(delta.len().saturating_sub(OUTPUT_TAIL));
+    output.push_str(&delta[offset..]);
+    if output.len() > OUTPUT_TAIL {
+        let boundary = output.ceil_char_boundary(output.len() - OUTPUT_TAIL);
+        output.drain(..boundary);
+    }
+    item["aggregated_output"] = output.into();
 }

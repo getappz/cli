@@ -81,7 +81,7 @@ describe("new thread model fallback", () => {
     ["exhausted default", {}, fallback],
     ["explicit selection", { explicitSelection: selection }, selection],
     ["missing default", { defaultSelection: null }, null],
-    ["no fallback", { fallbackSelection: null }, selection],
+    ["no fallback", { fallbackSelection: null }, { ...selection, model: "auto", options: [] }],
     ["expired window", { now: Date.parse("2026-09-04T00:00:00Z") }, selection],
     [
       "environment disabled",
@@ -99,6 +99,12 @@ describe("new thread model fallback", () => {
     expect(resolveNewThreadModelSelection({ ...defaults, ...overrides }).selection).toEqual(
       expected,
     );
+  });
+  it("hands off to auto when the default is exhausted and no fallback is configured", () => {
+    expect(resolveNewThreadModelSelection({ ...defaults, fallbackSelection: null })).toEqual({
+      selection: { ...selection, model: "auto", options: [] },
+      fallback: { provider: limited, resetsAt: window.resetsAt },
+    });
   });
   it.each([
     { enabled: false },

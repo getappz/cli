@@ -2593,7 +2593,12 @@ async fn process(
                         if !a.has_scope(&session, scope) {
                             return scope_denied(&request_id, scope);
                         }
-                        match a.previews.call(&tag, &payload) {
+                        let result = if tag == "preview.clearProfile" {
+                            preview_sessions::clear_profile(a.dir(), &payload)
+                        } else {
+                            a.previews.call(&tag, &payload)
+                        };
+                        match result {
                             Ok(value) => exit(&request_id, Some(value)),
                             Err(Value::Null) => exit(&request_id, None),
                             Err(cause) => failure(&request_id, cause),

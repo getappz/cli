@@ -7,17 +7,48 @@ use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}};
 #[derive(Default)]
 pub(super) struct Subagents {
     children: HashSet<String>,
+    commands: HashMap<(String, String), Value>,
     /// Threads other than the parent with a turn in progress. A child's `turn/started` can
     /// arrive before the parent names it.
     working: HashSet<String>,
     /// Pending model lookups: request id to child, and whether it is the `thread/resume` retry.
     lookups: HashMap<u64, (String, bool, Instant)>,
     selections: HashMap<String, Value>,
+    // Pending frames belong to the current parent turn, including unregistered threads.
+    pending: HashMap<String, Vec<(String, Value)>>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resumed_session_routes_known_children_without_replaying_old_frames() {
+        let mut agents = Subagents::default();
+        agents.children.insert("child".into());
+        agents.working.insert("child".into());
+        agents.pending.insert("unrelated".into(), vec![("turn/started".into(), json!({"threadId":"unrelated"}))]);
+        agents.lookups.insert(42, ("child".into(), false, Instant::now() + Duration::from_secs(5)));
+        agents.next_turn();
+        assert!(agents.idle());
+        assert!(agents.pending.is_empty());
+        let mut events = Vec::new();
+        for (method, params) in [
+            ("turn/started", json!({"threadId":"child"})),
+            ("item/agentMessage/delta", json!({"threadId":"child","itemId":"reply","delta":"second turn"})),
+            ("turn/completed", json!({"threadId":"child","turn":{"status":"completed"}})),
+        ] {
+            agents.notification(method, &params, &mut |event| {
+                if let Event::Subagent(value) = event { events.push(value.clone()); }
+                Ok(())
+            }).unwrap();
+        }
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0]["type"], "turn");
+        assert_eq!(events[1]["text"], "second turn");
+        assert_eq!(events[2]["status"], "completed");
+        assert!(agents.idle());
+    }
 
     #[test]
     fn duplicate_spawn_supplies_a_missing_model_without_another_child() {
@@ -168,6 +199,53 @@ mod tests {
     }
 
     #[test]
+    fn child_messages_stream_without_becoming_results() {
+        let mut agents = Subagents::default();
+        agents.children.insert("child".into());
+        let mut events = Vec::new();
+        for (method, params) in [
+            ("item/agentMessage/delta", json!({"threadId":"other","itemId":"reply","delta":"ignored"})),
+            ("item/agentMessage/delta", json!({"threadId":"child","itemId":"reply","delta":"Hello"})),
+            ("item/completed", json!({"threadId":"child","item":{"id":"reply","type":"agentMessage","text":"","phase":"final_answer"}})),
+        ] {
+            agents.notification(method, &params, &mut |event| {
+                if let Event::Subagent(value) = event { events.push(value.clone()); }
+                Ok(())
+            }).unwrap();
+        }
+        assert_eq!(events, vec![
+            json!({"type":"message","thread":"child","item":"reply","text":"Hello","streaming":true,"final":false}),
+            json!({"type":"message","thread":"child","item":"reply","text":"","final":true}),
+        ]);
+    }
+
+    #[test]
+    fn child_tools_stream_output_and_keep_children_isolated() {
+        let mut agents = Subagents::default();
+        agents.children.extend(["one".into(), "two".into()]);
+        let mut events = Vec::new();
+        let mut emit = |event: &Event| {
+            if let Event::Subagent(value) = event { events.push(value.clone()); }
+            Ok(())
+        };
+        for child in ["one", "two"] {
+            agents.notification("item/started", &json!({"threadId":child,"item":{
+                "id":"cmd","type":"commandExecution","command":"pwd","status":"inProgress"}}), &mut emit).unwrap();
+        }
+        for delta in ["hello", " world"] {
+            agents.notification("item/commandExecution/outputDelta", &json!({"threadId":"one","itemId":"cmd","delta":delta}), &mut emit).unwrap();
+        }
+        agents.notification("item/completed", &json!({"threadId":"one","item":{
+            "id":"cmd","type":"commandExecution","command":"pwd","exitCode":0,"status":"completed"}}), &mut emit).unwrap();
+        agents.notification("item/commandExecution/outputDelta", &json!({"threadId":"one","itemId":"cmd","delta":"late"}), &mut emit).unwrap();
+        assert_eq!(events.len(), 5);
+        assert_eq!(events[3]["work"]["aggregated_output"], "hello world");
+        assert_eq!(events[4]["work"]["aggregated_output"], "hello world");
+        assert_eq!(events[4]["work"]["exit_code"], 0);
+        assert!(agents.commands[&("two".into(), "cmd".into())]["aggregated_output"].is_null());
+    }
+
+    #[test]
     fn finished_child_waits_for_model_only_until_lookup_deadline() {
         let mut agents = Subagents::default();
         agents.children.insert("child".into());
@@ -177,6 +255,39 @@ mod tests {
         assert!(agents.idle());
     }
 
+    #[test]
+    fn early_child_notifications_replay_after_spawn_in_order() {
+        let mut agents = Subagents::default();
+        let mut events = Vec::new();
+        let mut emit = |event: &Event| {
+            if let Event::Subagent(value) = event { events.push(value.clone()); }
+            Ok(())
+        };
+        for (method, params) in [
+            ("turn/started", json!({"threadId":"child","turn":{"id":"turn"}})),
+            ("item/started", json!({"threadId":"child","item":{"id":"cmd","type":"commandExecution","command":"pwd","status":"inProgress"}})),
+            ("item/commandExecution/outputDelta", json!({"threadId":"child","itemId":"cmd","delta":"workspace"})),
+            ("item/completed", json!({"threadId":"child","item":{"id":"cmd","type":"commandExecution","command":"pwd","status":"completed","exitCode":0}})),
+            ("item/agentMessage/delta", json!({"threadId":"child","itemId":"reply","delta":"done"})),
+            ("turn/completed", json!({"threadId":"child","turn":{"status":"completed"}})),
+            ("item/agentMessage/delta", json!({"threadId":"unrelated","itemId":"reply","delta":"ignored"})),
+        ] {
+            agents.notification(method, &params, &mut emit).unwrap();
+        }
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.arg("--help");
+        let mut server = AppServer::spawn(command).unwrap();
+        agents.spawn(&mut server, "child", json!({"type":"spawn","thread":"child","model":"known"}), &mut emit).unwrap();
+        assert_eq!(events.len(), 7);
+        assert_eq!(events[0]["type"], "spawn");
+        assert_eq!(events[1]["type"], "turn");
+        assert_eq!(events[4]["work"]["aggregated_output"], "workspace");
+        assert_eq!(events[5]["text"], "done");
+        assert_eq!(events[6]["status"], "completed");
+        assert!(agents.idle());
+        agents.spawn(&mut server, "child", json!({"type":"spawn","thread":"child","model":"known"}), &mut |_| panic!("duplicate replay")).unwrap();
+    }
+
 }
 
 fn event(value: Value, emit: &mut impl FnMut(&Event) -> Result<(), String>) -> Result<(), String> {
@@ -184,6 +295,13 @@ fn event(value: Value, emit: &mut impl FnMut(&Event) -> Result<(), String>) -> R
 }
 
 impl Subagents {
+    pub(super) fn next_turn(&mut self) {
+        self.commands.clear();
+        self.working.clear();
+        self.lookups.clear();
+        self.pending.clear();
+    }
+
     pub(super) fn idle(&mut self) -> bool {
         self.lookups.retain(|_, (_, _, deadline)| Instant::now() < *deadline);
         self.lookups.is_empty() && self.working.is_disjoint(&self.children)
@@ -217,6 +335,11 @@ impl Subagents {
         }
         let known = spawn["model"].is_string();
         event(spawn, emit)?;
+        if let Some(pending) = self.pending.remove(child) {
+            for (method, params) in pending {
+                self.notification(&method, &params, emit)?;
+            }
+        }
         // Multi-agent v2 does not say which model the child runs.
         if !known {
             let id = server.next_id();
@@ -342,6 +465,15 @@ impl Subagents {
             return Ok(());
         };
         let known = self.children.contains(thread);
+        // Codex can publish child items before the parent's spawn item names the child.
+        if !known && matches!(method,
+            "turn/started" | "turn/completed" | "item/started" | "item/completed"
+            | "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta"
+            | "item/commandExecution/outputDelta" | "item/agentMessage/delta") {
+            self.pending.entry(thread.to_owned()).or_default()
+                .push((method.to_owned(), params.clone()));
+            return Ok(());
+        }
         match method {
             "thread/settings/updated" => {
                 let settings = &params["threadSettings"];
@@ -422,10 +554,39 @@ impl Subagents {
                         "summary":item["summary"],"content":item["content"]}), emit)?;
                 }
             }
+            "item/started" | "item/completed" if known && !matches!(params["item"]["type"].as_str(), Some("agentMessage" | "reasoning")) => {
+                if let Some(mut work) = super::work_item(&params["item"], method == "item/completed") {
+                    if work["type"] == "reasoning" { return Ok(()) }
+                    if let Some(id) = work["id"].as_str() {
+                        let key = (thread.to_owned(), id.to_owned());
+                        if method == "item/completed" {
+                            if let Some(previous) = self.commands.remove(&key)
+                                && work["aggregated_output"].is_null() {
+                                work["aggregated_output"] = previous["aggregated_output"].clone();
+                            }
+                        } else if work["type"] == "command_execution" {
+                            self.commands.insert(key, work.clone());
+                        }
+                        event(json!({"type":"work","thread":thread,"work":work}), emit)?;
+                    }
+                }
+            }
+            "item/commandExecution/outputDelta" if known => {
+                if let (Some(id), Some(delta)) = (params["itemId"].as_str(), params["delta"].as_str())
+                    && let Some(work) = self.commands.get_mut(&(thread.to_owned(), id.to_owned())) {
+                    super::append_command_output(work, delta);
+                    event(json!({"type":"work","thread":thread,"work":work}), emit)?;
+                }
+            }
+            "item/agentMessage/delta" if known => {
+                if let (Some(id), Some(delta)) = (params["itemId"].as_str(), params["delta"].as_str()) {
+                    event(json!({"type":"message","thread":thread,"item":id,"text":delta,
+                        "streaming":true,"final":false}), emit)?;
+                }
+            }
             "item/completed" if known && params["item"]["type"] == "agentMessage" => {
                 let item = &params["item"];
                 if let (Some(id), Some(text)) = (item["id"].as_str(), item["text"].as_str())
-                    && !text.is_empty()
                 {
                     // Commentary is shown in the child, but only a final answer is its result.
                     let answer = matches!(item["phase"].as_str(), None | Some("final_answer"));

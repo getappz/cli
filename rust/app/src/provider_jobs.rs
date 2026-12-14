@@ -70,7 +70,7 @@ mod visit;
 mod worker;
 pub(crate) use worker::active_turn_count;
 pub(crate) mod workflow;
-use managed::ExecutionPolicy;
+pub(crate) use managed::ExecutionPolicy;
 
 pub(crate) fn catalog(dir: &Path, checked_at: &str) -> Vec<Value> {
     catalog::load(dir, checked_at)
@@ -1161,6 +1161,7 @@ fn prepare_submission(
         }
         let mut sel = selected.cloned()
             .unwrap_or_else(|| json!({"instanceId":"codex","model":"gpt-6-astra"}));
+        let automatic_selection = sel["model"].as_str() == Some("auto");
         let instance = sel["instanceId"]
             .as_str()
             .ok_or("Missing provider instance")?
@@ -1197,9 +1198,18 @@ fn prepare_submission(
             [&tid], |row| row.get(0))? {
             return Err(THREAD_ID_TAKEN.into());
         }
-        if args["modelSelection"].is_null() && prompt.is_some()
+        if (args["modelSelection"].is_null() || automatic_selection) && prompt.is_some()
             && let Some((fallback, fallback_provider)) =
-                quota_fallback(dir, &policy, overrides, &sel, provider, refresh_limits)?
+                quota_fallback(
+                    dir,
+                    &policy,
+                    overrides,
+                    &sel,
+                    provider,
+                    prompt.unwrap_or(""),
+                    args["design"] == true,
+                    refresh_limits,
+                )?
         {
             sel = fallback;
             provider = fallback_provider;
@@ -1296,7 +1306,7 @@ fn valid_launch_model(selection: &Value) -> bool {
 
 fn quota_fallback(
     dir: &Path, policy: &ExecutionPolicy, overrides: &Value, preferred: &Value,
-    provider: Provider, refresh_limits: bool,
+    provider: Provider, prompt: &str, design: bool, refresh_limits: bool,
 ) -> Result<Option<(Value, Provider)>> {
     let settings = &policy.settings;
     let instance = preferred["instanceId"].as_str().ok_or("Missing provider instance")?;
@@ -1310,10 +1320,10 @@ fn quota_fallback(
         }
         let plan = crate::auto_router::plan_for_settings(
             dir,
-            settings,
+            policy,
             Some(overrides),
-            "",
-            false,
+            prompt,
+            design,
             Some(instance),
             &std::collections::HashMap::new(),
         );
@@ -1340,10 +1350,10 @@ fn quota_fallback(
     let Some(fallback_id) = fallback["instanceId"].as_str() else {
         let plan = crate::auto_router::plan_for_settings(
             dir,
-            settings,
+            policy,
             Some(overrides),
-            "",
-            false,
+            prompt,
+            design,
             Some(instance),
             &std::collections::HashMap::new(),
         );

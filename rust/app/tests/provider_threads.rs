@@ -1212,6 +1212,40 @@ fn auto_launch_checks_quota_before_selecting_the_provider() {
 }
 
 #[test]
+fn auto_thread_retries_claude_credit_failure_with_codex() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let bin = temp.path().join("bin");
+    let cwd = temp.path().join("project");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir(&cwd).unwrap();
+    fs::write(cwd.join("workspace"), "").unwrap();
+    let executable = |name| bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let claude = executable("claude");
+    compiler::copy_fixture("provider", &claude);
+    fs::copy(&claude, executable("codex")).unwrap();
+    let project = cwd.to_str().unwrap();
+    command(&home, &bin, &["project", "add", project]);
+    fs::write(home.join("userdata/settings.json"), json!({
+        "defaultRuntimeMode": "approval-required",
+        "defaultModelSelection": {"instanceId": "claudeAgent", "model": "auto"},
+        "providerInstances": {"claudeAgent": {"config": {"binaryPath": claude}}}
+    }).to_string()).unwrap();
+    let _server = server(&home, &bin);
+    let start: Value = serde_json::from_str(&command(&home, &bin, &[
+        "thread", "start", project, "fixture first", "--auto", "--wait", "--json",
+    ])).unwrap();
+    assert_eq!(start["reply"], "Claude response");
+    let tid = start["threadId"].as_str().unwrap();
+    let reply: Value = serde_json::from_str(&command(&home, &bin, &[
+        "thread", "send", tid, "fixture Claude credit exhausted", "--wait", "--json",
+    ])).unwrap();
+    assert_eq!(reply["threadId"], tid);
+    assert_eq!(reply["status"], "completed");
+    assert_eq!(reply["reply"], "Codex response");
+}
+
+#[test]
 fn original_turn_resumes_after_resolving_a_rebase_conflict() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
@@ -1821,6 +1855,14 @@ fn check_codex_subagents(prompt: &str) {
          WHERE thread_id=?1 AND type='reasoning' ORDER BY ordinal").unwrap()
         .query_map([&tasks[0].0], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
     assert_eq!(thoughts, ["Checking.", "Detailed reasoning."]);
+    let work: Vec<(String, String, Option<String>)> = db.prepare(
+        "SELECT type,status,json_extract(payload_json,'$.output') FROM orchestration_v2_projection_turn_items
+         WHERE thread_id=?1 AND type IN ('command_execution','dynamic_tool') ORDER BY ordinal").unwrap()
+        .query_map([&tasks[0].0], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap()
+        .collect::<Result<_, _>>().unwrap();
+    assert_eq!(work, [("command_execution".into(), "completed".into(), Some("workspace\n".into())),
+        ("dynamic_tool".into(), "completed".into(), Some(r#"{"content":[]}"#.into()))]);
+
 }
 
 /// The Node server projects each Codex item as it arrives, on a provider turn of the run's active

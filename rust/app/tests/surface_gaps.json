@@ -1,6 +1,16 @@
 [
   {
     "surface": "rpc",
+    "name": "preview.clearProfile",
+    "status": "partially-implemented",
+    "nodeSource": "apps/server/src/preview/ServerBrowserContexts.ts",
+    "rustSource": "rust/app/src/serve/preview_sessions.rs",
+    "evidence": "Offline temporary-directory tests cover encoded partition deletion, incognito, validation and storage errors. Rust has no persistent browser context pool to close; real and paired browser behavior remains unverified.",
+    "nodeDispatch": "preview.clearProfile -> ServerBrowser.clearProfile -> contexts.clearProfile",
+    "rustDispatch": "serve/socket.rs -> preview_sessions::clear_profile (preview:operate)"
+  },
+  {
+    "surface": "rpc",
     "name": "terminal.open",
     "status": "implemented",
     "nodeSource": "apps/server/src/ws.ts",
@@ -323,7 +333,6 @@
       "orchestration.getWorktreeThreadIds",
       "orchestration.searchThreads",
       "orchestration.subscribeCommandOutput",
-      "preview.clearProfile",
       "preview.reportProfiles",
       "preview.stopLocalServer",
       "server.acceptAcpRegistryUrlAuth",

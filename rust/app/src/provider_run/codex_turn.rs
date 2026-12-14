@@ -20,6 +20,8 @@ struct Key {
 }
 
 mod elicitation;
+mod session_approvals;
+use session_approvals::SessionApprovals;
 
 struct PendingRequest {
     wire_id: Value,
@@ -75,7 +77,7 @@ impl Idle {
 #[derive(Default)]
 pub(crate) struct Pool {
     idle: Mutex<VecDeque<Idle>>,
-    approvals: Mutex<HashMap<(Key, String), (String, std::collections::HashSet<&'static str>)>>,
+    approvals: Mutex<HashMap<(Key, String), (String, SessionApprovals)>>,
     pub(crate) managed: crate::codex_managed::Broker,
 }
 
@@ -283,7 +285,7 @@ fn run_on(
     force_stopped: impl Fn() -> bool,
     mut response: impl FnMut(&str) -> Result<Option<Value>, String>,
     mut steer: impl FnMut() -> Result<Option<Steer>, String>,
-    approvals: &mut std::collections::HashSet<&'static str>,
+    approvals: &mut SessionApprovals,
     subagents: &mut subagents::Subagents,
     mut emit: impl FnMut(&Event) -> Result<(), String>,
 ) -> Result<Completed, String> {
@@ -390,7 +392,7 @@ fn run_on(
                     if matches!(request.method, "legacy" | "approval")
                         && matches!(answer["decision"].as_str(), Some("acceptForSession" | "acceptAlways"))
                     {
-                        approvals.insert(request.kind);
+                        approvals.insert(&request.params, request.kind);
                     }
                     answered.push(id.clone());
                 }
@@ -490,7 +492,7 @@ fn run_on(
                             || params["turnId"].as_str() == turn_id.as_deref())
                 }
             {
-                if matches!(protocol, "legacy" | "approval") && approvals.contains(kind) {
+                if matches!(protocol, "legacy" | "approval") && approvals.contains(params, kind) {
                     let decision = if protocol == "legacy" { "approved_for_session" } else { "acceptForSession" };
                     server.send(json!({"id":frame["id"],"result":{"decision":decision}}))?;
                     continue;

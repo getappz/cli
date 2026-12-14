@@ -470,6 +470,12 @@ pub(super) fn apply(
             task["completedAt"] = Value::Null;
             task["updatedAt"] = at.into();
             task["runId"] = if change["owners"].as_array().is_some_and(|owners| !owners.is_empty()) { Value::Null } else { json!(rid) };
+            if !task["runId"].is_null() {
+                let root: String = tx.query_row(
+                    "SELECT json_extract(payload_json,'$.rootNodeId') FROM orchestration_v2_projection_runs WHERE run_id=?1",
+                    [rid], |row| row.get(0))?;
+                task["parentNodeId"] = root.into();
+            }
             save_state(tx, &task, at)
         }
         Some("status") => {
@@ -770,6 +776,20 @@ mod tests {
         // A late snapshot does not reopen a finished child.
         apply(json!({"type":"status","thread":"one","status":"running"}));
         assert_eq!(task("one")["status"], "completed");
+
+        projection::create_run(
+            &tx, "thread", "next-run", "next-message", &selected, "codex", "running", false, None, &at,
+        ).unwrap();
+        let next_native = provider_turn::start(&tx, "next-run", Provider::Codex, "codex", "parent", &at).unwrap();
+        super::apply(&tx, "next-run", &next_native, &json!({"type":"turn","thread":"one"}), &at).unwrap();
+        let next_run = record(&tx, "SELECT payload_json FROM orchestration_v2_projection_runs WHERE run_id=?1", "next-run").unwrap().unwrap();
+        assert_eq!(task("one")["runId"], "next-run");
+        assert_eq!(task("one")["parentNodeId"], next_run["rootNodeId"]);
+        let parent_node: String = tx.query_row(
+            "SELECT parent_node_id FROM orchestration_v2_projection_subagents WHERE child_thread_id=?1",
+            ["thread:subagent:thread:one"], |row| row.get(0)).unwrap();
+        assert_eq!(parent_node, next_run["rootNodeId"].as_str().unwrap());
+        apply(json!({"type":"status","thread":"one","status":"completed"}));
 
         // Multi-agent v2 reports the model only when asked.
         apply(

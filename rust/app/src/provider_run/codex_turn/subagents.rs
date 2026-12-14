@@ -14,13 +14,41 @@ pub(super) struct Subagents {
     /// Pending model lookups: request id to child, and whether it is the `thread/resume` retry.
     lookups: HashMap<u64, (String, bool, Instant)>,
     selections: HashMap<String, Value>,
-    // shortcut: pending frames last one parent turn; use session state for cross-turn carryover.
+    // Pending frames belong to the current parent turn, including unregistered threads.
     pending: HashMap<String, Vec<(String, Value)>>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resumed_session_routes_known_children_without_replaying_old_frames() {
+        let mut agents = Subagents::default();
+        agents.children.insert("child".into());
+        agents.working.insert("child".into());
+        agents.pending.insert("unrelated".into(), vec![("turn/started".into(), json!({"threadId":"unrelated"}))]);
+        agents.lookups.insert(42, ("child".into(), false, Instant::now() + Duration::from_secs(5)));
+        agents.next_turn();
+        assert!(agents.idle());
+        assert!(agents.pending.is_empty());
+        let mut events = Vec::new();
+        for (method, params) in [
+            ("turn/started", json!({"threadId":"child"})),
+            ("item/agentMessage/delta", json!({"threadId":"child","itemId":"reply","delta":"second turn"})),
+            ("turn/completed", json!({"threadId":"child","turn":{"status":"completed"}})),
+        ] {
+            agents.notification(method, &params, &mut |event| {
+                if let Event::Subagent(value) = event { events.push(value.clone()); }
+                Ok(())
+            }).unwrap();
+        }
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0]["type"], "turn");
+        assert_eq!(events[1]["text"], "second turn");
+        assert_eq!(events[2]["status"], "completed");
+        assert!(agents.idle());
+    }
 
     #[test]
     fn duplicate_spawn_supplies_a_missing_model_without_another_child() {
@@ -267,6 +295,13 @@ fn event(value: Value, emit: &mut impl FnMut(&Event) -> Result<(), String>) -> R
 }
 
 impl Subagents {
+    pub(super) fn next_turn(&mut self) {
+        self.commands.clear();
+        self.working.clear();
+        self.lookups.clear();
+        self.pending.clear();
+    }
+
     pub(super) fn idle(&mut self) -> bool {
         self.lookups.retain(|_, (_, _, deadline)| Instant::now() < *deadline);
         self.lookups.is_empty() && self.working.is_disjoint(&self.children)

@@ -72,7 +72,7 @@ struct Request {
     session: Option<String>,
     resume_on_dialog: bool,
     auth_challenge_id: Option<Value>,
-    dialog_generation: u64,
+    dialog_generation: Option<u64>,
     reply: oneshot::Sender<Result<Value>>,
 }
 
@@ -101,7 +101,7 @@ impl Client {
                             let _ = request.reply.send(Err("No dialog is pending.".into()));
                             continue;
                         }
-                        if (resolving && request.dialog_generation != state.borrow().0)
+                        if (request.method == "Page.handleJavaScriptDialog" && request.dialog_generation != Some(state.borrow().0))
                             || (request.method == "Page.handleJavaScriptDialog" && state.borrow().1["type"] == "auth")
                             || (request.method == "Fetch.continueWithAuth" && (request.params["requestId"] != state.borrow().1["requestId"] || request.auth_challenge_id.as_ref() != state.borrow().1.get("authChallengeId"))) {
                             let _ = request.reply.send(Err("The browser dialog has changed. Read its current status before responding.".into()));
@@ -295,7 +295,10 @@ impl Client {
             .as_object_mut()
             .and_then(|params| params.remove("authChallengeId"));
         let (reply, response) = oneshot::channel();
-        let dialog_generation = self.dialog.borrow().0;
+        let dialog_generation = params
+            .as_object_mut()
+            .and_then(|params| params.remove("dialogGeneration"))
+            .and_then(|generation| generation.as_u64());
         self.commands
             .send(Request {
                 method: method.to_owned(),
@@ -483,30 +486,24 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        let (reply, response) = oneshot::channel();
-        client
-            .commands
-            .send(Request {
-                method: "Page.handleJavaScriptDialog".into(),
-                params: json!({"accept":true}),
-                session: None,
-                resume_on_dialog: false,
-                auth_challenge_id: None,
-                dialog_generation: generation,
-                reply,
-            })
-            .await
-            .unwrap();
-        let result = tokio::time::timeout(BUDGET, response)
-            .await
-            .unwrap()
-            .unwrap();
+        let result = tokio::time::timeout(
+            BUDGET,
+            client.command(
+                "Page.handleJavaScriptDialog",
+                json!({"accept":true,"dialogGeneration":generation}),
+            ),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             result.unwrap_err().to_string(),
             "The browser dialog has changed. Read its current status before responding."
         );
         client
-            .command("Page.handleJavaScriptDialog", json!({"accept":false}))
+            .command(
+                "Page.handleJavaScriptDialog",
+                json!({"accept":false,"dialogGeneration":client.dialog().0}),
+            )
             .await
             .unwrap();
         peer.await.unwrap();
@@ -569,7 +566,10 @@ mod tests {
         assert_eq!(client.dialog().1["type"], "auth");
         let stale_reply = tokio::time::timeout(
             BUDGET,
-            client.command("Page.handleJavaScriptDialog", json!({"accept":true})),
+            client.command(
+                "Page.handleJavaScriptDialog",
+                json!({"accept":true,"dialogGeneration":client.dialog().0}),
+            ),
         )
         .await
         .expect("a stale JavaScript reply must not reach the auth challenge");
@@ -591,7 +591,10 @@ mod tests {
         .unwrap();
         assert_eq!(client.dialog().1["type"], "alert");
         client
-            .command("Page.handleJavaScriptDialog", json!({"accept":true}))
+            .command(
+                "Page.handleJavaScriptDialog",
+                json!({"accept":true,"dialogGeneration":client.dialog().0}),
+            )
             .await
             .unwrap();
         assert!(client.dialog().1.is_null());

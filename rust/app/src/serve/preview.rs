@@ -671,11 +671,14 @@ async fn resolve_dialog(cdp: &mut Cdp, args: &Value) -> Result<()> {
             .await?;
         return Ok(());
     }
-    let command = HandleJavaScriptDialogParams {
+    let mut params = serde_json::to_value(HandleJavaScriptDialogParams {
         accept,
         prompt_text: prompt_text.filter(|_| accept).map(str::to_owned),
-    };
-    client.execute(command).await?;
+    })?;
+    params["dialogGeneration"] = json!(generation);
+    client
+        .command("Page.handleJavaScriptDialog", params)
+        .await?;
     client.clear_dialog(generation);
     Ok(())
 }

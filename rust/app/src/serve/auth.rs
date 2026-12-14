@@ -446,7 +446,7 @@ impl Authority {
             mcp_uploads: Default::default(),
             html_preview_themes: Default::default(),
             tool_exposure: Default::default(),
-            previews: Default::default(),
+            previews: super::preview_sessions::Sessions::new(dir),
         })
     }
     fn sockets(&self) -> MutexGuard<'_, Vec<String>> {

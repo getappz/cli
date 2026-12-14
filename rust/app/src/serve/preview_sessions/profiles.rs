@@ -16,6 +16,37 @@ pub(crate) struct Reporter<'a> {
 }
 
 impl Sessions {
+    pub(in crate::serve) fn new(dir: &Path) -> Self {
+        let sessions = Self::default();
+        let path = dir.join("server-browser/reported-profiles.json");
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let report = serde_json::from_slice::<Value>(&bytes)
+                    .ok()
+                    .and_then(|value| decode(&value, usize::MAX));
+                if let Some(mut report) = report {
+                    let mut seen = std::collections::HashSet::new();
+                    report["profiles"]
+                        .as_array_mut()
+                        .unwrap()
+                        .retain(|profile| seen.insert(profile["id"].as_str().unwrap().to_owned()));
+                    let mut state = sessions.profiles.lock().unwrap();
+                    state.reports.push((String::new(), report));
+                    state.rebuild();
+                    state.reports.clear();
+                } else if !bytes.is_empty() {
+                    eprintln!(
+                        "ignoring invalid saved browser profiles: {}",
+                        path.display()
+                    );
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => eprintln!("failed to read saved browser profiles: {error}"),
+        }
+        sessions
+    }
+
     pub(crate) fn reporter(&self) -> Reporter<'_> {
         Reporter {
             sessions: self,
@@ -26,7 +57,7 @@ impl Sessions {
 
 impl Reporter<'_> {
     pub(crate) fn report(&self, dir: &Path, input: &Value) -> Reply {
-        let report = decode(input).ok_or(Value::Null)?;
+        let report = decode(input, 24).ok_or(Value::Null)?;
         let mut state = self.sessions.profiles.lock().unwrap();
         if let Some(rate) = input.get("recordingFrameRate") {
             state.frame_rate = rate
@@ -103,13 +134,10 @@ fn profile_id(value: &Value) -> Option<&str> {
     trimmed(value, 64).filter(|id| !id.chars().any(char::is_control))
 }
 
-fn decode(input: &Value) -> Option<Value> {
+fn decode(input: &Value, max_profiles: usize) -> Option<Value> {
     let profiles = input.get("profiles")?.as_array()?;
-    if profiles.len() > 24 {
+    if profiles.len() > max_profiles {
         return None;
-    }
-    if let Some(rate) = input.get("recordingFrameRate") {
-        rate.as_u64().filter(|rate| matches!(rate, 30 | 60))?;
     }
     let profiles = profiles.iter().map(|profile| {
         Some(json!({"id":profile_id(&profile["id"])?,"name":trimmed(&profile["name"],48)?,
@@ -121,6 +149,68 @@ fn decode(input: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reloads_saved_union_without_applying_the_client_report_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server-browser/reported-profiles.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let profiles = (0..30)
+            .map(|i| json!({"id":format!("p{i}"),"name":"Saved","kind":"persistent"}))
+            .collect::<Vec<_>>();
+        let saved = json!({"profiles":profiles,"defaultProfileId":"p29"});
+        std::fs::write(&path, saved.to_string()).unwrap();
+        let sessions = Sessions::new(dir.path());
+        assert_eq!(
+            sessions.profiles.lock().unwrap().catalog.as_ref().unwrap()["profiles"]
+                .as_array()
+                .unwrap()
+                .len(),
+            32
+        );
+        assert_eq!(
+            sessions.profiles.lock().unwrap().catalog.as_ref().unwrap()["defaultProfileId"],
+            "p29"
+        );
+        let duplicate = json!({"profiles":[
+            {"id":"work","name":"First","kind":"incognito"},
+            {"id":"work","name":"Last","kind":"persistent"}
+        ],"defaultProfileId":"missing","recordingFrameRate":24});
+        std::fs::write(&path, duplicate.to_string()).unwrap();
+        let loaded = Sessions::new(dir.path());
+        let catalog = loaded.profiles.lock().unwrap().catalog.clone().unwrap();
+        assert_eq!(
+            catalog["profiles"][2],
+            json!({"id":"work","name":"First","kind":"persistent"})
+        );
+        assert_eq!(catalog["defaultProfileId"], "default");
+        let client = sessions.reporter();
+        client
+            .report(
+                dir.path(),
+                &json!({"profiles":[],"defaultProfileId":"default"}),
+            )
+            .unwrap();
+        assert_eq!(
+            sessions.profiles.lock().unwrap().catalog.as_ref().unwrap()["profiles"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        for invalid in ["not json", r#"{"profiles":[],"defaultProfileId":""}"#] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(
+                Sessions::new(dir.path())
+                    .profiles
+                    .lock()
+                    .unwrap()
+                    .catalog
+                    .is_none()
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+        }
+    }
 
     #[test]
     fn reports_union_disconnect_and_persist_without_shrinking_saved_catalog() {

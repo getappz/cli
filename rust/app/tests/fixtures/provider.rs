@@ -223,6 +223,11 @@ fn main() {
     let automatic = prompt.starts_with("Provider context handoff.")
         && prompt.ends_with("fixture automatic continuation");
     let switching = prompt.ends_with("fixture switch provider");
+    let credit_failover = args[0] == "exec" && prompt.ends_with("fixture Claude credit exhausted");
+    if credit_failover {
+        assert!(prompt.contains("Provider context handoff."));
+        assert!(prompt.contains("Claude response"));
+    }
     let handoff_progress = prompt.starts_with("Provider context handoff.")
         && prompt.ends_with("fixture automatic tool progress");
     let forked = prompt.ends_with("fixture fork delta") && prompt.starts_with("Provider context handoff.");
@@ -273,7 +278,7 @@ fn main() {
         else if switching || compact || handoff_progress || compacted_claude { replacement }
         else { SESSION };
     let input_tokens = if prompt == "fixture huge context" { 120000 } else { 2 };
-    assert!(forked || switching || merging || compact || handoff_progress || prompt.starts_with("fixture ") || prompt == "/compact" || prompt.is_empty());
+    assert!(forked || switching || credit_failover || merging || compact || handoff_progress || prompt.starts_with("fixture ") || prompt == "/compact" || prompt.is_empty());
     assert!(std::path::Path::new("workspace").is_file());
     assert!(prompt.is_empty() || !args.iter().any(|a| a == &prompt));
     if prompt == "fixture cancellation" {
@@ -288,6 +293,10 @@ fn main() {
     if prompt == "fixture malformed" {
         println!("malformed");
         return;
+    }
+    if prompt == "fixture Claude credit exhausted" && args[0] != "exec" {
+        println!(r#"{{"type":"result","subtype":"success","is_error":true,"result":"Credit balance is too low"}}"#);
+        std::process::exit(1);
     }
     // Claude Code 2.1.337's answer to a --resume whose session is gone.
     if prompt == "fixture lost session" && args.iter().any(|a| a == "--resume") {

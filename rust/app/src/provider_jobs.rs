@@ -70,7 +70,7 @@ mod visit;
 mod worker;
 pub(crate) use worker::active_turn_count;
 pub(crate) mod workflow;
-use managed::ExecutionPolicy;
+pub(crate) use managed::ExecutionPolicy;
 
 pub(crate) fn catalog(dir: &Path, checked_at: &str) -> Vec<Value> {
     catalog::load(dir, checked_at)
@@ -1320,7 +1320,7 @@ fn quota_fallback(
         }
         let plan = crate::auto_router::plan_for_settings(
             dir,
-            settings,
+            policy,
             Some(overrides),
             prompt,
             design,
@@ -1350,7 +1350,7 @@ fn quota_fallback(
     let Some(fallback_id) = fallback["instanceId"].as_str() else {
         let plan = crate::auto_router::plan_for_settings(
             dir,
-            settings,
+            policy,
             Some(overrides),
             prompt,
             design,

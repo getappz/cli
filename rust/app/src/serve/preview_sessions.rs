@@ -65,6 +65,7 @@ pub(super) fn scope(method: &str) -> Option<&'static str> {
         | "preview.resize"
         | "preview.adjust"
         | "preview.close"
+        | "preview.clearProfile"
         | "preview.reportStatus" => Some("preview:operate"),
         _ => None,
     }
@@ -72,6 +73,48 @@ pub(super) fn scope(method: &str) -> Option<&'static str> {
 
 /// `Err(Value::Null)` is a payload the contract does not decode.
 pub(super) type Reply = Result<Value, Value>;
+
+pub(super) fn clear_profile(dir: &std::path::Path, payload: &Value) -> Reply {
+    let profile = trimmed(&payload["profileId"], 64)
+        .filter(|id| !id.chars().any(char::is_control))
+        .ok_or(Value::Null)?;
+    if profile == "incognito" {
+        return Ok(Value::Null);
+    }
+    // Match Node's encodeURIComponent partition names, including dot-only IDs.
+    const COMPONENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.')
+        .remove(b'!')
+        .remove(b'~')
+        .remove(b'*')
+        .remove(b'\'')
+        .remove(b'(')
+        .remove(b')');
+    let encoded = percent_encoding::utf8_percent_encode(profile, COMPONENT).to_string();
+    let encoded = if matches!(profile, "." | "..") {
+        encoded.replace('.', "%2E")
+    } else {
+        encoded
+    };
+    let path = dir.join("server-browser").join("profiles").join(encoded);
+    let remove = || -> std::io::Result<()> {
+        if std::fs::symlink_metadata(&path)?.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        }
+    };
+    match remove() {
+        Ok(()) => Ok(Value::Null),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
+        Err(error) => Err(json!({
+            "_tag":"PreviewClearProfileError", "profileId":profile,
+            "cause":{"_tag":"Error", "name":"Error", "message":error.to_string()},
+        })),
+    }
+}
 
 pub(super) type Events = mpsc::UnboundedReceiver<Value>;
 
@@ -535,6 +578,73 @@ fn now() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clear_profile_removes_only_the_encoded_partition() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("server-browser/profiles");
+        for (id, encoded) in [
+            ("work/team", "work%2Fteam"),
+            ("..", "%2E%2E"),
+            (".", "%2E"),
+            ("\u{e9}", "%C3%A9"),
+            ("default", "default"),
+        ] {
+            let path = root.join(encoded);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("cookies"), "fixture").unwrap();
+            assert_eq!(
+                clear_profile(dir.path(), &json!({"profileId":id})),
+                Ok(Value::Null)
+            );
+            assert!(!path.exists());
+            assert!(root.exists());
+            assert_eq!(
+                clear_profile(dir.path(), &json!({"profileId":id})),
+                Ok(Value::Null)
+            );
+        }
+        std::fs::create_dir_all(root.join("incognito")).unwrap();
+        assert_eq!(
+            clear_profile(dir.path(), &json!({"profileId":"incognito"})),
+            Ok(Value::Null)
+        );
+        assert!(root.join("incognito").exists());
+        for id in [json!(null), json!(""), json!("a\nb"), json!("x".repeat(65))] {
+            assert_eq!(
+                clear_profile(dir.path(), &json!({"profileId":id})),
+                Err(Value::Null)
+            );
+        }
+        assert_eq!(scope("preview.clearProfile"), Some("preview:operate"));
+    }
+
+    #[test]
+    fn clear_profile_reports_storage_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        let _locked = {
+            use std::os::windows::fs::OpenOptionsExt;
+            let path = dir.path().join("server-browser/profiles/default");
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .share_mode(0)
+                .open(path.join("cookies"))
+                .unwrap()
+        };
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("server-browser", dir.path().join("server-browser")).unwrap();
+        let error = clear_profile(dir.path(), &json!({"profileId":" default "})).unwrap_err();
+        assert_eq!(error["_tag"], "PreviewClearProfileError");
+        assert_eq!(error["profileId"], "default");
+        assert!(
+            error["cause"]["message"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+    }
 
     fn open(sessions: &Sessions, thread: &str) -> String {
         let opened = sessions

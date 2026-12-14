@@ -168,6 +168,27 @@ mod tests {
     }
 
     #[test]
+    fn child_messages_stream_without_becoming_results() {
+        let mut agents = Subagents::default();
+        agents.children.insert("child".into());
+        let mut events = Vec::new();
+        for (method, params) in [
+            ("item/agentMessage/delta", json!({"threadId":"other","itemId":"reply","delta":"ignored"})),
+            ("item/agentMessage/delta", json!({"threadId":"child","itemId":"reply","delta":"Hello"})),
+            ("item/completed", json!({"threadId":"child","item":{"id":"reply","type":"agentMessage","text":"","phase":"final_answer"}})),
+        ] {
+            agents.notification(method, &params, &mut |event| {
+                if let Event::Subagent(value) = event { events.push(value.clone()); }
+                Ok(())
+            }).unwrap();
+        }
+        assert_eq!(events, vec![
+            json!({"type":"message","thread":"child","item":"reply","text":"Hello","streaming":true,"final":false}),
+            json!({"type":"message","thread":"child","item":"reply","text":"","final":true}),
+        ]);
+    }
+
+    #[test]
     fn finished_child_waits_for_model_only_until_lookup_deadline() {
         let mut agents = Subagents::default();
         agents.children.insert("child".into());
@@ -422,10 +443,15 @@ impl Subagents {
                         "summary":item["summary"],"content":item["content"]}), emit)?;
                 }
             }
+            "item/agentMessage/delta" if known => {
+                if let (Some(id), Some(delta)) = (params["itemId"].as_str(), params["delta"].as_str()) {
+                    event(json!({"type":"message","thread":thread,"item":id,"text":delta,
+                        "streaming":true,"final":false}), emit)?;
+                }
+            }
             "item/completed" if known && params["item"]["type"] == "agentMessage" => {
                 let item = &params["item"];
                 if let (Some(id), Some(text)) = (item["id"].as_str(), item["text"].as_str())
-                    && !text.is_empty()
                 {
                     // Commentary is shown in the child, but only a final answer is its result.
                     let answer = matches!(item["phase"].as_str(), None | Some("final_answer"));

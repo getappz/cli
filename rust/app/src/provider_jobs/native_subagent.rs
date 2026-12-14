@@ -87,6 +87,7 @@ fn message(
     native_item: &str,
     role: &str,
     text: &str,
+    streaming: bool,
     at: &str,
 ) -> Result<()> {
     let child = task["childThreadId"].as_str().unwrap_or_default();
@@ -95,16 +96,28 @@ fn message(
     let item_id = format!("turn-item:{task_id}:native-item:{native_item}");
     let user = role == "user";
     let node = format!("{}:thread-root", task["id"].as_str().unwrap_or_default());
+    let previous = record(tx, "SELECT payload_json FROM orchestration_v2_projection_messages WHERE message_id=?1", &mid)?;
+    if streaming && previous.as_ref().is_some_and(|message| message["streaming"] == false) {
+        return Ok(());
+    }
+    let text = if streaming {
+        format!("{}{text}", previous.as_ref().and_then(|message| message["text"].as_str()).unwrap_or_default())
+    } else if text.is_empty() {
+        previous.as_ref().and_then(|message| message["text"].as_str()).unwrap_or_default().to_owned()
+    } else {
+        text.to_owned()
+    };
+    let started = previous.as_ref().and_then(|message| message["createdAt"].as_str()).unwrap_or(at);
     let mut message = json!({"id":mid,"threadId":child,"runId":null,"nodeId":node,"role":role,"text":text,
-        "attachments":[],"streaming":false,"createdBy":"agent","creationSource":"provider",
-        "createdAt":at,"updatedAt":at});
+        "attachments":[],"streaming":streaming,"createdBy":"agent","creationSource":"provider",
+        "createdAt":started,"updatedAt":at});
     if user {
         message["senderThreadId"] = task["threadId"].clone();
     }
     tx.execute("INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,run_id,node_id,role,streaming,created_at,updated_at,payload_json,search_text)
-        VALUES (?1,?2,NULL,?3,?4,0,?5,?5,?6,?7) ON CONFLICT(message_id) DO UPDATE SET updated_at=excluded.updated_at,
-        payload_json=excluded.payload_json,search_text=excluded.search_text",
-        params![mid, child, node, role, at, message.to_string(), text])?;
+        VALUES (?1,?2,NULL,?3,?4,?8,?9,?5,?6,?7) ON CONFLICT(message_id) DO UPDATE SET updated_at=excluded.updated_at,
+        streaming=excluded.streaming,payload_json=excluded.payload_json,search_text=excluded.search_text",
+        params![mid, child, node, role, at, message.to_string(), text, streaming, started])?;
     projection::event(tx, child, None, "message.updated", &message, at)?;
     let previous: Option<i64> = tx
         .query_row(
@@ -120,8 +133,8 @@ fn message(
     let mut item = json!({"id":item_id,"threadId":child,"runId":null,"nodeId":node,
         "providerThreadId":task["providerThreadId"],"providerTurnId":null,"nativeItemRef":
         {"driver":"codex","nativeId":native_item,"strength":"strong"},"parentItemId":null,"ordinal":ordinal,
-        "type":if user { "user_message" } else { "assistant_message" },"status":"completed","title":null,
-        "startedAt":at,"completedAt":at,"updatedAt":at,"messageId":mid,"text":text});
+        "type":if user { "user_message" } else { "assistant_message" },"status":if streaming { "running" } else { "completed" },"title":null,
+        "startedAt":started,"completedAt":if streaming { Value::Null } else { json!(at) },"updatedAt":at,"messageId":mid,"text":text});
     if user {
         item["inputIntent"] = "turn_start".into();
         item["attachments"] = json!([]);
@@ -129,7 +142,7 @@ fn message(
         item["creationSource"] = "provider".into();
         item["senderThreadId"] = task["threadId"].clone();
     } else {
-        item["streaming"] = false.into();
+        item["streaming"] = streaming.into();
     }
     save_item(tx, &item, at)
 }
@@ -363,7 +376,7 @@ fn spawn(
     save_item(tx, &timeline, at)?;
     // Multi-agent v2 never says what it asked the child to do.
     if !prompt.is_empty() {
-        message(tx, &task, &format!("{item}:prompt"), "user", prompt, at)?;
+        message(tx, &task, &format!("{item}:prompt"), "user", prompt, false, at)?;
     }
     Ok(())
 }
@@ -524,11 +537,15 @@ pub(super) fn apply(
             else {
                 return Ok(());
             };
-            message(tx, &task, &format!("{child}:{item}"), "assistant", text, at)?;
-            if change["final"] == false {
+            let native_item = format!("{child}:{item}");
+            message(tx, &task, &native_item, "assistant", text, change["streaming"] == true, at)?;
+            if change["final"] == false || change["streaming"] == true {
                 return Ok(());
             }
-            task["result"] = text.into();
+            let mid = format!("message:{}:native-item:{native_item}", task["id"].as_str().unwrap_or_default());
+            if let Some(message) = record(tx, "SELECT payload_json FROM orchestration_v2_projection_messages WHERE message_id=?1", &mid)? {
+                task["result"] = message["text"].clone();
+            }
             task["updatedAt"] = at.into();
             save_state(tx, &task, at)
         }
@@ -611,7 +628,30 @@ mod tests {
             task("one")["modelSelection"],
             json!({"instanceId":"codex","model":"gpt-5-mini","options":[{"id":"reasoningEffort","value":"medium"},{"id":"serviceTier","value":"fast"}]})
         );
+        for text in ["It is ", "private."] {
+            apply(json!({"type":"message","thread":"one","item":"reply","text":text,"streaming":true}));
+        }
+        let streamed: Value = tx.query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id='thread:subagent:thread:one' AND type='assistant_message'",
+            [], |row| row.get::<_, String>(0)).map(|raw| serde_json::from_str(&raw).unwrap()).unwrap();
+        assert_eq!(streamed["text"], "It is private.");
+        assert_eq!(streamed["streaming"], true);
+        assert_eq!(streamed["status"], "running");
+        assert!(task("one")["result"].is_null());
         apply(json!({"type":"message","thread":"one","item":"reply","text":"It is private."}));
+        apply(json!({"type":"message","thread":"one","item":"reply","text":"late","streaming":true}));
+        let completed: Value = tx.query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id='thread:subagent:thread:one' AND type='assistant_message'",
+            [], |row| row.get::<_, String>(0)).map(|raw| serde_json::from_str(&raw).unwrap()).unwrap();
+        assert_eq!(completed["text"], "It is private.");
+        assert_eq!(completed["streaming"], false);
+        assert_eq!(completed["ordinal"], streamed["ordinal"]);
+        apply(json!({"type":"message","thread":"one","item":"reply","text":""}));
+        assert_eq!(task("one")["result"], "It is private.");
+        let persisted: (String, bool) = tx.query_row(
+            "SELECT search_text,streaming FROM orchestration_v2_projection_messages WHERE message_id=?1",
+            [completed["messageId"].as_str().unwrap()], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        assert_eq!(persisted, ("It is private.".into(), false));
         apply(
             json!({"type":"message","thread":"one","item":"comment","text":"Finishing up.","final":false}),
         );

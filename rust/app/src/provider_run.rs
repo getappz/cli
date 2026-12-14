@@ -134,6 +134,8 @@ pub(crate) enum Event {
     /// A Codex work item (command, reasoning, file change, tool call, search or plan) or a
     /// Claude tool call as it starts, updates or completes.
     Item(Value),
+    /// What a Codex native subagent did: spawned, ran, chose a model, replied or ended.
+    Subagent(Value),
     SteerFinished { id: String, error: Option<String> },
     Request { id: String, kind: &'static str, params: Value },
 }
@@ -1446,6 +1448,7 @@ mod tests {
                     Event::Request { .. } | Event::SteerFinished { .. } => unreachable!("Only Codex app-server emits runtime requests"),
                     Event::Started(session) => serde_json::json!({"started":session}),
                     Event::AssistantText(text) | Event::AssistantOutput { text, .. } => serde_json::json!({"text":text}),
+                    Event::Subagent(_) => unreachable!("Only Codex app-server emits subagents"),
                     Event::Item(item) => {
                         serde_json::json!({"item":item.get("item_type").unwrap_or(&item["type"]),"status":item["status"]})
                     }
@@ -1548,6 +1551,7 @@ mod tests {
                     Event::Request { .. } | Event::SteerFinished { .. } => unreachable!("Only Codex app-server emits runtime requests"),
                     Event::Started(session) => serde_json::json!({"started":session}),
                     Event::AssistantText(text) | Event::AssistantOutput { text, .. } => serde_json::json!({"text":text}),
+                    Event::Subagent(_) => unreachable!("Only Codex app-server emits subagents"),
                     Event::Item(item) => {
                         serde_json::json!({"item":item.get("item_type").unwrap_or(&item["type"]),"status":item["status"]})
                     }
@@ -1687,7 +1691,7 @@ mod tests {
                         match e {
                             Event::Started(id) => events.push(id.clone()),
                             Event::AssistantText(text) => events.push(text.clone()),
-                            Event::Item(_) | Event::Model(_) | Event::AssistantOutput { .. } | Event::Request { .. } | Event::SteerFinished { .. } => {}
+                            Event::Item(_) | Event::Subagent(_) | Event::Model(_) | Event::AssistantOutput { .. } | Event::Request { .. } | Event::SteerFinished { .. } => {}
                         }
                         Ok(())
                     },

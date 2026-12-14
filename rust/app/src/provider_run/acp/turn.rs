@@ -258,7 +258,7 @@ mod tests {
         let mut emit = |event: &Event| {
             events.push(match event {
                 Event::Model(model) => serde_json::json!({"model":model}),
-                Event::Request { .. } | Event::SteerFinished { .. } => unreachable!("Only Codex app-server emits runtime requests"),
+                Event::Request { .. } | Event::SteerFinished { .. } | Event::Subagent(_) => unreachable!("Only Codex app-server emits these"),
                 Event::Started(_) => json!("started"),
                 Event::AssistantText(text) | Event::AssistantOutput { text, .. } => json!({"text":text}),
                 Event::Item(item) => item.clone(),

@@ -1,0 +1,401 @@
+//! What the app server says about Codex native subagents on a parent turn's connection:
+//! `collabAgentToolCall` (multi-agent v1), `subAgentActivity` (v2) and the child threads' own
+//! notifications, as Node's `CodexAdapterV2` reads them.
+use super::{AppServer, Event, Value, json};
+use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}};
+
+#[derive(Default)]
+pub(super) struct Subagents {
+    children: HashSet<String>,
+    /// Threads other than the parent with a turn in progress. A child's `turn/started` can
+    /// arrive before the parent names it.
+    working: HashSet<String>,
+    /// Pending model lookups: request id to child, and whether it is the `thread/resume` retry.
+    lookups: HashMap<u64, (String, bool, Instant)>,
+    selections: HashMap<String, Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_spawn_supplies_a_missing_model_without_another_child() {
+        let mut children = Subagents::default();
+        let mut events = Vec::new();
+        let mut emit = |event: &Event| {
+            if let Event::Subagent(value) = event {
+                events.push(value.clone());
+            }
+            Ok(())
+        };
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.arg("--help");
+        let mut server = AppServer::spawn(command).unwrap();
+        children
+            .spawn(
+                &mut server,
+                "child",
+                json!({"type":"spawn","thread":"child","model":null}),
+                &mut emit,
+            )
+            .unwrap();
+        children
+            .spawn(
+                &mut server,
+                "child",
+                json!({"type":"spawn","thread":"child","model":"reported","effort":"high"}),
+                &mut emit,
+            )
+            .unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[1],
+            json!({"type":"model","thread":"child","model":"reported","effort":"high","tier":null})
+        );
+        assert_eq!(children.children.len(), 1);
+        children.lookups.insert(42, ("child".into(), false, Instant::now() + Duration::from_secs(5)));
+        children
+            .response(
+                &mut server,
+                &json!({"id":42,"result":{"thread":{"id":"child","model":"stale"}}}),
+                &mut |event| {
+                    if let Event::Subagent(value) = event {
+                        events.push(value.clone());
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(events.len(), 2);
+    }
+
+    #[test]
+    fn child_selection_before_registration_survives_a_late_lookup() {
+        let mut children = Subagents::default();
+        let mut events = Vec::new();
+        let mut emit = |event: &Event| {
+            if let Event::Subagent(value) = event {
+                events.push(value.clone());
+            }
+            Ok(())
+        };
+        children
+            .notification(
+                "thread/settings/updated",
+                &json!({"threadId":"child",
+            "threadSettings":{"model":"first","effort":"high","serviceTier":"fast"}}),
+                &mut emit,
+            )
+            .unwrap();
+        children
+            .notification(
+                "thread/settings/updated",
+                &json!({"threadId":"child","threadSettings":{"model":"updated"}}),
+                &mut emit,
+            )
+            .unwrap();
+        children
+            .notification(
+                "model/rerouted",
+                &json!({"threadId":"child","toModel":"latest"}),
+                &mut emit,
+            )
+            .unwrap();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.arg("--help");
+        let mut server = AppServer::spawn(command).unwrap();
+        children
+            .spawn(
+                &mut server,
+                "child",
+                json!({"type":"spawn","thread":"child","model":"stale"}),
+                &mut emit,
+            )
+            .unwrap();
+        children.lookups.insert(42, ("child".into(), false, Instant::now() + Duration::from_secs(5)));
+        assert!(
+            children
+                .response(
+                    &mut server,
+                    &json!({"id":42,"result":{"thread":{"id":"child","model":"stale"}}}),
+                    &mut emit
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            events,
+            vec![
+                json!({"type":"spawn","thread":"child","model":"latest","effort":"high","tier":"fast"})
+            ]
+        );
+        assert!(children.lookups.is_empty());
+        children.notification(
+            "thread/settings/updated",
+            &json!({"threadId":"child","threadSettings":{"model":"cleared","effort":null}}),
+            &mut |_| Ok(()),
+        ).unwrap();
+        assert_eq!(children.selections["child"]["effort"], Value::Null);
+        assert_eq!(children.selections["child"]["tier"], "fast");
+        children.notification(
+            "thread/settings/updated",
+            &json!({"threadId":"child","threadSettings":{"model":"cleared","serviceTier":null}}),
+            &mut |_| Ok(()),
+        ).unwrap();
+        assert_eq!(children.selections["child"]["tier"], Value::Null);
+    }
+
+    #[test]
+    fn finished_child_waits_for_model_only_until_lookup_deadline() {
+        let mut agents = Subagents::default();
+        agents.children.insert("child".into());
+        agents.lookups.insert(1, ("child".into(), false, Instant::now() + Duration::from_secs(5)));
+        assert!(!agents.idle());
+        agents.lookups.get_mut(&1).unwrap().2 = Instant::now();
+        assert!(agents.idle());
+    }
+
+}
+
+fn event(value: Value, emit: &mut impl FnMut(&Event) -> Result<(), String>) -> Result<(), String> {
+    emit(&Event::Subagent(value))
+}
+
+impl Subagents {
+    pub(super) fn idle(&mut self) -> bool {
+        self.lookups.retain(|_, (_, _, deadline)| Instant::now() < *deadline);
+        self.lookups.is_empty() && self.working.is_disjoint(&self.children)
+    }
+
+    fn spawn(
+        &mut self,
+        server: &mut AppServer,
+        child: &str,
+        mut spawn: Value,
+        emit: &mut impl FnMut(&Event) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if !self.selections.contains_key(child)
+            && let Some(model) = spawn["model"].as_str().filter(|model| !model.is_empty())
+        {
+            let selection = json!({"type":"model","thread":child,"model":model,
+                "effort":spawn["effort"],"tier":spawn["tier"]});
+            self.selections.insert(child.to_owned(), selection.clone());
+            if self.children.contains(child) {
+                event(selection, emit)?;
+            }
+        }
+        if !self.children.insert(child.to_owned()) {
+            return Ok(());
+        }
+        self.working.insert(child.to_owned());
+        if let Some(selection) = self.selections.get(child) {
+            for field in ["model", "effort", "tier"] {
+                spawn[field] = selection[field].clone();
+            }
+        }
+        let known = spawn["model"].is_string();
+        event(spawn, emit)?;
+        // Multi-agent v2 does not say which model the child runs.
+        if !known {
+            let id = server.next_id();
+            server.send(json!({"id":id,"method":"thread/read","params":{"threadId":child,"includeTurns":false}}))?;
+            self.lookups.insert(id, (child.to_owned(), false, Instant::now() + Duration::from_secs(5)));
+        }
+        Ok(())
+    }
+
+    /// Takes the reply to a model lookup, returning false for any other frame.
+    pub(super) fn response(
+        &mut self,
+        server: &mut AppServer,
+        frame: &Value,
+        emit: &mut impl FnMut(&Event) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        if !frame["method"].is_null() {
+            return Ok(false);
+        }
+        let Some((child, resumed, deadline)) = frame["id"].as_u64().and_then(|id| self.lookups.remove(&id))
+        else {
+            return Ok(false);
+        };
+        // Notifications are newer than the snapshot returned by a model lookup.
+        if self.selections.contains_key(&child) {
+            return Ok(true);
+        }
+        let result = &frame["result"];
+        let thread = &result["thread"];
+        let source = if resumed { result } else { thread };
+        let model = source["model"]
+            .as_str()
+            .filter(|model| !model.trim().is_empty());
+        if thread["id"] == child.as_str()
+            && let Some(model) = model
+        {
+            event(
+                json!({"type":"model","thread":child,"model":model.trim(),
+                "effort":source["reasoningEffort"],"tier":source["serviceTier"]}),
+                emit,
+            )?;
+        } else if !resumed {
+            let id = server.next_id();
+            server.send(json!({"id":id,"method":"thread/resume","params":{"threadId":child,"excludeTurns":true}}))?;
+            self.lookups.insert(id, (child, true, deadline));
+        }
+        Ok(true)
+    }
+
+    /// A parent turn's `subAgentActivity` or `collabAgentToolCall` item.
+    pub(super) fn item(
+        &mut self,
+        server: &mut AppServer,
+        completed: bool,
+        item: &Value,
+        emit: &mut impl FnMut(&Event) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let Some(call) = item["id"].as_str() else {
+            return Ok(());
+        };
+        if item["type"] == "subAgentActivity" {
+            let Some(child) = item["agentThreadId"].as_str() else {
+                return Ok(());
+            };
+            match item["kind"].as_str() {
+                Some("started") => self.spawn(server, child, json!({"type":"spawn","thread":child,
+                    "item":format!("{call}:{child}"),"toolCall":call,"prompt":"","title":item["agentPath"],
+                    "model":null,"effort":null}), emit)?,
+                Some(status @ ("completed" | "interrupted")) if completed => {
+                    self.working.remove(child);
+                    event(json!({"type":"status","thread":child,"status":status}), emit)?;
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+        // A collab call names its receivers once it completes.
+        if !completed {
+            return Ok(());
+        }
+        if item["tool"] == "spawnAgent" {
+            for child in item["receiverThreadIds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                let model = item["model"].as_str().filter(|model| !model.is_empty());
+                self.spawn(server, child, json!({"type":"spawn","thread":child,
+                    "item":format!("{call}:{child}"),"toolCall":call,"prompt":item["prompt"],"title":null,
+                    "model":model,"effort":item["reasoningEffort"]}), emit)?;
+            }
+        }
+        for (child, state) in item["agentsStates"].as_object().into_iter().flatten() {
+            let status = match state["status"].as_str() {
+                Some("pendingInit") => "pending",
+                Some("running") => "running",
+                Some("interrupted") => "interrupted",
+                Some("completed") => "completed",
+                Some("errored" | "notFound") => "failed",
+                Some("shutdown") => "cancelled",
+                _ => continue,
+            };
+            if !matches!(status, "pending" | "running") {
+                self.working.remove(child);
+            }
+            event(
+                json!({"type":"status","thread":child,"status":status,"result":state["message"]}),
+                emit,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// A notification for a thread other than the parent's.
+    pub(super) fn notification(
+        &mut self,
+        method: &str,
+        params: &Value,
+        emit: &mut impl FnMut(&Event) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let Some(thread) = params["threadId"].as_str() else {
+            return Ok(());
+        };
+        let known = self.children.contains(thread);
+        match method {
+            "thread/settings/updated" => {
+                let settings = &params["threadSettings"];
+                if let Some(model) = settings["model"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|model| !model.is_empty())
+                {
+                    let selection = self.selections.entry(thread.to_owned())
+                        .or_insert_with(|| json!({"type":"model","thread":thread,"effort":null,"tier":null}));
+                    selection["model"] = model.into();
+                    for (source, target) in [("effort", "effort"), ("serviceTier", "tier")] {
+                        if let Some(value) = settings.get(source) {
+                            selection[target] = value.clone();
+                        }
+                    }
+                    if known {
+                        event(selection.clone(), emit)?;
+                    }
+                }
+            }
+            "model/rerouted" => {
+                if let Some(model) = params["toModel"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|model| !model.is_empty())
+                {
+                    let selection = self
+                        .selections
+                        .entry(thread.to_owned())
+                        .or_insert_with(|| json!({"type":"model","thread":thread}));
+                    selection["model"] = model.into();
+                    if known {
+                        event(
+                            json!({"type":"model","thread":thread,"model":model,"preserveOptions":true}),
+                            emit,
+                        )?;
+                    }
+                }
+            }
+            "turn/started" => {
+                self.working.insert(thread.to_owned());
+                if known {
+                    event(json!({"type":"turn","thread":thread}), emit)?;
+                }
+            }
+            "turn/completed" => {
+                self.working.remove(thread);
+                if known {
+                    let status = match params["turn"]["status"].as_str() {
+                        Some("completed") => "completed",
+                        Some("interrupted") => "interrupted",
+                        _ => "failed",
+                    };
+                    event(
+                        json!({"type":"status","thread":thread,"status":status}),
+                        emit,
+                    )?;
+                }
+            }
+            "item/completed" if known && params["item"]["type"] == "agentMessage" => {
+                let item = &params["item"];
+                if let (Some(id), Some(text)) = (item["id"].as_str(), item["text"].as_str())
+                    && !text.is_empty()
+                {
+                    // Commentary is shown in the child, but only a final answer is its result.
+                    let answer = matches!(item["phase"].as_str(), None | Some("final_answer"));
+                    event(
+                        json!({"type":"message","thread":thread,"item":id,"text":text,"final":answer}),
+                        emit,
+                    )?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+

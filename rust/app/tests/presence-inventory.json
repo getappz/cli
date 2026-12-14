@@ -1,0 +1,4236 @@
+{
+  "base": "0cf5fa866d59576eb5775f2330518ca7b5aaf244",
+  "sourceHead": "eadfb1048baf78ef86e4679f67ad8dc30dae1ee5",
+  "complete": false,
+  "semantics": "Offline source candidates joined with prior scoped listings; no behavior or aggregate runtime presence claim.",
+  "limitations": [
+    "RPC Rust literal matches are candidates, not dispatch or successful reply proof.",
+    "MCP declaration extraction is heuristic; dynamic factories and conditional visibility need review.",
+    "Prior runtime evidence has its own sourceHead; this script does not rerun servers.",
+    "Device, preview and other capability scopes are not fully listed.",
+    "macOS, live, accounts, paid and deployed evidence remains unverified."
+  ],
+  "rpc": [
+    {
+      "name": "agentFeedback.answerRequest",
+      "rustLiteralCandidate": false,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "agentSessions.import",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "agentSessions.scan",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "assets.createUrl",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "assets.persistChatAttachments",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "attachments.createUploadUrl",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "attachments.delete",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "cloud.getRelayClientStatus",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "cloud.installRelayClient",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "device.action",
+      "rustLiteralCandidate": false,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "device.close",
+      "rustLiteralCandidate": false,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "device.configure",
+      "rustLiteralCandidate": false,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "device.detail",
+      "rustLiteralCandidate": false,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "device.easAccount",
+      "rustLiteralCandidate": false,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "device.list",
+      "rustLiteralCandidate": false,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "device.open",
+      "rustLiteralCandidate": false,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "device.shutdown",
+      "rustLiteralCandidate": false,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "device.simlockIdentity",
+      "rustLiteralCandidate": false,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "device.testHost",
+      "rustLiteralCandidate": false,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "filesystem.browse",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "filesystem.getMetadata",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "git.preparePullRequestThread",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "git.resolvePullRequest",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "git.runStackedAction",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "guestShare.create",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "issueTrackers.bindProject",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "issueTrackers.connect",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "issueTrackers.list",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "issues.candidates",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "issues.comment",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "issues.comments",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "issues.create",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "issues.detail",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "issues.linkedThreads",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "issues.list",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "issues.react",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "issues.setState",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "issues.templates",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "issues.update",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "mcpApps.callTool",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "mcpApps.readResource",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "mcpApps.toolInfo",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "mcpApps.updateModelContext",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "orchestration.dispatchCommand",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "orchestration.forceStopThread",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "orchestration.getArchivedShellSnapshot",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "orchestration.getFullThreadDiff",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "orchestration.getNativeChildWork",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "orchestration.getOlderSettledThreads",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "orchestration.getThreadFamily",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "orchestration.getThreadLinkMetadata",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "orchestration.getThreadProjection",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "orchestration.getThreadTitles",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "orchestration.getTurnDiff",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "orchestration.getTurnItem",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "orchestration.getWorkflowScript",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "orchestration.getWorktreeThreadIds",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "orchestration.launchThread",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "orchestration.searchThread",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "orchestration.searchThreadStream",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "orchestration.searchThreads",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "orchestration.stopWorkflow",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "orchestration.subscribeCommandOutput",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "orchestration.subscribePromptSuggestion",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "orchestration.subscribeShell",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "orchestration.subscribeThread",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "peerLinks.answerRequest",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "peerLinks.link",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "peerLinks.list",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "peerLinks.names",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "peerLinks.pairClient",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "peerLinks.pairLink",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "peerLinks.subscribeThread",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "peerLinks.threadHistoryPage",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "peerLinks.threadItem",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "peerLinks.unlink",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "preview.adjust",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "preview.clearProfile",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "preview.close",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "preview.list",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "preview.open",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "preview.reportProfiles",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "preview.reportStatus",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "preview.resize",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "preview.stopLocalServer",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "projectClone.cancel",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "projectClone.retry",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "projectClone.start",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "projects.createFromThread",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "projects.createNew",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "projects.ensureScratch",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "projects.listEntries",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "projects.listIgnoredFiles",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "projects.mutate",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "projects.readFile",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "projects.searchContents",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "projects.searchEntries",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "projects.writeFile",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "provider.auth.cancel",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "provider.auth.complete",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "provider.auth.logout",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "provider.auth.removeMethod",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "provider.auth.respond",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "provider.auth.start",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "provider.auth.subscribe",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": true
+    },
+    {
+      "name": "provider.chatgpt.handoff.subscribe",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "provider.chatgpt.import-profile",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "provider.chatgpt.reconnect-profile",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "provider.consumeResetCredit",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "provider.install.cancel",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "provider.install.remove",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "provider.install.start",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "provider.install.subscribe",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": true
+    },
+    {
+      "name": "provider.mcpSignIn.complete",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "provider.mcpSignIn.start",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "provider.uploadFeedback",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "pullRequests.activity",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "pullRequests.changeBreakdown",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "pullRequests.checks",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "pullRequests.comment",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "pullRequests.detail",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "pullRequests.diffFileContents",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "pullRequests.filesViewed",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "pullRequests.filterOptions",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "pullRequests.generateReviewGuide",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "pullRequests.invalidate",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "pullRequests.labelCandidates",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "pullRequests.linkedThreads",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "pullRequests.list",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "pullRequests.listStats",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "pullRequests.preview",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "pullRequests.replyToThread",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "pullRequests.reportState",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "pullRequests.requestReviewers",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "pullRequests.reviewGuide",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "pullRequests.reviewerCandidates",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "pullRequests.routing",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "pullRequests.routingIdentity",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "pullRequests.runAction",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "pullRequests.setFilesViewed",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "pullRequests.setLabels",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "pullRequests.setReaction",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "pullRequests.setThreadResolution",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "pullRequests.stack",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "pullRequests.submitReview",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "pullRequests.subscribeLinkedThreadRefreshes",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "pullRequests.subscribeRefreshes",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "pullRequests.summary",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "pullRequests.threadComments",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "pullRequests.update",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "pullRequests.updateComment",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "review.getBranchCommits",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "review.getDiffFileContents",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "review.getDiffPreview",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "scheduledTasks.delete",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "scheduledTasks.getWebhookDelivery",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "scheduledTasks.listWebhookDeliveries",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "scheduledTasks.rotateWebhookToken",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "scheduledTasks.runNow",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "scheduledTasks.setEnabled",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "scheduledTasks.subscribe",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "scheduledTasks.upsert",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "secrets.answerRequest",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.acceptAcpRegistryUrlAuth",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.checkOtlpEndpoint",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.checkSecretSource",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.commitDesktopUpdate",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.deleteAcpRegistrySession",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.disableAcpRegistryProvider",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.discoverSourceControl",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.getConfig",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.getDatabaseStorage",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.getHostResources",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.getNpmRelease",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.getProcessDiagnostics",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.getProcessResourceHistory",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.getProviderRuntimeModeLimits",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.getResourceTelemetryHistory",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.getSettings",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.getStorageCleanupReport",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.getTraceDiagnostics",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.getUsageSummary",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.importAcpRegistrySession",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.listAcpRegistryProviders",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.listAcpRegistrySessions",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.listTextGeneratorModels",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.logoutAcpRegistry",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.manageVault",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.prepareAcpRegistryAgent",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.prepareTriage",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.probe",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.reclaimDatabaseSpace",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.refreshProviders",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.refreshUsageRates",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.removeKeybinding",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.reportClientActivity",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.retryResourceTelemetry",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.runStorageCleanup",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.searchAcpRegistry",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.setAcpRegistryProvider",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.signalProcess",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.uninstallAcpRegistryManagedBinary",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.updateProvider",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": true
+    },
+    {
+      "name": "server.updateServer",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.updateServerWithProgress",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.updateSettings",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "server.upsertKeybinding",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "shell.openInEditor",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "sourceControl.appAccess",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "sourceControl.cloneRepository",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "sourceControl.lookupRepository",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "sourceControl.publishRepository",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "sourceControl.signInCancel",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "sourceControl.signInStart",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "sourceControl.signInWait",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "sourceControl.star",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "sourceControl.starred",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "subscribeAuthAccess",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "subscribeDeviceState",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "subscribeDiscoveredLocalServers",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "subscribeHtmlPreviewTheme",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": true
+    },
+    {
+      "name": "subscribePreviewEvents",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "subscribeProjectClones",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "subscribeResourceTelemetry",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "subscribeServerConfig",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "subscribeServerLifecycle",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "subscribeTerminalMetadata",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "subscribeVcsBranch",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": true
+    },
+    {
+      "name": "subscribeVcsStatus",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": true
+    },
+    {
+      "name": "subscribeWorktreeSetup",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "terminal.attach",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "terminal.clear",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "terminal.close",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "terminal.observe",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "terminal.open",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "terminal.resize",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "terminal.write",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "threadHandoff.adopt",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "threadHandoff.cancel",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "threadHandoff.options",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "threadHandoff.start",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "threads.moveWorkspace",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "tools.list",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "vcs.createRef",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "vcs.createWorktree",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "vcs.init",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "vcs.listRefs",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "vcs.pull",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "vcs.refreshBranch",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "vcs.refreshStatus",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "vcs.removeWorktree",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "vcs.switchRef",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "workflows.about",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "workflows.answer",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "workflows.cancel",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "workflows.counts",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "workflows.deleteDefinition",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "workflows.get",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "workflows.getDefinition",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "workflows.resume",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "workflows.saveDefinition",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "workflows.subscribe",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "workspace.addTaskFolderRepository",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "workspace.approveLayoutCommands",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "workspace.layoutCommands",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "workspace.listFolders",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "workspace.scanFolders",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "workspace.taskFolder",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    },
+    {
+      "name": "worktreeSetup.cancel",
+      "rustLiteralCandidate": true,
+      "focusedRuntimeObservation": false
+    }
+  ],
+  "mcp": [
+    {
+      "name": "bug",
+      "declarations": {
+        "node": [],
+        "rust": [
+          {
+            "value": "bug",
+            "file": "rust/app/src/serve/issues/mcp.rs",
+            "line": 465
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        }
+      }
+    },
+    {
+      "name": "capability_denied",
+      "declarations": {
+        "node": [],
+        "rust": [
+          {
+            "value": "capability_denied",
+            "file": "rust/app/src/mcp_server/preview_tabs.rs",
+            "line": 46
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        }
+      }
+    },
+    {
+      "name": "ci_logs",
+      "declarations": {
+        "node": [
+          {
+            "value": "ci_logs",
+            "file": "apps/server/src/mcp/toolkits/pullRequests/tools.ts",
+            "line": 872
+          }
+        ],
+        "rust": []
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": false
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "ci_rerun",
+      "declarations": {
+        "node": [
+          {
+            "value": "ci_rerun",
+            "file": "apps/server/src/mcp/toolkits/pullRequests/tools.ts",
+            "line": 894
+          }
+        ],
+        "rust": []
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": false
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "comment_on_issue",
+      "declarations": {
+        "node": [
+          {
+            "value": "comment_on_issue",
+            "file": "apps/server/src/mcp/toolkits/issues/tools.ts",
+            "line": 310
+          }
+        ],
+        "rust": [
+          {
+            "value": "comment_on_issue",
+            "file": "rust/app/src/serve/issues/mcp.rs",
+            "line": 18
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "create_issue",
+      "declarations": {
+        "node": [
+          {
+            "value": "create_issue",
+            "file": "apps/server/src/mcp/toolkits/issues/tools.ts",
+            "line": 284
+          }
+        ],
+        "rust": [
+          {
+            "value": "create_issue",
+            "file": "rust/app/src/serve/issues/mcp.rs",
+            "line": 17
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "create_threads",
+      "declarations": {
+        "node": [
+          {
+            "value": "create_threads",
+            "file": "apps/server/src/mcp/toolkits/orchestrator/tools.ts",
+            "line": 229
+          }
+        ],
+        "rust": [
+          {
+            "value": "create_threads",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 67
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "delegate_task",
+      "declarations": {
+        "node": [
+          {
+            "value": "delegate_task",
+            "file": "apps/server/src/mcp/toolkits/orchestrator/tools.ts",
+            "line": 92
+          }
+        ],
+        "rust": [
+          {
+            "value": "delegate_task",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 70
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "delete_scheduled_task",
+      "declarations": {
+        "node": [
+          {
+            "value": "delete_scheduled_task",
+            "file": "apps/server/src/mcp/toolkits/orchestrator/tools.ts",
+            "line": 202
+          }
+        ],
+        "rust": [
+          {
+            "value": "delete_scheduled_task",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 84
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "device_close",
+      "declarations": {
+        "node": [
+          {
+            "value": "device_close",
+            "file": "apps/server/src/mcp/toolkits/device/tools.ts",
+            "line": 88
+          }
+        ],
+        "rust": []
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        }
+      }
+    },
+    {
+      "name": "device_list",
+      "declarations": {
+        "node": [
+          {
+            "value": "device_list",
+            "file": "apps/server/src/mcp/toolkits/device/tools.ts",
+            "line": 30
+          }
+        ],
+        "rust": []
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        }
+      }
+    },
+    {
+      "name": "device_open",
+      "declarations": {
+        "node": [
+          {
+            "value": "device_open",
+            "file": "apps/server/src/mcp/toolkits/device/tools.ts",
+            "line": 51
+          }
+        ],
+        "rust": []
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        }
+      }
+    },
+    {
+      "name": "device_screenshot",
+      "declarations": {
+        "node": [
+          {
+            "value": "device_screenshot",
+            "file": "apps/server/src/mcp/toolkits/device/tools.ts",
+            "line": 73
+          }
+        ],
+        "rust": []
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        }
+      }
+    },
+    {
+      "name": "html_preview",
+      "declarations": {
+        "node": [
+          {
+            "value": "html_preview",
+            "file": "apps/server/src/mcp/toolkits/html/tools.ts",
+            "line": 30
+          }
+        ],
+        "rust": [
+          {
+            "value": "html_preview",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 76
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "html_render",
+      "declarations": {
+        "node": [
+          {
+            "value": "html_render",
+            "file": "apps/server/src/mcp/toolkits/html/tools.ts",
+            "line": 79
+          }
+        ],
+        "rust": [
+          {
+            "value": "html_render",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 77
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "link_issue",
+      "declarations": {
+        "node": [
+          {
+            "value": "link_issue",
+            "file": "apps/server/src/mcp/toolkits/issues/tools.ts",
+            "line": 351
+          }
+        ],
+        "rust": [
+          {
+            "value": "link_issue",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 87
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "link_pull_request",
+      "declarations": {
+        "node": [
+          {
+            "value": "link_pull_request",
+            "file": "apps/server/src/mcp/toolkits/pullRequests/tools.ts",
+            "line": 334
+          }
+        ],
+        "rust": []
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "link_pull_requests",
+      "declarations": {
+        "node": [
+          {
+            "value": "link_pull_requests",
+            "file": "apps/server/src/mcp/toolkits/pullRequests/tools.ts",
+            "line": 348
+          }
+        ],
+        "rust": []
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "list_issues",
+      "declarations": {
+        "node": [
+          {
+            "value": "list_issues",
+            "file": "apps/server/src/mcp/toolkits/issues/tools.ts",
+            "line": 244
+          }
+        ],
+        "rust": [
+          {
+            "value": "list_issues",
+            "file": "rust/app/src/serve/issues/mcp.rs",
+            "line": 9
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "list_scheduled_tasks",
+      "declarations": {
+        "node": [
+          {
+            "value": "list_scheduled_tasks",
+            "file": "apps/server/src/mcp/toolkits/orchestrator/tools.ts",
+            "line": 188
+          }
+        ],
+        "rust": [
+          {
+            "value": "list_scheduled_tasks",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 83
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "list_thread_issues",
+      "declarations": {
+        "node": [
+          {
+            "value": "list_thread_issues",
+            "file": "apps/server/src/mcp/toolkits/issues/tools.ts",
+            "line": 378
+          }
+        ],
+        "rust": [
+          {
+            "value": "list_thread_issues",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 86
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "list_thread_pull_requests",
+      "declarations": {
+        "node": [
+          {
+            "value": "list_thread_pull_requests",
+            "file": "apps/server/src/mcp/toolkits/pullRequests/tools.ts",
+            "line": 398
+          }
+        ],
+        "rust": []
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "orchestrator_capabilities",
+      "declarations": {
+        "node": [
+          {
+            "value": "orchestrator_capabilities",
+            "file": "apps/server/src/mcp/toolkits/orchestrator/tools.ts",
+            "line": 78
+          }
+        ],
+        "rust": [
+          {
+            "value": "orchestrator_capabilities",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 69
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "present_files",
+      "declarations": {
+        "node": [],
+        "rust": [
+          {
+            "value": "present_files",
+            "file": "rust/app/src/serve/attachments/delivery.rs",
+            "line": 67
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        }
+      }
+    },
+    {
+      "name": "preview_act",
+      "declarations": {
+        "node": [
+          {
+            "value": "preview_act",
+            "file": "apps/server/src/mcp/toolkits/preview/tools.ts",
+            "line": 169
+          }
+        ],
+        "rust": [
+          {
+            "value": "preview_act",
+            "file": "rust/app/src/serve/preview.rs",
+            "line": 50
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        }
+      }
+    },
+    {
+      "name": "preview_dialog",
+      "declarations": {
+        "node": [
+          {
+            "value": "preview_dialog",
+            "file": "apps/server/src/mcp/toolkits/preview/tools.ts",
+            "line": 94
+          }
+        ],
+        "rust": [
+          {
+            "value": "preview_dialog",
+            "file": "rust/app/src/serve/preview.rs",
+            "line": 42
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        }
+      }
+    },
+    {
+      "name": "preview_evaluate",
+      "declarations": {
+        "node": [
+          {
+            "value": "preview_evaluate",
+            "file": "apps/server/src/mcp/toolkits/preview/tools.ts",
+            "line": 191
+          }
+        ],
+        "rust": [
+          {
+            "value": "preview_evaluate",
+            "file": "rust/app/src/serve/preview.rs",
+            "line": 58
+          },
+          {
+            "value": "preview_evaluate",
+            "file": "rust/app/src/serve/preview.rs",
+            "line": 1421
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        }
+      }
+    },
+    {
+      "name": "preview_navigate",
+      "declarations": {
+        "node": [
+          {
+            "value": "preview_navigate",
+            "file": "apps/server/src/mcp/toolkits/preview/tools.ts",
+            "line": 105
+          }
+        ],
+        "rust": [
+          {
+            "value": "preview_navigate",
+            "file": "rust/app/src/serve/preview.rs",
+            "line": 46
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        }
+      }
+    },
+    {
+      "name": "preview_open",
+      "declarations": {
+        "node": [
+          {
+            "value": "preview_open",
+            "file": "apps/server/src/mcp/toolkits/preview/tools.ts",
+            "line": 78
+          }
+        ],
+        "rust": [
+          {
+            "value": "preview_open",
+            "file": "rust/app/src/serve/preview.rs",
+            "line": 34
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        }
+      }
+    },
+    {
+      "name": "preview_recording_start",
+      "declarations": {
+        "node": [
+          {
+            "value": "preview_recording_start",
+            "file": "apps/server/src/mcp/toolkits/preview/tools.ts",
+            "line": 213
+          }
+        ],
+        "rust": [
+          {
+            "value": "preview_recording_start",
+            "file": "rust/app/src/serve/preview.rs",
+            "line": 74
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        }
+      }
+    },
+    {
+      "name": "preview_recording_stop",
+      "declarations": {
+        "node": [
+          {
+            "value": "preview_recording_stop",
+            "file": "apps/server/src/mcp/toolkits/preview/tools.ts",
+            "line": 227
+          }
+        ],
+        "rust": [
+          {
+            "value": "preview_recording_stop",
+            "file": "rust/app/src/serve/preview.rs",
+            "line": 78
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        }
+      }
+    },
+    {
+      "name": "preview_resize",
+      "declarations": {
+        "node": [
+          {
+            "value": "preview_resize",
+            "file": "apps/server/src/mcp/toolkits/preview/tools.ts",
+            "line": 116
+          }
+        ],
+        "rust": [
+          {
+            "value": "preview_resize",
+            "file": "rust/app/src/serve/preview.rs",
+            "line": 66
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        }
+      }
+    },
+    {
+      "name": "preview_set_appearance",
+      "declarations": {
+        "node": [
+          {
+            "value": "preview_set_appearance",
+            "file": "apps/server/src/mcp/toolkits/preview/tools.ts",
+            "line": 129
+          }
+        ],
+        "rust": [
+          {
+            "value": "preview_set_appearance",
+            "file": "rust/app/src/serve/preview.rs",
+            "line": 70
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        }
+      }
+    },
+    {
+      "name": "preview_snapshot",
+      "declarations": {
+        "node": [
+          {
+            "value": "preview_snapshot",
+            "file": "apps/server/src/mcp/toolkits/preview/tools.ts",
+            "line": 146
+          }
+        ],
+        "rust": [
+          {
+            "value": "preview_snapshot",
+            "file": "rust/app/src/serve/preview.rs",
+            "line": 54
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        }
+      }
+    },
+    {
+      "name": "preview_status",
+      "declarations": {
+        "node": [
+          {
+            "value": "preview_status",
+            "file": "apps/server/src/mcp/toolkits/preview/tools.ts",
+            "line": 60
+          }
+        ],
+        "rust": [
+          {
+            "value": "preview_status",
+            "file": "rust/app/src/serve/preview.rs",
+            "line": 38
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        }
+      }
+    },
+    {
+      "name": "preview_wait_for",
+      "declarations": {
+        "node": [
+          {
+            "value": "preview_wait_for",
+            "file": "apps/server/src/mcp/toolkits/preview/tools.ts",
+            "line": 202
+          }
+        ],
+        "rust": [
+          {
+            "value": "preview_wait_for",
+            "file": "rust/app/src/serve/preview.rs",
+            "line": 62
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        }
+      }
+    },
+    {
+      "name": "pull_request_create",
+      "declarations": {
+        "node": [
+          {
+            "value": "pull_request_create",
+            "file": "apps/server/src/mcp/toolkits/pullRequests/tools.ts",
+            "line": 710
+          }
+        ],
+        "rust": []
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": false
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "pull_request_list",
+      "declarations": {
+        "node": [
+          {
+            "value": "pull_request_list",
+            "file": "apps/server/src/mcp/toolkits/pullRequests/tools.ts",
+            "line": 684
+          }
+        ],
+        "rust": []
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": false
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "pull_request_merge",
+      "declarations": {
+        "node": [
+          {
+            "value": "pull_request_merge",
+            "file": "apps/server/src/mcp/toolkits/pullRequests/tools.ts",
+            "line": 817
+          }
+        ],
+        "rust": []
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": false
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "pull_request_read",
+      "declarations": {
+        "node": [
+          {
+            "value": "pull_request_read",
+            "file": "apps/server/src/mcp/toolkits/pullRequests/tools.ts",
+            "line": 661
+          }
+        ],
+        "rust": []
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": false
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "pull_request_respond",
+      "declarations": {
+        "node": [
+          {
+            "value": "pull_request_respond",
+            "file": "apps/server/src/mcp/toolkits/pullRequests/tools.ts",
+            "line": 763
+          }
+        ],
+        "rust": []
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": false
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "pull_request_review",
+      "declarations": {
+        "node": [
+          {
+            "value": "pull_request_review",
+            "file": "apps/server/src/mcp/toolkits/pullRequests/tools.ts",
+            "line": 796
+          }
+        ],
+        "rust": []
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": false
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "pull_request_update",
+      "declarations": {
+        "node": [
+          {
+            "value": "pull_request_update",
+            "file": "apps/server/src/mcp/toolkits/pullRequests/tools.ts",
+            "line": 737
+          }
+        ],
+        "rust": []
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": false
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "read_issue",
+      "declarations": {
+        "node": [
+          {
+            "value": "read_issue",
+            "file": "apps/server/src/mcp/toolkits/issues/tools.ts",
+            "line": 270
+          }
+        ],
+        "rust": [
+          {
+            "value": "read_issue",
+            "file": "rust/app/src/serve/issues/mcp.rs",
+            "line": 13
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "read_pull_request_guide",
+      "declarations": {
+        "node": [
+          {
+            "value": "read_pull_request_guide",
+            "file": "apps/server/src/mcp/toolkits/pullRequests/tools.ts",
+            "line": 504
+          }
+        ],
+        "rust": []
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "request_secret",
+      "declarations": {
+        "node": [
+          {
+            "value": "request_secret",
+            "file": "apps/server/src/mcp/toolkits/orchestrator/tools.ts",
+            "line": 214
+          }
+        ],
+        "rust": [
+          {
+            "value": "request_secret",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 68
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "run_scheduled_task_now",
+      "declarations": {
+        "node": [
+          {
+            "value": "run_scheduled_task_now",
+            "file": "apps/server/src/mcp/toolkits/thread/tools.ts",
+            "line": 224
+          }
+        ],
+        "rust": [
+          {
+            "value": "run_scheduled_task_now",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 85
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "schedule_task",
+      "declarations": {
+        "node": [
+          {
+            "value": "schedule_task",
+            "file": "apps/server/src/mcp/toolkits/orchestrator/tools.ts",
+            "line": 175
+          }
+        ],
+        "rust": [
+          {
+            "value": "schedule_task",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 82
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "send_to_user",
+      "declarations": {
+        "node": [
+          {
+            "value": "send_to_user",
+            "file": "apps/server/src/mcp/toolkits/message/tools.ts",
+            "line": 11
+          }
+        ],
+        "rust": [
+          {
+            "value": "send_to_user",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 75
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "set_issue_state",
+      "declarations": {
+        "node": [
+          {
+            "value": "set_issue_state",
+            "file": "apps/server/src/mcp/toolkits/issues/tools.ts",
+            "line": 333
+          }
+        ],
+        "rust": [
+          {
+            "value": "set_issue_state",
+            "file": "rust/app/src/serve/issues/mcp.rs",
+            "line": 22
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "t3_attachment_discard",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_attachment_discard",
+            "file": "apps/server/src/mcp/toolkits/attachment/tools.ts",
+            "line": 44
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_attachment_discard",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 79
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "t3_attachment_prepare_upload",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_attachment_prepare_upload",
+            "file": "apps/server/src/mcp/toolkits/attachment/tools.ts",
+            "line": 34
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_attachment_prepare_upload",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 78
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "t3_background_wait",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_background_wait",
+            "file": "apps/server/src/mcp/toolkits/orchestrator/tools.ts",
+            "line": 149
+          }
+        ],
+        "rust": []
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        }
+      }
+    },
+    {
+      "name": "t3_environment_link",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_environment_link",
+            "file": "apps/server/src/mcp/toolkits/orchestrator/tools.ts",
+            "line": 356
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_environment_link",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 93
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        }
+      }
+    },
+    {
+      "name": "t3_environment_links",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_environment_links",
+            "file": "apps/server/src/mcp/toolkits/orchestrator/tools.ts",
+            "line": 342
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_environment_links",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 92
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        }
+      }
+    },
+    {
+      "name": "t3_environment_preferences_update",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_environment_preferences_update",
+            "file": "apps/server/src/mcp/toolkits/environment/tools.ts",
+            "line": 83
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_environment_preferences_update",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 91
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "t3_environment_read",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_environment_read",
+            "file": "apps/server/src/mcp/toolkits/environment/tools.ts",
+            "line": 66
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_environment_read",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 90
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "t3_environment_unlink",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_environment_unlink",
+            "file": "apps/server/src/mcp/toolkits/orchestrator/tools.ts",
+            "line": 370
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_environment_unlink",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 95
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        }
+      }
+    },
+    {
+      "name": "t3_feedback",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_feedback",
+            "file": "apps/server/src/mcp/toolkits/feedback/tools.ts",
+            "line": 25
+          }
+        ],
+        "rust": []
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        }
+      }
+    },
+    {
+      "name": "t3_mcp_server_update",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_mcp_server_update",
+            "file": "apps/server/src/mcp/toolkits/environment/tools.ts",
+            "line": 137
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_mcp_server_update",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 97
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "t3_mcp_servers_read",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_mcp_servers_read",
+            "file": "apps/server/src/mcp/toolkits/environment/tools.ts",
+            "line": 123
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_mcp_servers_read",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 96
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "t3_pending_request",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_pending_request",
+            "file": "apps/server/src/mcp/toolkits/thread/tools.ts",
+            "line": 130
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_pending_request",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 63
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "t3_preview_close",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_preview_close",
+            "file": "apps/server/src/mcp/toolkits/previewControls/tools.ts",
+            "line": 42
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_preview_close",
+            "file": "rust/app/src/mcp_server/preview_tabs.rs",
+            "line": 11
+          },
+          {
+            "value": "t3_preview_close",
+            "file": "rust/app/src/serve/preview.rs",
+            "line": 82
+          },
+          {
+            "value": "t3_preview_close",
+            "file": "rust/app/src/serve/preview.rs",
+            "line": 1413
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "t3_preview_list",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_preview_list",
+            "file": "apps/server/src/mcp/toolkits/previewControls/tools.ts",
+            "line": 26
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_preview_list",
+            "file": "rust/app/src/mcp_server/preview_tabs.rs",
+            "line": 7
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "t3_project_clone",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_project_clone",
+            "file": "apps/server/src/mcp/toolkits/project/tools.ts",
+            "line": 119
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_project_clone",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 50
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "t3_project_create",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_project_create",
+            "file": "apps/server/src/mcp/toolkits/project/tools.ts",
+            "line": 84
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_project_create",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 47
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "t3_project_delete",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_project_delete",
+            "file": "apps/server/src/mcp/toolkits/project/tools.ts",
+            "line": 105
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_project_delete",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 49
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "t3_project_list",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_project_list",
+            "file": "apps/server/src/mcp/toolkits/project/tools.ts",
+            "line": 59
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_project_list",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 45
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "t3_project_read",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_project_read",
+            "file": "apps/server/src/mcp/toolkits/project/tools.ts",
+            "line": 74
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_project_read",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 46
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "t3_project_update",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_project_update",
+            "file": "apps/server/src/mcp/toolkits/project/tools.ts",
+            "line": 96
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_project_update",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 48
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "t3_queue",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_queue",
+            "file": "apps/server/src/mcp/toolkits/thread/tools.ts",
+            "line": 85
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_queue",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 54
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "t3_skill_list",
+      "declarations": {
+        "node": [],
+        "rust": [
+          {
+            "value": "t3_skill_list",
+            "file": "rust/app/src/skills_mcp.rs",
+            "line": 11
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        }
+      }
+    },
+    {
+      "name": "t3_skill_load",
+      "declarations": {
+        "node": [],
+        "rust": [
+          {
+            "value": "t3_skill_load",
+            "file": "rust/app/src/skills_mcp.rs",
+            "line": 12
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        }
+      }
+    },
+    {
+      "name": "t3_skill_read_file",
+      "declarations": {
+        "node": [],
+        "rust": [
+          {
+            "value": "t3_skill_read_file",
+            "file": "rust/app/src/skills_mcp.rs",
+            "line": 13
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        }
+      }
+    },
+    {
+      "name": "t3_submit_output",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_submit_output",
+            "file": "apps/server/src/mcp/toolkits/thread/tools.ts",
+            "line": 246
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_submit_output",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 74
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "t3_theme_read",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_theme_read",
+            "file": "apps/server/src/mcp/toolkits/theme/tools.ts",
+            "line": 27
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_theme_read",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 89
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "t3_theme_set",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_theme_set",
+            "file": "apps/server/src/mcp/toolkits/theme/tools.ts",
+            "line": 55
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_theme_set",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 98
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "t3_thread_configure",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_thread_configure",
+            "file": "apps/server/src/mcp/toolkits/thread/tools.ts",
+            "line": 156
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_thread_configure",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 65
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "t3_thread_handoff",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_thread_handoff",
+            "file": "apps/server/src/mcp/toolkits/orchestrator/tools.ts",
+            "line": 328
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_thread_handoff",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 94
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        }
+      }
+    },
+    {
+      "name": "t3_thread_import",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_thread_import",
+            "file": "apps/server/src/mcp/toolkits/project/tools.ts",
+            "line": 200
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_thread_import",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 73
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        }
+      }
+    },
+    {
+      "name": "t3_thread_interrupt",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_thread_interrupt",
+            "file": "apps/server/src/mcp/toolkits/orchestrator/tools.ts",
+            "line": 316
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_thread_interrupt",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 60
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "t3_thread_launch",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_thread_launch",
+            "file": "apps/server/src/mcp/toolkits/project/tools.ts",
+            "line": 135
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_thread_launch",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 58
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "t3_thread_list",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_thread_list",
+            "file": "apps/server/src/mcp/toolkits/orchestrator/tools.ts",
+            "line": 243
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_thread_list",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 51
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "t3_thread_organize",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_thread_organize",
+            "file": "apps/server/src/mcp/toolkits/thread/tools.ts",
+            "line": 34
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_thread_organize",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 62
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "t3_thread_read",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_thread_read",
+            "file": "apps/server/src/mcp/toolkits/orchestrator/tools.ts",
+            "line": 257
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_thread_read",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 52
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "t3_thread_search",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_thread_search",
+            "file": "apps/server/src/mcp/toolkits/thread/tools.ts",
+            "line": 196
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_thread_search",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 53
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "t3_thread_send",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_thread_send",
+            "file": "apps/server/src/mcp/toolkits/orchestrator/tools.ts",
+            "line": 289
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_thread_send",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 59
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "t3_thread_send_attachments",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_thread_send_attachments",
+            "file": "apps/server/src/mcp/toolkits/attachment/tools.ts",
+            "line": 50
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_thread_send_attachments",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 80
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "t3_thread_transfer",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_thread_transfer",
+            "file": "apps/server/src/mcp/toolkits/thread/tools.ts",
+            "line": 169
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_thread_transfer",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 64
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "t3_thread_update",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_thread_update",
+            "file": "apps/server/src/mcp/toolkits/orchestrator/tools.ts",
+            "line": 272
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_thread_update",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 66
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "t3_thread_wait",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_thread_wait",
+            "file": "apps/server/src/mcp/toolkits/orchestrator/tools.ts",
+            "line": 302
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_thread_wait",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 55
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "t3_workflow",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_workflow",
+            "file": "apps/server/src/mcp/toolkits/workflow/tools.ts",
+            "line": 18
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_workflow",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 81
+          },
+          {
+            "value": "t3_workflow",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 1993
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": false
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "t3_workflow_stop",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_workflow_stop",
+            "file": "apps/server/src/mcp/toolkits/orchestrator/tools.ts",
+            "line": 134
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_workflow_stop",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 61
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "t3_worktree_handoff",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_worktree_handoff",
+            "file": "apps/server/src/mcp/toolkits/worktree/tools.ts",
+            "line": 28
+          }
+        ],
+        "rust": []
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        }
+      }
+    },
+    {
+      "name": "t3_worktree_list",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_worktree_list",
+            "file": "apps/server/src/mcp/toolkits/worktree/tools.ts",
+            "line": 63
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_worktree_list",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 57
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "t3_worktree_status",
+      "declarations": {
+        "node": [
+          {
+            "value": "t3_worktree_status",
+            "file": "apps/server/src/mcp/toolkits/worktree/tools.ts",
+            "line": 44
+          }
+        ],
+        "rust": [
+          {
+            "value": "t3_worktree_status",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 56
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "task_cancel",
+      "declarations": {
+        "node": [
+          {
+            "value": "task_cancel",
+            "file": "apps/server/src/mcp/toolkits/orchestrator/tools.ts",
+            "line": 121
+          }
+        ],
+        "rust": [
+          {
+            "value": "task_cancel",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 72
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "task_status",
+      "declarations": {
+        "node": [
+          {
+            "value": "task_status",
+            "file": "apps/server/src/mcp/toolkits/orchestrator/tools.ts",
+            "line": 106
+          }
+        ],
+        "rust": [
+          {
+            "value": "task_status",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 71
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "tool_search",
+      "declarations": {
+        "node": [
+          {
+            "value": "tool_search",
+            "file": "apps/server/src/mcp/toolkits/toolSearch/tools.ts",
+            "line": 8
+          }
+        ],
+        "rust": []
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        },
+        "rust": {
+          "threadlessTools": false,
+          "launchedThreadTools": false
+        }
+      }
+    },
+    {
+      "name": "unlink_issue",
+      "declarations": {
+        "node": [
+          {
+            "value": "unlink_issue",
+            "file": "apps/server/src/mcp/toolkits/issues/tools.ts",
+            "line": 365
+          }
+        ],
+        "rust": [
+          {
+            "value": "unlink_issue",
+            "file": "rust/app/src/mcp_server.rs",
+            "line": 88
+          }
+        ]
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "unlink_pull_request",
+      "declarations": {
+        "node": [
+          {
+            "value": "unlink_pull_request",
+            "file": "apps/server/src/mcp/toolkits/pullRequests/tools.ts",
+            "line": 366
+          }
+        ],
+        "rust": []
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "unlink_pull_requests",
+      "declarations": {
+        "node": [
+          {
+            "value": "unlink_pull_requests",
+            "file": "apps/server/src/mcp/toolkits/pullRequests/tools.ts",
+            "line": 380
+          }
+        ],
+        "rust": []
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "unwatch_pull_request",
+      "declarations": {
+        "node": [
+          {
+            "value": "unwatch_pull_request",
+            "file": "apps/server/src/mcp/toolkits/pullRequests/tools.ts",
+            "line": 442
+          }
+        ],
+        "rust": []
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "watch_pull_request",
+      "declarations": {
+        "node": [
+          {
+            "value": "watch_pull_request",
+            "file": "apps/server/src/mcp/toolkits/pullRequests/tools.ts",
+            "line": 427
+          }
+        ],
+        "rust": []
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    },
+    {
+      "name": "write_pull_request_guides",
+      "declarations": {
+        "node": [
+          {
+            "value": "write_pull_request_guides",
+            "file": "apps/server/src/mcp/toolkits/pullRequests/tools.ts",
+            "line": 487
+          }
+        ],
+        "rust": []
+      },
+      "priorListings": {
+        "node": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        },
+        "rust": {
+          "threadlessTools": true,
+          "launchedThreadTools": true
+        }
+      }
+    }
+  ],
+  "priorRuntimeSourceHead": "d9685e01ff6a57f9f42bdd65af0f4037b8d4f7cd"
+}

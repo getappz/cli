@@ -291,24 +291,44 @@ impl Client {
             .insert(header::AUTHORIZATION, format!("Bearer {token}").parse()?);
         let (socket, _) = connect_async(handshake).await?;
         let mut client = Self::connected(socket, child);
-        let target = client
-            .command("Target.createTarget", json!({"url":"about:blank"}))
-            .await?;
-        let session = client
-            .command(
-                "Target.attachToTarget",
-                json!({"targetId":target["targetId"],"flatten":true}),
-            )
-            .await?;
-        client.session = Some(
-            session["sessionId"]
-                .as_str()
-                .ok_or("Missing Obscura CDP session")?
-                .to_owned(),
-        );
+        client.open_isolated_page().await?;
         client.command("Page.getFrameTree", json!({})).await?;
         client.command("Network.enable", json!({})).await?;
         Ok(client)
+    }
+
+    async fn open_isolated_page(&mut self) -> Result<()> {
+        let context = self
+            .command("Target.createBrowserContext", json!({"disposeOnDetach":true}))
+            .await?;
+        let context = context["browserContextId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or("Missing Obscura browser context")?;
+        let target = self
+            .command(
+                "Target.createTarget",
+                json!({"url":"about:blank","browserContextId":context}),
+            )
+            .await?;
+        let target = target["targetId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or("Missing Obscura target")?;
+        let session = self
+            .command(
+                "Target.attachToTarget",
+                json!({"targetId":target,"flatten":true}),
+            )
+            .await?;
+        self.session = Some(
+            session["sessionId"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or("Missing Obscura CDP session")?
+                .to_owned(),
+        );
+        Ok(())
     }
 
     pub(crate) async fn command(&mut self, method: &str, mut params: Value) -> Result<Value> {
@@ -453,6 +473,57 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn headless_pages_use_an_isolated_context_and_refuse_missing_contexts() {
+        for context in [json!({"browserContextId":"private"}), json!({})] {
+            let valid = context.get("browserContextId").is_some();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+            let peer = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let steps = if valid { 3 } else { 1 };
+                for step in 0..steps {
+                    let frame = socket.next().await.unwrap().unwrap();
+                    let wire: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                    assert!(wire.get("sessionId").is_none());
+                    let result = match step {
+                        0 => {
+                            assert_eq!(wire["method"], "Target.createBrowserContext");
+                            assert_eq!(wire["params"], json!({"disposeOnDetach":true}));
+                            context.clone()
+                        }
+                        1 => {
+                            assert_eq!(wire["method"], "Target.createTarget");
+                            assert_eq!(wire["params"], json!({"url":"about:blank","browserContextId":"private"}));
+                            json!({"targetId":"page"})
+                        }
+                        _ => {
+                            assert_eq!(wire["method"], "Target.attachToTarget");
+                            assert_eq!(wire["params"], json!({"targetId":"page","flatten":true}));
+                            json!({"sessionId":"attached"})
+                        }
+                    };
+                    socket
+                        .send(Frame::Text(
+                            json!({"id":wire["id"],"result":result}).to_string().into(),
+                        ))
+                        .await
+                        .unwrap();
+                }
+            });
+            let mut client = Client::test_connection(endpoint).await.unwrap();
+            let result = tokio::time::timeout(BUDGET, client.open_isolated_page())
+                .await
+                .unwrap();
+            assert_eq!(result.is_ok(), valid);
+            assert_eq!(client.session.as_deref(), valid.then_some("attached"));
+            client.close();
+            peer.await.unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn main_navigation_abandons_auth_but_subframes_and_app_links_do_not() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -62,6 +62,20 @@ impl Backend {
                     "Obscura requires an agent-owned Preview tab.",
                 ));
             }
+            if !uses_isolated_profile(status, &tab_id) {
+                return Some(
+                    match node_call(
+                        state,
+                        parts,
+                        call(msg, "preview_navigate", json!({"tabId":tab_id,"url":url})),
+                    )
+                    .await
+                    {
+                        Ok(reply) => Json(reply).into_response(),
+                        Err(response) => response,
+                    },
+                );
+            }
             let mut cleanup = Some((
                 state.clone(),
                 parts.clone(),
@@ -267,17 +281,30 @@ fn headless_open_url(args: &Value) -> Option<&str> {
     let url = args["url"].as_str()?;
     (args["open"] == false
         && args["reuseExistingTab"] == false
-        && args.get("profileId").is_none_or(|profile| profile == "incognito")
+        && args
+            .get("profileId")
+            .is_none_or(|profile| profile == "incognito")
         && safe_url(&args["url"])
         && url.trim() == url
         && url.len() <= 2048
-        && args
-            .as_object()?
-            .keys()
-            .all(|key| {
-                matches!(key.as_str(), "url" | "open" | "reuseExistingTab" | "profileId")
-            }))
+        && args.as_object()?.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "url" | "open" | "reuseExistingTab" | "profileId"
+            )
+        }))
     .then_some(url)
+}
+
+fn uses_isolated_profile(status: &Value, tab_id: &str) -> bool {
+    status["tabs"].as_array().is_some_and(|tabs| {
+        tabs.iter().any(|tab| {
+            tab["tabId"] == tab_id
+                && tab
+                    .get("profileId")
+                    .is_none_or(|profile| profile == "incognito")
+        })
+    })
 }
 
 fn call(msg: &Value, name: &str, arguments: Value) -> Value {
@@ -372,12 +399,116 @@ mod tests {
         });
         assert_eq!(headless_open_url(&args), Some("https://example.test/"));
         for profile in [
-            json!("default"), json!("Work"), json!("Incognito"),
-            json!(""), json!(null), json!(42),
+            json!("default"),
+            json!("Work"),
+            json!("Incognito"),
+            json!(""),
+            json!(null),
+            json!(42),
         ] {
             args["profileId"] = profile;
             assert_eq!(headless_open_url(&args), None);
         }
+    }
+
+    #[tokio::test]
+    async fn resolved_persistent_defaults_stay_on_node() {
+        let mut status = json!({"tabs":[
+            {"tabId":"other","profileId":"incognito"},
+            {"tabId":"opened","profileId":"work"},
+        ]});
+        assert!(!uses_isolated_profile(&status, "opened"));
+        status["tabs"][1]["profileId"] = json!("default");
+        assert!(!uses_isolated_profile(&status, "opened"));
+        status["tabs"][1]["profileId"] = json!("incognito");
+        assert!(uses_isolated_profile(&status, "opened"));
+        status["tabs"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("profileId");
+        assert!(uses_isolated_profile(&status, "opened"));
+        assert!(!uses_isolated_profile(&status, "missing"));
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let captured = calls.clone();
+        let app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(move |Json(input): Json<Value>| {
+                let captured = captured.clone();
+                async move {
+                    captured.lock().await.push(input.clone());
+                    let status = if input["params"]["name"] == "preview_open" {
+                        json!({"tabId":"opened","control":{"ownedByCaller":true},
+                            "tabs":[{"tabId":"opened","profileId":"work"}]})
+                    } else {
+                        json!({"tabId":"opened","url":"https://example.test/"})
+                    };
+                    Json(json!({"jsonrpc":"2.0","id":input["id"],"result":{
+                        "structuredContent":status,"isError":false
+                    }}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = stopped.await;
+                })
+                .await
+                .unwrap();
+        });
+        let state = NativePreview {
+            port: None,
+            obscura: None,
+            artifacts: PathBuf::new(),
+            original: Original::attach(port, axum::http::HeaderValue::from_static("fixture")),
+        };
+        let backend = Backend {
+            executable: PathBuf::from("missing-obscura-fixture"),
+            slots: Arc::new(Semaphore::new(1)),
+            tabs: Default::default(),
+        };
+        let (parts, _) = Request::builder()
+            .method(Method::POST)
+            .header(header::CONTENT_TYPE, "application/json")
+            .uri("/mcp")
+            .body(Body::empty())
+            .unwrap()
+            .into_parts();
+        let result = backend
+            .route(
+                &state,
+                &parts,
+                &json!({
+                    "jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                        "name":"preview_open","arguments":{
+                            "url":"https://example.test/","open":false,"reuseExistingTab":false
+                        }
+                    }
+                }),
+            )
+            .await;
+        stop.send(()).unwrap();
+        server.await.unwrap();
+        let reply: Value =
+            serde_json::from_slice(&to_bytes(result.unwrap().into_body(), LIMIT).await.unwrap())
+                .unwrap();
+        assert_eq!(
+            reply["result"]["structuredContent"]["url"],
+            "https://example.test/"
+        );
+        let calls = calls.lock().await;
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[1]["params"],
+            json!({"name":"preview_navigate","arguments":{
+                "tabId":"opened","url":"https://example.test/"
+            }})
+        );
+        assert!(backend.tabs.lock().await.is_empty());
     }
 
     #[test]

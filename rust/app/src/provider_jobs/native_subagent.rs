@@ -457,15 +457,50 @@ pub(super) fn apply(
         }
         Some("reasoning") => {
             let Some(native_item) = change["item"].as_str() else { return Ok(()) };
+            let streaming = change["streaming"] == true;
+            let status = if streaming { "running" } else { "completed" };
+            let completed = if streaming { Value::Null } else { json!(at) };
             let child = task["childThreadId"].as_str().unwrap_or_default();
             let root = format!("{}:thread-root", task["id"].as_str().unwrap_or_default());
+            if !streaming {
+                let pending = tx.prepare(
+                    "SELECT payload_json FROM orchestration_v2_projection_turn_items
+                     WHERE thread_id=?1 AND type='reasoning' AND json_extract(payload_json,'$.nativeItemRef.nativeId')=?2
+                     AND json_extract(payload_json,'$.streaming')=1")?
+                    .query_map(params![child, native_item], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                for raw in pending {
+                    let mut item: Value = serde_json::from_str(&raw)?;
+                    if let Some(mut node) = record(tx,
+                        "SELECT payload_json FROM orchestration_v2_projection_nodes WHERE node_id=?1",
+                        item["nodeId"].as_str().unwrap_or_default())? {
+                        node["status"] = "completed".into();
+                        node["completedAt"] = at.into();
+                        save_node(tx, &node, at)?;
+                    }
+                    item["status"] = "completed".into();
+                    item["completedAt"] = at.into();
+                    item["streaming"] = false.into();
+                    item["updatedAt"] = at.into();
+                    save_item(tx, &item, at)?;
+                }
+            }
             for stream in ["summary", "content"] {
                 for (index, part) in change[stream].as_array().into_iter().flatten().enumerate() {
                     let Some(text) = part.as_str().filter(|text| !text.is_empty()) else { continue };
+                    let index = change["index"].as_u64().unwrap_or(index as u64);
                     let id = format!("{}:reasoning:{native_item}:{stream}:{index}", task["id"].as_str().unwrap_or_default());
                     let item_id = format!("turn-item:{id}");
                     let previous = record(tx,
                         "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE turn_item_id=?1", &item_id)?;
+                    if streaming && previous.as_ref().is_some_and(|item| item["streaming"] == false) {
+                        continue;
+                    }
+                    let text = if streaming {
+                        format!("{}{text}", previous.as_ref().and_then(|item| item["text"].as_str()).unwrap_or_default())
+                    } else {
+                        text.to_owned()
+                    };
                     let ordinal = match &previous {
                         Some(item) => item["ordinal"].as_i64().unwrap_or_default(),
                         None => next_ordinal(tx, child)?,
@@ -473,13 +508,13 @@ pub(super) fn apply(
                     let started = previous.as_ref().and_then(|item| item["startedAt"].as_str()).unwrap_or(at);
                     let native_ref = json!({"driver":"codex","nativeId":native_item,"strength":"strong"});
                     save_node(tx, &json!({"id":id,"threadId":child,"runId":null,"parentNodeId":root,
-                        "rootNodeId":root,"kind":"reasoning","status":"completed","countsForRun":false,
+                        "rootNodeId":root,"kind":"reasoning","status":status,"countsForRun":false,
                         "providerThreadId":task["providerThreadId"],"providerTurnId":null,"nativeItemRef":native_ref,
-                        "runtimeRequestId":null,"checkpointScopeId":null,"startedAt":started,"completedAt":at}), at)?;
+                        "runtimeRequestId":null,"checkpointScopeId":null,"startedAt":started,"completedAt":completed}), at)?;
                     save_item(tx, &json!({"id":item_id,"threadId":child,"runId":null,"nodeId":id,
                         "providerThreadId":task["providerThreadId"],"providerTurnId":null,"nativeItemRef":native_ref,
-                        "parentItemId":null,"ordinal":ordinal,"type":"reasoning","status":"completed","title":null,
-                        "startedAt":started,"completedAt":at,"updatedAt":at,"text":text,"streaming":false}), at)?;
+                        "parentItemId":null,"ordinal":ordinal,"type":"reasoning","status":status,"title":null,
+                        "startedAt":started,"completedAt":completed,"updatedAt":at,"text":text,"streaming":streaming}), at)?;
                 }
             }
             Ok(())
@@ -583,8 +618,27 @@ mod tests {
         assert_eq!(task("one")["result"], "It is private.");
         let reasoning = json!({"type":"reasoning","thread":"one","item":"thought",
             "summary":["Checking.",""],"content":["Detailed reasoning."]});
+        for text in ["Check", "ing."] {
+            apply(json!({"type":"reasoning","thread":"one","item":"thought",
+                "summary":[text],"streaming":true}));
+        }
+        let streamed: Value = record(&tx,
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id=?1 AND type='reasoning'",
+            "thread:subagent:thread:one").unwrap().unwrap();
+        assert_eq!(streamed["text"], "Checking.");
+        assert_eq!(streamed["streaming"], true);
+        assert_eq!(streamed["status"], "running");
+        apply(json!({"type":"reasoning","thread":"one","item":"thought"}));
+        let settled: Value = record(&tx,
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id=?1 AND type='reasoning'",
+            "thread:subagent:thread:one").unwrap().unwrap();
+        assert_eq!(settled["text"], "Checking.");
+        assert_eq!(settled["streaming"], false);
+        assert_eq!(settled["status"], "completed");
         apply(reasoning.clone());
         apply(reasoning);
+        apply(json!({"type":"reasoning","thread":"one","item":"thought",
+            "summary":["late"],"streaming":true}));
         let thoughts: Vec<String> = tx.prepare(
             "SELECT json_extract(payload_json,'$.text') FROM orchestration_v2_projection_turn_items
              WHERE thread_id='thread:subagent:thread:one' AND type='reasoning' ORDER BY ordinal").unwrap()

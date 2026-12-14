@@ -146,6 +146,28 @@ mod tests {
     }
 
     #[test]
+    fn registered_child_reasoning_deltas_keep_stream_and_part_identity() {
+        let mut agents = Subagents::default();
+        agents.children.insert("child".into());
+        let mut events = Vec::new();
+        for (method, index) in [
+            ("item/reasoning/summaryTextDelta", "summaryIndex"),
+            ("item/reasoning/textDelta", "contentIndex"),
+        ] {
+            agents.notification(method,
+                &json!({"threadId":"child","itemId":"thought","delta":"Thinking",(index):2}),
+                &mut |event| {
+                    if let Event::Subagent(value) = event { events.push(value.clone()); }
+                    Ok(())
+                }).unwrap();
+        }
+        assert_eq!(events, vec![
+            json!({"type":"reasoning","thread":"child","item":"thought","summary":["Thinking"],"index":2,"streaming":true}),
+            json!({"type":"reasoning","thread":"child","item":"thought","content":["Thinking"],"index":2,"streaming":true}),
+        ]);
+    }
+
+    #[test]
     fn finished_child_waits_for_model_only_until_lookup_deadline() {
         let mut agents = Subagents::default();
         agents.children.insert("child".into());
@@ -378,6 +400,19 @@ impl Subagents {
                         json!({"type":"status","thread":thread,"status":status}),
                         emit,
                     )?;
+                }
+            }
+            "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" if known => {
+                let (stream, index) = if method == "item/reasoning/summaryTextDelta" {
+                    ("summary", "summaryIndex")
+                } else {
+                    ("content", "contentIndex")
+                };
+                if let (Some(id), Some(delta), Some(index)) = (
+                    params["itemId"].as_str(), params["delta"].as_str(), params[index].as_u64(),
+                ) {
+                    event(json!({"type":"reasoning","thread":thread,"item":id,
+                        (stream):[delta],"index":index,"streaming":true}), emit)?;
                 }
             }
             "item/completed" if known && params["item"]["type"] == "reasoning" => {

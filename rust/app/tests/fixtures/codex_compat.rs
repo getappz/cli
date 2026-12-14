@@ -95,6 +95,13 @@ pub fn run(args: &[String]) {
                         notification("turn/completed", &session, json!({"turn":{"id":TURN,"status":"completed"}}));
                     }
                     notification("turn/started", "child-one", json!({"turn":{"id":"one"}}));
+                    notification("item/started", "child-one", json!({"turnId":"one","item":{
+                        "id":"cmd","type":"commandExecution","command":"pwd","status":"inProgress"}}));
+                    notification("item/commandExecution/outputDelta", "child-one", json!({"turnId":"one","itemId":"cmd","delta":"workspace\n"}));
+                    notification("item/completed", "child-one", json!({"turnId":"one","item":{
+                        "id":"cmd","type":"commandExecution","command":"pwd","status":"completed","exitCode":0}}));
+                    notification("item/completed", "child-one", json!({"turnId":"one","item":{
+                        "id":"tool","type":"mcpToolCall","server":"docs","tool":"search","arguments":{"q":"x"},"result":{"content":[]}}}));
                     notification("item/completed", "child-one", json!({"turnId":"one","item":{
                         "id":"thought","type":"reasoning","summary":["Checking.",""],"content":["Detailed reasoning."]}}));
                     notification("item/completed", "child-one",

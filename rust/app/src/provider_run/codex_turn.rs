@@ -659,16 +659,7 @@ fn run_on(
                     (params["itemId"].as_str(), params["delta"].as_str())
                     && let Some(item) = commands.get_mut(item_id)
                 {
-                    let mut output = item["aggregated_output"].as_str().unwrap_or("").to_owned();
-                    // The projection needs bounded progress while Codex owns the full transcript.
-                    const OUTPUT_TAIL: usize = 64 * 1024;
-                    let offset = delta.ceil_char_boundary(delta.len().saturating_sub(OUTPUT_TAIL));
-                    output.push_str(&delta[offset..]);
-                    if output.len() > OUTPUT_TAIL {
-                        let boundary = output.ceil_char_boundary(output.len() - OUTPUT_TAIL);
-                        output.drain(..boundary);
-                    }
-                    item["aggregated_output"] = output.into();
+                    append_command_output(item, delta);
                     emit(&Event::Item(item.clone()))?;
                 }
             }
@@ -804,6 +795,11 @@ fn work_item(raw: &Value, complete: bool) -> Option<Value> {
             }
             "file_change"
         }
+        "dynamicToolCall" => {
+            item["item_type"] = "dynamic_tool".into();
+            item["fields"] = json!({"toolName":raw["tool"],"input":raw["arguments"],"output":raw["contentItems"]});
+            "tool"
+        }
         "mcpToolCall" => "mcp_tool_call",
         "webSearch" => "web_search",
         "reasoning" => {
@@ -828,4 +824,17 @@ fn work_item(raw: &Value, complete: bool) -> Option<Value> {
     }
     .into();
     Some(item)
+}
+
+fn append_command_output(item: &mut Value, delta: &str) {
+    let mut output = item["aggregated_output"].as_str().unwrap_or("").to_owned();
+    // The projection needs bounded progress while Codex owns the full transcript.
+    const OUTPUT_TAIL: usize = 64 * 1024;
+    let offset = delta.ceil_char_boundary(delta.len().saturating_sub(OUTPUT_TAIL));
+    output.push_str(&delta[offset..]);
+    if output.len() > OUTPUT_TAIL {
+        let boundary = output.ceil_char_boundary(output.len() - OUTPUT_TAIL);
+        output.drain(..boundary);
+    }
+    item["aggregated_output"] = output.into();
 }

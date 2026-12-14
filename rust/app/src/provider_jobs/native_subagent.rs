@@ -149,6 +149,16 @@ fn message(
 
 /// Writes the task's status to its timeline item, parent node, child root and provider thread.
 fn save_state(tx: &Transaction, task: &Value, at: &str) -> Result<()> {
+    if !active(&task["status"]) {
+        let open: Vec<String> = tx.prepare(
+            "SELECT json_extract(payload_json,'$.nativeItemRef.nativeId') FROM orchestration_v2_projection_turn_items
+             WHERE thread_id=?1 AND type='assistant_message' AND status='running'")?
+            .query_map([task["childThreadId"].as_str()], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for native_item in open {
+            message(tx, task, &native_item, "assistant", "", false, at)?;
+        }
+    }
     save_task(tx, task, at)?;
     let id = task["id"].as_str().unwrap_or_default();
     let node_status = if task["status"] == "pending" {
@@ -468,6 +478,7 @@ pub(super) fn apply(
             task["updatedAt"] = at.into();
             save_state(tx, &task, at)
         }
+        Some("work") => provider_turn::child_item(tx, &task, &change["work"], at),
         Some("reasoning") => {
             let Some(native_item) = change["item"].as_str() else { return Ok(()) };
             let streaming = change["streaming"] == true;
@@ -656,6 +667,19 @@ mod tests {
             json!({"type":"message","thread":"one","item":"comment","text":"Finishing up.","final":false}),
         );
         assert_eq!(task("one")["result"], "It is private.");
+        for status in ["in_progress", "completed"] {
+            apply(json!({"type":"work","thread":"one","work":{"id":"cmd","type":"command_execution",
+                "status":status,"command":"pwd","aggregated_output":"workspace","exit_code":0}}));
+        }
+        let command: Value = record(&tx,
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id=?1 AND type='command_execution'",
+            "thread:subagent:thread:one").unwrap().unwrap();
+        assert_eq!(command["output"], "workspace");
+        assert_eq!(command["status"], "completed");
+        assert!(command["runId"].is_null());
+        assert!(command["providerTurnId"].is_null());
+        assert_eq!(command["providerThreadId"], task("one")["providerThreadId"]);
+        assert_eq!(task("one")["result"], "It is private.");
         let reasoning = json!({"type":"reasoning","thread":"one","item":"thought",
             "summary":["Checking.",""],"content":["Detailed reasoning."]});
         for text in ["Check", "ing."] {
@@ -715,7 +739,30 @@ mod tests {
         assert_eq!(task("two")["modelSelection"]["options"][0]["value"], "low");
         assert_eq!(task("two")["model"], "gpt-6-fast");
 
+        for child in ["one", "two"] {
+            apply(json!({"type":"turn","thread":child}));
+            apply(json!({"type":"message","thread":child,"item":"partial","text":"Partial reply","streaming":true}));
+        }
+        apply(json!({"type":"status","thread":"one","status":"interrupted"}));
+        let assert_closed = |child: &str| {
+            let thread = format!("thread:subagent:thread:{child}");
+            let message: Value = record(&tx,
+                "SELECT payload_json FROM orchestration_v2_projection_messages WHERE thread_id=?1 AND search_text='Partial reply'",
+                &thread).unwrap().unwrap();
+            assert_eq!(message["streaming"], false);
+            assert_eq!(message["text"], "Partial reply");
+            assert!(message["runId"].is_null());
+            let item: Value = record(&tx,
+                "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id=?1 AND json_extract(payload_json,'$.text')='Partial reply'",
+                &thread).unwrap().unwrap();
+            assert_eq!(item["status"], "completed");
+            assert_eq!(item["streaming"], false);
+            assert_eq!(item["completedAt"], at);
+            assert!(task(child)["result"].is_null());
+        };
+        assert_closed("one");
         provider_turn::end(&tx, "run", "completed", &at, None).unwrap();
+        assert_closed("two");
         assert_eq!(task("two")["status"], "interrupted");
         let messages: Vec<String> = tx.prepare(
             "SELECT json_extract(payload_json,'$.text') FROM orchestration_v2_projection_messages
@@ -723,7 +770,7 @@ mod tests {
             .query_map([], |row| row.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
         assert_eq!(
             messages,
-            ["Read package.json", "It is private.", "Finishing up."]
+            ["Read package.json", "It is private.", "Finishing up.", "Partial reply"]
         );
         let items: Vec<(String, String)> = tx.prepare(
             "SELECT status,json_extract(payload_json,'$.childThreadId') FROM orchestration_v2_projection_turn_items
@@ -733,7 +780,7 @@ mod tests {
             items,
             [
                 (
-                    "completed".to_owned(),
+                    "interrupted".to_owned(),
                     "thread:subagent:thread:one".to_owned()
                 ),
                 (

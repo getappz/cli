@@ -7,6 +7,7 @@ use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}};
 #[derive(Default)]
 pub(super) struct Subagents {
     children: HashSet<String>,
+    commands: HashMap<(String, String), Value>,
     /// Threads other than the parent with a turn in progress. A child's `turn/started` can
     /// arrive before the parent names it.
     working: HashSet<String>,
@@ -186,6 +187,32 @@ mod tests {
             json!({"type":"message","thread":"child","item":"reply","text":"Hello","streaming":true,"final":false}),
             json!({"type":"message","thread":"child","item":"reply","text":"","final":true}),
         ]);
+    }
+
+    #[test]
+    fn child_tools_stream_output_and_keep_children_isolated() {
+        let mut agents = Subagents::default();
+        agents.children.extend(["one".into(), "two".into()]);
+        let mut events = Vec::new();
+        let mut emit = |event: &Event| {
+            if let Event::Subagent(value) = event { events.push(value.clone()); }
+            Ok(())
+        };
+        for child in ["one", "two"] {
+            agents.notification("item/started", &json!({"threadId":child,"item":{
+                "id":"cmd","type":"commandExecution","command":"pwd","status":"inProgress"}}), &mut emit).unwrap();
+        }
+        for delta in ["hello", " world"] {
+            agents.notification("item/commandExecution/outputDelta", &json!({"threadId":"one","itemId":"cmd","delta":delta}), &mut emit).unwrap();
+        }
+        agents.notification("item/completed", &json!({"threadId":"one","item":{
+            "id":"cmd","type":"commandExecution","command":"pwd","exitCode":0,"status":"completed"}}), &mut emit).unwrap();
+        agents.notification("item/commandExecution/outputDelta", &json!({"threadId":"one","itemId":"cmd","delta":"late"}), &mut emit).unwrap();
+        assert_eq!(events.len(), 5);
+        assert_eq!(events[3]["work"]["aggregated_output"], "hello world");
+        assert_eq!(events[4]["work"]["aggregated_output"], "hello world");
+        assert_eq!(events[4]["work"]["exit_code"], 0);
+        assert!(agents.commands[&("two".into(), "cmd".into())]["aggregated_output"].is_null());
     }
 
     #[test]
@@ -441,6 +468,30 @@ impl Subagents {
                 if let Some(id) = item["id"].as_str() {
                     event(json!({"type":"reasoning","thread":thread,"item":id,
                         "summary":item["summary"],"content":item["content"]}), emit)?;
+                }
+            }
+            "item/started" | "item/completed" if known && !matches!(params["item"]["type"].as_str(), Some("agentMessage" | "reasoning")) => {
+                if let Some(mut work) = super::work_item(&params["item"], method == "item/completed") {
+                    if work["type"] == "reasoning" { return Ok(()) }
+                    if let Some(id) = work["id"].as_str() {
+                        let key = (thread.to_owned(), id.to_owned());
+                        if method == "item/completed" {
+                            if let Some(previous) = self.commands.remove(&key)
+                                && work["aggregated_output"].is_null() {
+                                work["aggregated_output"] = previous["aggregated_output"].clone();
+                            }
+                        } else if work["type"] == "command_execution" {
+                            self.commands.insert(key, work.clone());
+                        }
+                        event(json!({"type":"work","thread":thread,"work":work}), emit)?;
+                    }
+                }
+            }
+            "item/commandExecution/outputDelta" if known => {
+                if let (Some(id), Some(delta)) = (params["itemId"].as_str(), params["delta"].as_str())
+                    && let Some(work) = self.commands.get_mut(&(thread.to_owned(), id.to_owned())) {
+                    super::append_command_output(work, delta);
+                    event(json!({"type":"work","thread":thread,"work":work}), emit)?;
                 }
             }
             "item/agentMessage/delta" if known => {

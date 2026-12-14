@@ -547,7 +547,7 @@ fn run_on(
         }
         if params["threadId"] != session {
             if cancel_deadline.is_none() {
-                subagents.notification(method, params, &mut emit)?;
+                subagents.route(server, method, params, &mut emit)?;
                 if subagents.idle() && let Some(completed) = finished.take() {
                     return Ok(completed);
                 }

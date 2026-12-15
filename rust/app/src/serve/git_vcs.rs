@@ -19,7 +19,10 @@ fn now_iso() -> String {
     DateTime::<Utc>::from(SystemTime::now()).to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-pub(crate) fn git_cmd(cwd: &Path, args: &[&str]) -> std::result::Result<(i32, String, String), String> {
+pub(crate) fn git_cmd(
+    cwd: &Path,
+    args: &[&str],
+) -> std::result::Result<(i32, String, String), String> {
     git_cmd_input(cwd, args, None)
 }
 
@@ -57,6 +60,20 @@ pub(super) fn git_run(
     index: Option<&Path>,
     timeout: Duration,
 ) -> std::result::Result<(i32, String, String), String> {
+    git_run_cancelled(cwd, args, input, index, timeout, &|| false)
+}
+
+pub(super) fn git_run_cancelled(
+    cwd: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+    index: Option<&Path>,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> std::result::Result<(i32, String, String), String> {
+    if cancelled() {
+        return Err("git command canceled".into());
+    }
     // A file, so that a large input cannot deadlock against the output pipes.
     let input = match input {
         None => Stdio::null(),
@@ -75,12 +92,25 @@ pub(super) fn git_run(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("GIT_TERMINAL_PROMPT", "0");
-    for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"] {
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+    ] {
         cmd.env_remove(key);
     }
     if let Some(index) = index {
         cmd.env("GIT_INDEX_FILE", index);
     }
+    command_output(&mut cmd, timeout, cancelled)
+}
+
+pub(super) fn command_output(
+    cmd: &mut Command,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> std::result::Result<(i32, String, String), String> {
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to spawn git: {e}"))?;
@@ -108,6 +138,13 @@ pub(super) fn git_run(
     let err_thread = read_err(stderr_pipe);
     let deadline = Instant::now() + timeout;
     let status = loop {
+        if cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_thread.join();
+            let _ = err_thread.join();
+            return Err("git command canceled".into());
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),

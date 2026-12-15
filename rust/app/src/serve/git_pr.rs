@@ -183,12 +183,24 @@ fn cached(cwd: &Path, lookup: &Lookup, key: &str) -> Found {
         let (cwd, lookup, key) = (cwd.to_owned(), lookup.clone(), key.to_owned());
         let held = entry.found.pr.clone();
         std::thread::spawn(move || {
-            if complete(&key, &owner, seen, find(&cwd, &lookup)).pr != held {
+            let read = find_with_cancel(&cwd, &lookup, &|| !owns_load(&key, &owner));
+            if complete(&key, &owner, seen, read).pr != held {
                 super::socket::repository_changed();
             }
         });
     }
     entry.found.clone()
+}
+
+fn owns_load(key: &str, owner: &Arc<()>) -> bool {
+    CACHE.lock().is_ok_and(|cache| {
+        cache.entries.get(key).is_some_and(|entry| {
+            entry
+                .loading
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, owner))
+        })
+    })
 }
 
 fn empty_entry() -> Entry {
@@ -715,15 +727,34 @@ fn from_rest(entry: &Value) -> Value {
 }
 
 fn fetch_remotes(cwd: &Path) -> Vec<(String, String)> {
-    output(cwd, &["remote", "-v"])
-        .unwrap_or_default()
+    fetch_remotes_with_cancel(cwd, &|| false).unwrap_or_default()
+}
+
+fn fetch_remotes_with_cancel(
+    cwd: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<(String, String)>, String> {
+    let read = super::git_vcs::git_run_cancelled(
+        cwd,
+        &["remote", "-v"],
+        None,
+        None,
+        Duration::from_secs(60),
+        cancelled,
+    );
+    let out = match read {
+        Ok((0, out, _)) => out,
+        _ if cancelled() => return Err("git command canceled".into()),
+        _ => return Ok(Vec::new()),
+    };
+    Ok(out
         .lines()
         .filter_map(|line| {
             let mut parts = line.split_whitespace();
             let (name, url) = (parts.next()?, parts.next()?);
             (parts.next()? == "(fetch)").then(|| (name.to_owned(), url.to_owned()))
         })
-        .collect()
+        .collect())
 }
 
 /// Node's `selectProviderContext`: the forge of `origin`, else of the first remote whose forge is
@@ -833,7 +864,15 @@ impl Target {
 }
 
 fn find(cwd: &Path, lookup: &Lookup) -> Result<Found, String> {
-    let remotes = fetch_remotes(cwd);
+    find_with_cancel(cwd, lookup, &|| false)
+}
+
+fn find_with_cancel(
+    cwd: &Path,
+    lookup: &Lookup,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Found, String> {
+    let remotes = fetch_remotes_with_cancel(cwd, cancelled)?;
     let Some((forge, url)) = selected(&remotes) else {
         return Ok(Found::default());
     };
@@ -992,6 +1031,97 @@ fn find_github(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "subprocess fixture for started_loader_child_obeys_shared_demand"]
+    fn loader_child_fixture() {
+        use std::io::{Read, Write};
+        let Ok(address) = std::env::var("T3_A2_CHILD_ADDRESS") else {
+            return;
+        };
+        let mut socket = std::net::TcpStream::connect(address).unwrap();
+        socket.write_all(b"started").unwrap();
+        let mut release = [0];
+        socket.read_exact(&mut release).unwrap();
+    }
+
+    #[test]
+    fn started_loader_child_obeys_shared_demand() {
+        use std::io::{Read, Write};
+        for cancel_final in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = std::fs::canonicalize(dir.path()).unwrap();
+            let key = format!("{}\0child\0\0", folder.display());
+            let first = retain(&folder);
+            let survivor = retain(&folder);
+            let owner = Arc::new(());
+            let mut entry = empty_entry();
+            entry.loading = Some(owner.clone());
+            CACHE.lock().unwrap().entries.insert(key.clone(), entry);
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "serve::git_pr::tests::loader_child_fixture",
+                ])
+                .env(
+                    "T3_A2_CHILD_ADDRESS",
+                    listener.local_addr().unwrap().to_string(),
+                )
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let worker_key = key.clone();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let read = super::super::git_vcs::command_output(
+                    &mut command,
+                    Duration::from_secs(30),
+                    &|| !owns_load(&worker_key, &owner),
+                );
+                let canceled = read
+                    .as_ref()
+                    .is_err_and(|error| error == "git command canceled");
+                complete(&worker_key, &owner, 0, read.map(|_| Found::default()));
+                done_tx.send(canceled).unwrap();
+            });
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut started = [0; 7];
+            socket.read_exact(&mut started).unwrap();
+            assert_eq!(&started, b"started");
+            drop(first);
+            assert!(CACHE.lock().unwrap().entries[&key].loading.is_some());
+            assert!(matches!(
+                done_rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ));
+            let result = if cancel_final {
+                drop(survivor);
+                let result = done_rx.recv_timeout(Duration::from_secs(5));
+                // Release a broken negative-control child before joining its worker.
+                if result.is_err() {
+                    let _ = socket.write_all(b"x");
+                }
+                result
+            } else {
+                socket.write_all(b"x").unwrap();
+                let result = done_rx.recv_timeout(Duration::from_secs(5));
+                drop(survivor);
+                result
+            };
+            worker.join().unwrap();
+            let mut cache = CACHE.lock().unwrap();
+            let entry = cache.entries.remove(&key).unwrap();
+            assert_eq!(result.unwrap(), cancel_final, "started child cancellation");
+            assert_eq!(entry.failures, 0);
+            assert!(entry.loading.is_none());
+            if cancel_final {
+                assert!(entry.expires <= Instant::now());
+            }
+        }
+    }
 
     #[test]
     fn shared_loader_release_is_neutral_and_stale_completion_cannot_publish() {

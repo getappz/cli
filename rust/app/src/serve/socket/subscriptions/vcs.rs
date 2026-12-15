@@ -368,7 +368,7 @@ mod tests {
 
     #[test]
     fn ending_a_subscription_cancels_a_queued_status_read() {
-        for interrupt in [true, false] {
+        for ending in ["interrupt", "disconnect", "replace"] {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .max_blocking_threads(1)
                 .build()
@@ -398,19 +398,32 @@ mod tests {
                         observed.store(true, Ordering::SeqCst);
                         Ok((Value::Null, Value::Null))
                     }));
-                if interrupt {
+                if ending == "interrupt" {
                     assert!(connection.interrupt(&id).is_some());
                     assert!(!connection.contains(&id));
                     assert!(connection.interrupt(&id).is_none());
+                } else if ending == "replace" {
+                    assert!(connection.start(
+                        &id,
+                        &json!({
+                            "tag":"subscribeVcsBranch",
+                            "payload":{"cwd":directory.path()}
+                        })
+                    ));
+                    assert!(connection.contains(&id));
+                    assert!(connection.vcs[&id].include_remote.is_none());
+                    assert!(connection.vcs[&id].reading.is_none());
                 }
-                drop(connection);
+                if ending != "replace" {
+                    drop(connection);
+                }
                 release.send(()).unwrap();
                 blocker.await.unwrap();
             });
             drop(runtime);
             assert!(
                 !ran.load(Ordering::SeqCst),
-                "released subscription must not start queued Git work (interrupt={interrupt})"
+                "released subscription must not start queued Git work (ending={ending})"
             );
         }
     }

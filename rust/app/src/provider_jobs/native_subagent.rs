@@ -229,6 +229,11 @@ fn selection(instance: &Value, model: &str, effort: &Value, tier: &Value) -> Val
     selection
 }
 
+fn owner_thread(root: &str, change: &Value) -> String {
+    change["owners"].as_array().into_iter().flatten().filter_map(Value::as_str)
+        .fold(root.to_owned(), |parent, child| format!("thread:subagent:{parent}:{child}"))
+}
+
 fn spawn(
     tx: &Transaction,
     rid: &str,
@@ -245,7 +250,15 @@ fn spawn(
         [rid],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let run: Value = serde_json::from_str(&run)?;
+    let mut run: Value = serde_json::from_str(&run)?;
+    let owner = owner_thread(&tid, change);
+    if owner != tid {
+        let root: String = tx.query_row(
+            "SELECT node_id FROM orchestration_v2_projection_nodes WHERE thread_id=?1 AND kind='root_turn'",
+            [&owner], |row| row.get(0))?;
+        run["rootNodeId"] = root.into();
+    }
+    let tid = owner;
     let Some(parent) = record(
         tx,
         "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id=?1",
@@ -254,6 +267,9 @@ fn spawn(
     else {
         return Ok(());
     };
+    if change["owners"].as_array().is_some_and(|owners| !owners.is_empty()) {
+        run["modelSelection"] = parent["modelSelection"].clone();
+    }
     let ordinal: i64 = tx.query_row(
         "SELECT count(*)+1 FROM orchestration_v2_projection_subagents WHERE thread_id=?1 AND run_id=?2",
         params![tid, rid], |row| row.get(0))?;
@@ -407,6 +423,7 @@ pub(super) fn apply(
         [rid],
         |row| row.get(0),
     )?;
+    let tid = owner_thread(&tid, change);
     let existing: Option<String> = tx
         .query_row(
             "SELECT payload_json FROM orchestration_v2_projection_subagents
@@ -635,6 +652,15 @@ mod tests {
             json!({"type":"spawn","thread":"one","item":"call:one","toolCall":"call","prompt":"Read package.json",
             "title":null,"model":"gpt-5-mini","effort":"medium","tier":"fast"}),
         );
+        apply(json!({"type":"spawn","thread":"nested","owners":["one"],"item":"nested-call:nested","toolCall":"nested-call","model":"test"}));
+        apply(json!({"type":"message","thread":"nested","owners":["one"],"item":"nested-reply","text":"nested output","final":true}));
+        let nested_thread = "thread:subagent:thread:subagent:thread:one:nested";
+        let nested = record(&tx, "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id=?1", nested_thread).unwrap().unwrap();
+        assert_eq!(nested["lineage"]["parentThreadId"], "thread:subagent:thread:one");
+        let nested_task: String = tx.query_row("SELECT payload_json FROM orchestration_v2_projection_subagents WHERE child_thread_id=?1", [nested_thread], |row| row.get(0)).unwrap();
+        let nested_task: Value = serde_json::from_str(&nested_task).unwrap();
+        assert_eq!(nested_task["threadId"], "thread:subagent:thread:one");
+        assert_eq!(nested_task["result"], "nested output");
         assert_eq!(
             task("one")["modelSelection"],
             json!({"instanceId":"codex","model":"gpt-5-mini","options":[{"id":"reasoningEffort","value":"medium"},{"id":"serviceTier","value":"fast"}]})

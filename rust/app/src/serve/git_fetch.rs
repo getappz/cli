@@ -60,6 +60,7 @@ pub(super) fn retain(common: &Path) -> Arc<()> {
     repository.demand.upgrade().unwrap_or_else(|| {
         let demand = Arc::new(());
         repository.demand = Arc::downgrade(&demand);
+        repository.next = None;
         demand
     })
 }
@@ -388,6 +389,30 @@ fn wait_for_fetch_with_demand(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn new_fetch_demand_does_not_inherit_a_released_schedule() {
+        let root = tempfile::tempdir().unwrap();
+        let common = root.path();
+        let first = retain(common);
+        let deadline = Instant::now() + DEFAULT_INTERVAL;
+        repositories().get_mut(common).unwrap().next = Some(deadline);
+        let peer = retain(common);
+        assert_eq!(repositories().get(common).unwrap().next, Some(deadline));
+        drop(first);
+        let another = retain(common);
+        assert_eq!(repositories().get(common).unwrap().next, Some(deadline));
+        drop(peer);
+        drop(another);
+        let restarted = retain(common);
+        let next = repositories().get(common).unwrap().next;
+        drop(restarted);
+        repositories().remove(common);
+        assert!(
+            next.is_none(),
+            "new demand must start with an immediate poll"
+        );
+    }
 
     #[test]
     fn paused_poll_releases_its_schedule_when_demand_ends() {

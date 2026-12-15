@@ -361,6 +361,15 @@ mod tests {
         let mut connection = Subscriptions::new(Lifecycle::default(), false);
         let mut peer = Subscriptions::new(Lifecycle::default(), false);
         assert!(!totals_wanted(&folder));
+        let mut lightweight = Subscriptions::new(Lifecycle::default(), false);
+        for tag in ["subscribeVcsBranch", "subscribeVcsStatus"] {
+            let id = RpcId::Text(tag.into());
+            assert!(lightweight.start(
+                &id,
+                &json!({"tag":tag,"payload":{"cwd":folder,"includeRemote":false}}),
+            ));
+            assert!(!totals_wanted(&folder));
+        }
         assert!(connection.start(&first, &input));
         assert!(peer.start(&second, &input));
         assert_eq!(TOTALS.lock().unwrap().get(&folder), Some(&2));
@@ -371,6 +380,10 @@ mod tests {
         assert!(connection.interrupt(&first).is_none());
         assert_eq!(TOTALS.lock().unwrap().get(&folder), Some(&1));
         assert!(peer.interrupt(&second).is_some());
+        assert!(!totals_wanted(&folder));
+        assert!(lightweight.contains(&RpcId::Text("subscribeVcsBranch".into())));
+        assert!(lightweight.contains(&RpcId::Text("subscribeVcsStatus".into())));
+        drop(lightweight);
         assert!(!totals_wanted(&folder));
 
         assert!(connection.start(&first, &input));

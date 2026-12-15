@@ -536,6 +536,37 @@ mod tests {
     }
 
     #[test]
+    fn known_child_message_waits_for_its_observed_turn() {
+        let mut agents = Subagents::default();
+        agents.children.insert("child".into());
+        agents.parents.insert("child".into(), "outer".into());
+        let (_fixture, mut server) = lookup_server();
+        let mut events = Vec::new();
+        let mut emit = |event: &Event| {
+            if let Event::Subagent(value) = event { events.push(value.clone()); }
+            Ok(())
+        };
+        for (turn, text) in [("older", "stale"), ("new", "early")] {
+            agents.route(&mut server, "item/agentMessage/delta",
+                &json!({"threadId":"child","turnId":turn,"itemId":"reply","delta":text}), &mut emit).unwrap();
+        }
+        assert!(events.is_empty(), "messages must wait for turn ownership");
+        let mut emit = |event: &Event| {
+            if let Event::Subagent(value) = event { events.push(value.clone()); }
+            Ok(())
+        };
+        let started = json!({"threadId":"child","turn":{"id":"new"}});
+        agents.route(&mut server, "turn/started", &started, &mut emit).unwrap();
+        agents.route(&mut server, "turn/started", &started, &mut emit).unwrap();
+        let messages: Vec<_> = events.iter().filter(|value| value["type"] == "message").collect();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["text"], "early");
+        assert_eq!(messages[0]["owners"], json!(["outer"]));
+        assert!(agents.pending.is_empty());
+        server.finish_lookup_fixture();
+    }
+
+    #[test]
     fn early_child_notifications_replay_after_spawn_in_order() {
         let mut agents = Subagents::default();
         let mut events = Vec::new();
@@ -870,6 +901,14 @@ impl Subagents {
             return Ok(());
         };
         let known = self.children.contains(thread);
+        if known && method == "item/agentMessage/delta"
+            && !self.active_turns.contains_key(thread)
+            && params["turnId"].as_str().is_some_and(|id| !id.is_empty())
+        {
+            self.pending.entry(thread.to_owned()).or_default()
+                .push((method.to_owned(), params.clone()));
+            return Ok(());
+        }
         // Codex can publish child items before the parent's spawn item names the child.
         if !known && matches!(method,
             "turn/started" | "turn/completed" | "item/started" | "item/completed"
@@ -928,6 +967,13 @@ impl Subagents {
                 self.working.insert(thread.to_owned());
                 if known {
                     event(json!({"type":"turn","thread":thread}), emit)?;
+                    if let Some(pending) = self.pending.remove(thread) {
+                        for (method, params) in pending {
+                            if params["turnId"].as_str() == self.active_turns.get(thread).map(String::as_str) {
+                                self.notification(&method, &params, emit)?;
+                            }
+                        }
+                    }
                     if self.idle_metadata.remove(thread)
                         && let Some(selection) = self.selections.get(thread)
                     {

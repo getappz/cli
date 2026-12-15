@@ -1347,8 +1347,17 @@ async fn run(config: Config) -> Result<()> {
             descriptor["capabilities"]["serverSelfUpdateProgress"] = true.into();
         }
     }
+    let authority = if local_pairing {
+        Some(Arc::new(auth::Authority::new(
+            &dir,
+            cookie,
+            origin.clone(),
+        )?))
+    } else {
+        None
+    };
     let preview = if local_pairing {
-        preview::Preview::configured(&dir, &origin)
+        preview::Preview::configured(&dir, &origin, authority.as_ref().unwrap().previews.clone())
             .await
             .map_err(|error| error.to_string())?
     } else {
@@ -1356,15 +1365,6 @@ async fn run(config: Config) -> Result<()> {
     };
     let provider_workers = if local_execution {
         Some(crate::provider_jobs::prepare(&dir, preview.clone())?)
-    } else {
-        None
-    };
-    let authority = if local_pairing {
-        Some(Arc::new(auth::Authority::new(
-            &dir,
-            cookie,
-            origin.clone(),
-        )?))
     } else {
         None
     };

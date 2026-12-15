@@ -76,6 +76,16 @@ impl Drop for BrowserOwner {
     }
 }
 
+struct PageSetup(Option<watch::Sender<bool>>);
+
+impl Drop for PageSetup {
+    fn drop(&mut self) {
+        if let Some(shutdown) = self.0.take() {
+            let _ = shutdown.send(true);
+        }
+    }
+}
+
 struct ContextOwner {
     _browser: std::sync::Arc<BrowserOwner>,
     _id: String,
@@ -403,6 +413,8 @@ impl Client {
     }
 
     async fn open_isolated_page(&mut self) -> Result<()> {
+        // Setup cancellation must drain the per-page browser even while a clone survives.
+        let mut setup = PageSetup(Some(self.browser.shutdown.clone()));
         let context = self
             .command(
                 "Target.createBrowserContext",
@@ -423,6 +435,7 @@ impl Client {
                 )
                 .await;
         }
+        setup.0 = None;
         result
     }
 
@@ -982,6 +995,75 @@ mod tests {
             let _ = client.command("Runtime.evaluate", json!({})).await;
             peer.await.unwrap();
             client.close();
+        }
+    }
+
+    #[tokio::test]
+    async fn canceled_page_setup_disposes_context_with_browser_clone_alive() {
+        for canceled_method in ["Target.createTarget", "Target.attachToTarget"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+            let (started, ready) = oneshot::channel();
+            let (acknowledge, acknowledged) = oneshot::channel();
+            let peer = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let mut started = Some(started);
+                loop {
+                    let frame = socket.next().await.unwrap().unwrap();
+                    let wire: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                    if wire["method"] == canceled_method {
+                        started.take().unwrap().send(()).unwrap();
+                        continue;
+                    }
+                    let result = match wire["method"].as_str().unwrap() {
+                        "Target.createBrowserContext" => json!({"browserContextId":"private"}),
+                        "Target.createTarget" => json!({"targetId":"page"}),
+                        "Target.disposeBrowserContext" => {
+                            assert_eq!(wire["params"], json!({"browserContextId":"private"}));
+                            assert!(wire.get("sessionId").is_none());
+                            socket.send(Frame::Ping(vec![1].into())).await.unwrap();
+                            assert!(matches!(
+                                socket.next().await.unwrap().unwrap(),
+                                Frame::Pong(_)
+                            ));
+                            acknowledged.await.unwrap();
+                            socket
+                                .send(Frame::Text(
+                                    json!({"id":wire["id"],"result":{}}).to_string().into(),
+                                ))
+                                .await
+                                .unwrap();
+                            return;
+                        }
+                        method => panic!("unexpected command {method}"),
+                    };
+                    socket
+                        .send(Frame::Text(
+                            json!({"id":wire["id"],"result":result}).to_string().into(),
+                        ))
+                        .await
+                        .unwrap();
+                }
+            });
+            let (socket, _) = connect_async(endpoint).await.unwrap();
+            let (released, mut release) = oneshot::channel();
+            let mut client = Client::connected(socket, ChildLifetime(Some(released)));
+            let clone = client.clone();
+            let setup = tokio::spawn(async move {
+                client.open_isolated_page().await.unwrap();
+            });
+            ready.await.unwrap();
+            setup.abort();
+            assert!(setup.await.unwrap_err().is_cancelled());
+            assert!(matches!(
+                release.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            acknowledge.send(()).unwrap();
+            tokio::time::timeout(BUDGET, peer).await.unwrap().unwrap();
+            release.await.unwrap();
+            drop(clone);
         }
     }
 

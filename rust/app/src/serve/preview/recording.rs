@@ -9,7 +9,6 @@ use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{io::AsyncWriteExt, process::Command, sync::oneshot, task::JoinHandle};
 use uuid::Uuid;
 
-const FRAME_RATE: u32 = 10;
 const ENCODE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) fn encoder_path() -> Option<std::path::PathBuf> {
@@ -51,7 +50,7 @@ async fn frame(client: &mut Client) -> Result<Vec<u8>> {
 }
 
 impl Recording {
-    pub(super) async fn start(mut client: Client, directory: &Path) -> Result<Self> {
+    pub(super) async fn start(mut client: Client, directory: &Path, frame_rate: u32) -> Result<Self> {
         if !client.dialog().1.is_null() {
             return Err(engine::DIALOG_PENDING.into());
         }
@@ -62,7 +61,7 @@ impl Recording {
         let mut command = Command::new(encoder_path);
         command
             .args(["-hide_banner", "-loglevel", "error", "-f", "image2pipe",
-                "-framerate", &FRAME_RATE.to_string(), "-c:v", "mjpeg", "-i", "pipe:0",
+                "-framerate", &frame_rate.to_string(), "-c:v", "mjpeg", "-i", "pipe:0",
                 "-an", "-vf", "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2",
                 "-pix_fmt", "yuv420p", "-c:v", "libvpx", "-deadline", "realtime",
                 "-cpu-used", "8", "-threads", "2", "-fs", &(MAX_FILE_BYTES + 1).to_string()])
@@ -84,7 +83,7 @@ impl Recording {
         let (stop, mut stopped) = oneshot::channel();
         let started_at = timestamp();
         let task = tokio::spawn(async move {
-            let mut ticks = tokio::time::interval(Duration::from_secs(1) / FRAME_RATE);
+            let mut ticks = tokio::time::interval(Duration::from_secs(1) / frame_rate);
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             ticks.tick().await;
             loop {

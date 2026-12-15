@@ -35,14 +35,82 @@ pub(super) fn clean(dir: &Path) {
             .1
             .extend(wanted);
     }
-    for (cwd, wanted) in repositories.values() {
-        if let Err(error) = delete_refs(cwd, wanted) {
+    for (common, (cwd, wanted)) in repositories {
+        if let Err(error) = delete_refs(&cwd, &wanted) {
             eprintln!(
                 "checkpoint ref cleanup failed in {}: {error}",
                 cwd.display()
             );
+        } else if let Err(error) = clean_capture_indexes(&common, &wanted) {
+            eprintln!(
+                "checkpoint capture index cleanup failed in {}: {error}",
+                cwd.display()
+            );
         }
     }
+}
+
+/// Node stores disposable Git indexes alongside the refs. The manifest carries the full scope.
+fn clean_capture_indexes(common: &Path, wanted: &Wanted) -> io::Result<()> {
+    let root = common.join("t3-checkpoint-indexes");
+    match root.canonicalize() {
+        Ok(actual) if actual == root => (),
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    'indexes: for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let dir = entry.path();
+        let name = entry.file_name();
+        let hex = |part: &str| part.len() == 8 && part.bytes().all(|b| b.is_ascii_hexdigit());
+        if !name
+            .to_str()
+            .and_then(|s| s.split_once('-'))
+            .is_some_and(|(a, b)| hex(a) && hex(b))
+            || !entry.file_type()?.is_dir()
+            || dir.canonicalize()? != dir
+        {
+            continue;
+        }
+        let meta = dir.join("meta.json");
+        if !fs::symlink_metadata(&meta).is_ok_and(|m| m.is_file() && m.len() <= 65536) {
+            continue;
+        }
+        let Ok(metadata) = serde_json::from_slice::<serde_json::Value>(&fs::read(&meta)?) else {
+            continue;
+        };
+        if !metadata["scope"]
+            .as_str()
+            .is_some_and(|scope| scope.ends_with('/') && wanted.contains(scope))
+        {
+            continue;
+        }
+        let mut files = Vec::new();
+        for file in fs::read_dir(&dir)? {
+            let file = file?;
+            if file.file_name() == "meta.json" {
+                continue;
+            }
+            if !file.file_type()?.is_file()
+                || !file.file_name().to_str().is_some_and(|name| {
+                    name == "meta.json.tmp"
+                        || name.strip_prefix("index.").is_some_and(|id| {
+                            matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())
+                        })
+                })
+            {
+                continue 'indexes;
+            }
+            files.push(file.path());
+        }
+        for file in files {
+            fs::remove_file(file)?;
+        }
+        fs::remove_file(&meta)?;
+        fs::remove_dir(&dir)?;
+    }
+    Ok(())
 }
 
 /// Directories of deleted threads, each with the refs those threads own.
@@ -245,6 +313,16 @@ mod tests {
         for name in removed.iter().chain(&kept[1..]) {
             run(&repo, &["update-ref", name, "HEAD"]);
         }
+        let cache = repo.join(".git/t3-checkpoint-indexes");
+        let gone_index = cache.join("01234567-12345678");
+        let live_index = cache.join("01234567-23456789");
+        for (dir, reference) in [(&gone_index, GONE_SCOPE), (&live_index, kept[3])] {
+            fs::create_dir_all(dir).unwrap();
+            let (scope, _) = reference.rsplit_once('/').unwrap();
+            let metadata = serde_json::json!({"scope": format!("{scope}/")});
+            fs::write(dir.join("meta.json"), metadata.to_string()).unwrap();
+            fs::write(dir.join(format!("index.{}", "a".repeat(40))), "cached").unwrap();
+        }
 
         let db = rusqlite::Connection::open(temp.path().join("statev2.sqlite")).unwrap();
         db.execute_batch(
@@ -299,6 +377,9 @@ mod tests {
         }
 
         clean(temp.path());
+
+        assert!(!gone_index.exists());
+        assert!(live_index.is_dir());
 
         let left = run(&repo, &["for-each-ref", "--format=%(refname)"]);
         let mut left: Vec<&str> = left.lines().collect();

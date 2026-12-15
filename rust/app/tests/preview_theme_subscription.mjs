@@ -62,12 +62,15 @@ try {
             {
               tag: "subscribeHtmlPreviewTheme",
               payload: { threadId: "offline-theme", theme: { appearance: "dark", colors: {} } },
-              expected: [true],
+              expected: [[true]],
             },
             {
               tag: "subscribeVcsBranch",
               payload: { cwd: server.workspace },
-              expected: [{ refName: "offline-subscription", isRepo: true }],
+              expected: [
+                [{ refName: "offline-subscription", isRepo: true }],
+                [{ refName: "offline-updated", isRepo: true }],
+              ],
             },
           ]) {
             const messages = NodeEvents.on(socket, "message", { signal });
@@ -80,17 +83,26 @@ try {
                 payload: subscription.payload,
               }),
             );
-            let received = false;
+            let received = 0;
             let interrupted = false;
             for await (const [event] of messages) {
               const frame = JSON.parse(event.data);
               if (frame._tag === "Ping") socket.send(JSON.stringify({ _tag: "Pong" }));
               if (frame.requestId !== subscription.tag) continue;
               if (frame._tag === "Chunk") {
-                NodeAssert.deepEqual(frame.values, subscription.expected);
-                received = true;
+                NodeAssert.deepEqual(frame.values, subscription.expected[received]);
+                received++;
                 socket.send(JSON.stringify({ _tag: "Ack", requestId: subscription.tag }));
-                socket.send(JSON.stringify({ _tag: "Interrupt", requestId: subscription.tag }));
+                if (received < subscription.expected.length) {
+                  NodeChildProcess.execFileSync("git", ["checkout", "-b", "offline-updated"], {
+                    cwd: server.workspace,
+                    env: server.env,
+                    windowsHide: true,
+                    stdio: "pipe",
+                  });
+                } else {
+                  socket.send(JSON.stringify({ _tag: "Interrupt", requestId: subscription.tag }));
+                }
               }
               if (frame._tag === "Exit") {
                 NodeAssert.ok(frame.exit.cause.some((cause) => cause._tag === "Interrupt"));
@@ -98,7 +110,8 @@ try {
                 break;
               }
             }
-            NodeAssert.ok(received && interrupted);
+            NodeAssert.equal(received, subscription.expected.length);
+            NodeAssert.ok(interrupted);
             console.log(
               `${implementation ? "Rust" : "Node"} ${subscription.tag}: read scope received ${JSON.stringify(subscription.expected)} and interrupt exit`,
             );

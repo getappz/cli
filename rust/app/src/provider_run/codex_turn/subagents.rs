@@ -643,6 +643,13 @@ mod tests {
         let started = json!({"threadId":"child","turn":{"id":"new"}});
         agents.route(&mut server, "turn/started", &started, &mut emit).unwrap();
         agents.route(&mut server, "turn/started", &started, &mut emit).unwrap();
+        for (method, params) in [
+            ("item/reasoning/textDelta", json!({"threadId":"child","turnId":"older","itemId":"reason","contentIndex":0,"delta":"stale"})),
+            ("item/reasoning/summaryTextDelta", json!({"threadId":"child","turnId":"older","itemId":"reason","summaryIndex":0,"delta":"stale"})),
+            ("item/completed", json!({"threadId":"child","turnId":"older","item":{"id":"reason","type":"reasoning","summary":["stale"],"content":["stale"]}})),
+        ] {
+            agents.route(&mut server, method, &params, &mut emit).unwrap();
+        }
         let reasoning: Vec<_> = events.iter().filter(|value| value["type"] == "reasoning").collect();
         assert_eq!(reasoning.len(), 3);
         assert_eq!(reasoning[0]["summary"], json!(["early"]));
@@ -1010,6 +1017,14 @@ impl Subagents {
             return Ok(());
         };
         let known = self.children.contains(thread);
+        if known
+            && (matches!(method, "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta")
+                || (method == "item/completed" && params["item"]["type"] == "reasoning"))
+            && let Some(turn) = params["turnId"].as_str()
+            && self.active_turns.get(thread).is_some_and(|active| active != turn)
+        {
+            return Ok(());
+        }
         if known && (matches!(method, "item/agentMessage/delta"
             | "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta")
             || ((method == "item/commandExecution/outputDelta"

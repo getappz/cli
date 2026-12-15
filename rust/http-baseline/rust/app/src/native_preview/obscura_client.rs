@@ -595,7 +595,9 @@ mod tests {
 
     #[tokio::test]
     async fn closing_client_disposes_context_before_disconnect() {
-        for detached in [false, true] {
+        for (detached, disposal_error) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
             let (disposing, disposal_started) = oneshot::channel();
             let (release, released) = oneshot::channel();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -632,7 +634,13 @@ mod tests {
                     };
                     socket
                         .send(Frame::Text(
-                            json!({"id":wire["id"],"result":result}).to_string().into(),
+                            if disposal_error && wire["method"] == "Target.disposeBrowserContext" {
+                                json!({"id":wire["id"],"error":{"message":"disposal rejected"}})
+                            } else {
+                                json!({"id":wire["id"],"result":result})
+                            }
+                            .to_string()
+                            .into(),
                         ))
                         .await
                         .unwrap();

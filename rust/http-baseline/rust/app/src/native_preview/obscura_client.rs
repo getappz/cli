@@ -169,8 +169,8 @@ impl Client {
                         if let Some(id) = wire["id"].as_u64() {
                             if detached_disposal == Some(id) {
                                 detached_disposal = None;
-                                // Rejected cleanup must release this page's dedicated browser guard.
-                                if wire.get("error").is_some() { break; }
+                                // A detached page no longer needs its dedicated browser guard.
+                                if target_session.is_some() || wire.get("error").is_some() { break; }
                             }
                             if let Some(request) = pending.remove(&id) {
                                 let result = match wire["error"]["message"].as_str() {
@@ -692,6 +692,7 @@ mod tests {
             (false, true, false),
             (true, true, false),
             (true, true, true),
+            (true, false, true),
         ] {
             let (disposing, disposal_started) = oneshot::channel();
             let (release, released) = oneshot::channel();
@@ -907,9 +908,8 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
             let mut disposals = 0;
-            loop {
-                let frame = socket.next().await.unwrap().unwrap();
-                let wire: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            while let Some(Ok(Frame::Text(text))) = socket.next().await {
+                let wire: Value = serde_json::from_str(&text).unwrap();
                 let method = wire["method"].as_str().unwrap();
                 let result = match method {
                     "Target.createBrowserContext" => json!({"browserContextId":"private"}),
@@ -921,10 +921,6 @@ mod tests {
                         assert_eq!(wire["params"], json!({"browserContextId":"private"}));
                         disposals += 1;
                         json!({})
-                    }
-                    "Runtime.evaluate" => {
-                        assert_eq!(disposals, 1, "closed page left its isolated context alive");
-                        break;
                     }
                     _ => panic!("unexpected command {method}"),
                 };
@@ -941,6 +937,7 @@ mod tests {
                     socket.send(Frame::Text(json!({"method":"Page.javascriptDialogOpening","sessionId":"attached","params":{"type":"alert","message":"barrier"}}).to_string().into())).await.unwrap();
                 }
             }
+            assert_eq!(disposals, 1, "closed page left its isolated context alive");
         });
         let mut client = Client::test_connection(endpoint).await.unwrap();
         client.open_isolated_page().await.unwrap();
@@ -952,8 +949,8 @@ mod tests {
             .await
             .unwrap();
         client.clear_dialog(client.dialog().0);
-        let _ = client.command("Runtime.evaluate", json!({})).await;
         peer.await.unwrap();
+        assert!(client.command("Runtime.evaluate", json!({})).await.is_err());
         client.close();
     }
 

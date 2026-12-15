@@ -321,7 +321,8 @@ pub(super) async fn update(
                             && remote.is_object()
                             && let Some(common) = common_dir(&cwd)
                         {
-                            let (revision, moved) = crate::serve::git_fetch::revision(&common, &cwd);
+                            let (revision, moved) =
+                                crate::serve::git_fetch::revision(&common, &cwd);
                             if moved {
                                 // A client that reloads for this must not get the older list.
                                 authority.git_refs.invalidate();
@@ -343,4 +344,38 @@ pub(super) async fn update(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Lifecycle, Subscriptions};
+    use super::*;
+
+    #[test]
+    fn vcs_totals_demand_is_released_on_interrupt_and_connection_drop() {
+        let directory = tempfile::tempdir().unwrap();
+        let folder = std::fs::canonicalize(directory.path()).unwrap();
+        let input = json!({"tag":"subscribeVcsStatus","payload":{"cwd":folder}});
+        let first = RpcId::Text("first".into());
+        let second = RpcId::Text("second".into());
+        let mut connection = Subscriptions::new(Lifecycle::default(), false);
+        let mut peer = Subscriptions::new(Lifecycle::default(), false);
+        assert!(!totals_wanted(&folder));
+        assert!(connection.start(&first, &input));
+        assert!(peer.start(&second, &input));
+        assert_eq!(TOTALS.lock().unwrap().get(&folder), Some(&2));
+
+        let exit = connection.interrupt(&first).unwrap();
+        assert_eq!(exit["exit"]["cause"][0]["_tag"], "Interrupt");
+        assert!(!connection.contains(&first));
+        assert!(connection.interrupt(&first).is_none());
+        assert_eq!(TOTALS.lock().unwrap().get(&folder), Some(&1));
+        assert!(peer.interrupt(&second).is_some());
+        assert!(!totals_wanted(&folder));
+
+        assert!(connection.start(&first, &input));
+        assert!(totals_wanted(&folder));
+        drop(connection);
+        assert!(!totals_wanted(&folder));
+    }
 }

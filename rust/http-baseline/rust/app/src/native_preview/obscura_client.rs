@@ -330,7 +330,21 @@ impl Client {
         let context = context["browserContextId"]
             .as_str()
             .filter(|id| !id.is_empty())
-            .ok_or("Missing Obscura browser context")?;
+            .ok_or("Missing Obscura browser context")?
+            .to_owned();
+        let result = self.attach_isolated_page(&context).await;
+        if result.is_err() {
+            let _ = self
+                .command(
+                    "Target.disposeBrowserContext",
+                    json!({"browserContextId":context}),
+                )
+                .await;
+        }
+        result
+    }
+
+    async fn attach_isolated_page(&mut self, context: &str) -> Result<()> {
         let target = self
             .command(
                 "Target.createTarget",
@@ -505,6 +519,71 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failed_page_setup_disposes_context_before_returning() {
+        for failed_method in ["Target.createTarget", "Target.attachToTarget"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+            let (disposing, disposal_started) = oneshot::channel();
+            let (acknowledge, acknowledged) = oneshot::channel();
+            let peer = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let mut disposed = false;
+                let mut disposal_gate = Some((disposing, acknowledged));
+                loop {
+                    let frame = socket.next().await.unwrap().unwrap();
+                    let wire: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                    let method = wire["method"].as_str().unwrap();
+                    let response = if method == failed_method {
+                        json!({"id":wire["id"],"error":{"message":"setup refused"}})
+                    } else {
+                        let result = match method {
+                            "Target.createBrowserContext" => json!({"browserContextId":"private"}),
+                            "Target.createTarget" => json!({"targetId":"page"}),
+                            "Target.disposeBrowserContext" => {
+                                assert_eq!(wire["params"], json!({"browserContextId":"private"}));
+                                disposed = true;
+                                let (disposing, acknowledged) = disposal_gate.take().unwrap();
+                                disposing.send(()).unwrap();
+                                acknowledged.await.unwrap();
+                                json!({})
+                            }
+                            "Runtime.evaluate" => {
+                                assert!(disposed, "failed setup left its context alive");
+                                break;
+                            }
+                            _ => panic!("unexpected command {method}"),
+                        };
+                        json!({"id":wire["id"],"result":result})
+                    };
+                    socket
+                        .send(Frame::Text(response.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+            });
+            let mut client = Client::test_connection(endpoint).await.unwrap();
+            let result = {
+                let setup = client.open_isolated_page();
+                tokio::pin!(setup);
+                tokio::select! {
+                    _ = disposal_started => {}
+                    result = &mut setup => panic!("setup returned before disposal: {result:?}"),
+                }
+                assert!(futures_util::poll!(&mut setup).is_pending());
+                acknowledge.send(()).unwrap();
+                setup.await
+            };
+            assert_eq!(result.unwrap_err().to_string(), "setup refused");
+            assert!(client.page.is_none());
+            // A subsequent browser command must follow the disposal acknowledgement.
+            let _ = client.command("Runtime.evaluate", json!({})).await;
+            peer.await.unwrap();
+            client.close();
+        }
+    }
 
     struct ChildLifetime(Option<oneshot::Sender<()>>);
 

@@ -1113,6 +1113,74 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn canceled_setup_drains_delivered_context_before_resuming() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        let (acknowledge, acknowledged) = oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            for method in [
+                "Target.createBrowserContext",
+                "Browser.getVersion",
+                "Target.disposeBrowserContext",
+            ] {
+                let frame = socket.next().await.unwrap().unwrap();
+                let wire: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                assert_eq!(wire["method"], method);
+                let result = if method == "Target.createBrowserContext" {
+                    json!({"browserContextId":"delivered"})
+                } else {
+                    json!({})
+                };
+                if method == "Target.disposeBrowserContext" {
+                    assert_eq!(wire["params"], json!({"browserContextId":"delivered"}));
+                    assert!(wire.get("sessionId").is_none());
+                    socket.send(Frame::Ping(vec![1].into())).await.unwrap();
+                    assert!(matches!(
+                        socket.next().await.unwrap().unwrap(),
+                        Frame::Pong(_)
+                    ));
+                    acknowledged.await.unwrap();
+                    socket
+                        .send(Frame::Text(
+                            json!({"id":wire["id"],"result":result}).to_string().into(),
+                        ))
+                        .await
+                        .unwrap();
+                    return;
+                }
+                socket
+                    .send(Frame::Text(
+                        json!({"id":wire["id"],"result":result}).to_string().into(),
+                    ))
+                    .await
+                    .unwrap();
+            }
+        });
+        let (socket, _) = connect_async(endpoint).await.unwrap();
+        let (released, mut release) = oneshot::channel();
+        let mut client = Client::connected(socket, ChildLifetime(Some(released)));
+        let mut clone = client.clone();
+        let mut setup = Box::pin(client.open_isolated_page());
+        assert!(futures_util::poll!(&mut setup).is_pending());
+        // FIFO replies deliver the context while setup remains deliberately unpolled.
+        clone
+            .command("Browser.getVersion", json!({}))
+            .await
+            .unwrap();
+        drop(setup);
+        assert!(matches!(
+            release.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        acknowledge.send(()).unwrap();
+        tokio::time::timeout(BUDGET, peer).await.unwrap().unwrap();
+        release.await.unwrap();
+        drop(clone);
+    }
+
     struct ChildLifetime(Option<oneshot::Sender<()>>);
 
     impl Drop for ChildLifetime {

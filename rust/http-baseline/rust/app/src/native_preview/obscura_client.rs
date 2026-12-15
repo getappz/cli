@@ -120,7 +120,7 @@ impl Client {
                     _ = closing.changed() => break,
                     request = requests.recv() => {
                         let Some(request) = request else { break };
-                        pending.retain(|_, request| !request.reply.is_closed());
+                        pending.retain(|_, request| !request.reply.is_closed() || request.method == "Target.createBrowserContext");
                         let resolving = matches!(request.method.as_str(), "Page.handleJavaScriptDialog" | "Fetch.continueWithAuth");
                         if resolving && (state.borrow().1.is_null()
                             || pending.values().any(|request| matches!(request.method.as_str(), "Page.handleJavaScriptDialog" | "Fetch.continueWithAuth")))
@@ -736,7 +736,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_drains_in_flight_context_creation() {
-        for disposal_error in [false, true] {
+        for (disposal_error, canceled) in [(false, false), (true, false), (false, true)] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let endpoint = format!("ws://{}", listener.local_addr().unwrap());
             let (created, creation) = oneshot::channel();
@@ -748,6 +748,17 @@ mod tests {
                 let create: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
                 assert_eq!(create["method"], "Target.createBrowserContext");
                 created.send(()).unwrap();
+                if canceled {
+                    let frame = socket.next().await.unwrap().unwrap();
+                    let next: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                    assert_eq!(next["method"], "Browser.getVersion");
+                    socket
+                        .send(Frame::Text(
+                            json!({"id":next["id"],"result":{}}).to_string().into(),
+                        ))
+                        .await
+                        .unwrap();
+                }
                 released.await.unwrap();
                 socket
                     .send(Frame::Text(
@@ -782,7 +793,7 @@ mod tests {
                 assert!(!matches!(socket.next().await, Some(Ok(Frame::Text(_)))));
             });
             let mut client = Client::test_connection(endpoint).await.unwrap();
-            let closing = client.clone();
+            let mut closing = client.clone();
             let command = tokio::spawn(async move {
                 client
                     .command(
@@ -792,6 +803,18 @@ mod tests {
                     .await
             });
             creation.await.unwrap();
+            if canceled {
+                command.abort();
+                assert!(command.await.unwrap_err().is_cancelled());
+                closing
+                    .command("Browser.getVersion", json!({}))
+                    .await
+                    .unwrap();
+                closing.close();
+                release.send(()).unwrap();
+                tokio::time::timeout(BUDGET, peer).await.unwrap().unwrap();
+                continue;
+            }
             closing.close();
             release.send(()).unwrap();
             tokio::time::timeout(BUDGET, peer).await.unwrap().unwrap();

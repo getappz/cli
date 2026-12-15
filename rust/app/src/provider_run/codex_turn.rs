@@ -186,7 +186,7 @@ pub(super) fn run(
         if idle.ready(&mut active) { Some((idle.server, idle.session, idle.subagents)) } else { None }
     });
     let warm = match warm {
-        Some((mut server, previous_session, mut subagents)) => match open_thread(&mut server, turn, sandbox, startup, &mut active) {
+        Some((mut server, previous_session, mut subagents)) => match open_thread(&mut server, turn, sandbox, startup, &mut active, &mut subagents) {
             Ok(session) => {
                 if session == previous_session { subagents.next_turn(); }
                 else { subagents = subagents::Subagents::default(); }
@@ -205,8 +205,9 @@ pub(super) fn run(
             }
             let mut server = AppServer::spawn(command)?;
             server.initialize(turn_client(), startup, &mut active)?;
-            let session = open_thread(&mut server, turn, sandbox, startup, &mut active)?;
-            (server, session, subagents::Subagents::default())
+            let mut subagents = subagents::Subagents::default();
+            let session = open_thread(&mut server, turn, sandbox, startup, &mut active, &mut subagents)?;
+            (server, session, subagents)
         }
     };
     let approval_key = (key.clone(), session.clone());
@@ -243,6 +244,7 @@ fn open_thread(
     sandbox: &str,
     startup: Instant,
     active: &mut impl FnMut() -> bool,
+    subagents: &mut subagents::Subagents,
 ) -> Result<String, String> {
     let config = thread_config(turn)?;
     let mut params = json!({"cwd":turn.cwd,"approvalPolicy":approval_policy(&turn.runtime_mode),"config":config,"sandbox":match sandbox {
@@ -258,12 +260,21 @@ fn open_thread(
         "thread/start"
     };
     let request_id = server.next_id();
-    let result = server.request(
-        json!({"id":request_id,"method":method,"params":params}),
-        request_id,
-        startup,
-        active,
-    )?;
+    if Instant::now() >= startup || !active() {
+        return Err(APP_SERVER_TIMED_OUT.into());
+    }
+    server.send(json!({"id":request_id,"method":method,"params":params}))?;
+    let result = loop {
+        if Instant::now() >= startup || !active() {
+            return Err(APP_SERVER_TIMED_OUT.into());
+        }
+        if let Some(frame) = server.receive()? {
+            if frame["id"] == request_id && frame["method"].is_null() {
+                break AppServer::result(frame)?;
+            }
+            subagents.idle_notification(&frame)?;
+        }
+    };
     let session = result["thread"]["id"]
         .as_str()
         .filter(|id| uuid::Uuid::parse_str(id).is_ok())

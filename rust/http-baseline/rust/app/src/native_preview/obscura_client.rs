@@ -169,6 +169,8 @@ impl Client {
                         if let Some(id) = wire["id"].as_u64() {
                             if detached_disposal == Some(id) {
                                 detached_disposal = None;
+                                // Rejected cleanup must release this page's dedicated browser guard.
+                                if wire.get("error").is_some() { break; }
                             }
                             if let Some(request) = pending.remove(&id) {
                                 let result = match wire["error"]["message"].as_str() {
@@ -680,9 +682,13 @@ mod tests {
 
     #[tokio::test]
     async fn closing_client_disposes_context_before_disconnect() {
-        for (detached, disposal_error) in
-            [(false, false), (true, false), (false, true), (true, true)]
-        {
+        for (detached, disposal_error, keep_open) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+            (true, true, true),
+        ] {
             let (disposing, disposal_started) = oneshot::channel();
             let (release, released) = oneshot::channel();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -735,7 +741,9 @@ mod tests {
                 }
                 assert_eq!(disposals, 1, "shutdown left its isolated context alive");
             });
-            let mut client = Client::test_connection(endpoint).await.unwrap();
+            let (socket, _) = connect_async(endpoint).await.unwrap();
+            let (released, release_process) = oneshot::channel();
+            let mut client = Client::connected(socket, ChildLifetime(Some(released)));
             client.open_isolated_page().await.unwrap();
             client
                 .command("Page.getFrameTree", json!({}))
@@ -745,11 +753,23 @@ mod tests {
             if detached {
                 disposal_started.await.unwrap();
             }
-            client.close();
-            clone.close();
+            if !keep_open {
+                client.close();
+                clone.close();
+            }
             if detached {
                 release.send(()).unwrap();
             }
+            tokio::time::timeout(BUDGET, release_process)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                client
+                    .command("Browser.getVersion", json!({}))
+                    .await
+                    .is_err()
+            );
             drop(client);
             drop(clone);
             tokio::time::timeout(BUDGET, peer).await.unwrap().unwrap();

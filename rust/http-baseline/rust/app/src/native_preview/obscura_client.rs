@@ -111,6 +111,7 @@ impl Client {
             let mut sequence = 0u64;
             let mut target_session = None;
             let mut isolated_context = None;
+            let mut detached_disposal = None;
             let mut main_frame = None;
             let mut pending = HashMap::<u64, Request>::new();
             loop {
@@ -156,6 +157,9 @@ impl Client {
                         let Frame::Text(text) = frame else { continue };
                         let Ok(wire) = serde_json::from_str::<Value>(&text) else { continue };
                         if let Some(id) = wire["id"].as_u64() {
+                            if detached_disposal == Some(id) {
+                                detached_disposal = None;
+                            }
                             if let Some(request) = pending.remove(&id) {
                                 let result = match wire["error"]["message"].as_str() {
                                     Some(message) => Err(message.to_owned().into()),
@@ -180,6 +184,7 @@ impl Client {
                         {
                             if let Some(context) = isolated_context.take() {
                                 sequence += 1;
+                                detached_disposal = Some(sequence);
                                 let dispose = json!({"id":sequence,"method":"Target.disposeBrowserContext",
                                     "params":{"browserContextId":context}});
                                 if socket.send(Frame::Text(dispose.to_string().into())).await.is_err() { break; }
@@ -268,10 +273,12 @@ impl Client {
                 .filter(|(_, request)| request.method == "Target.createBrowserContext")
                 .map(|(id, _)| *id)
                 .collect();
-            let mut disposing = pending
-                .iter()
-                .find(|(_, request)| request.method == "Target.disposeBrowserContext")
-                .map(|(id, _)| *id);
+            let mut disposing = detached_disposal.or_else(|| {
+                pending
+                    .iter()
+                    .find(|(_, request)| request.method == "Target.disposeBrowserContext")
+                    .map(|(id, _)| *id)
+            });
             drop(pending);
             // Keep the process guard alive through cleanup replies, under one shutdown budget.
             let _ = tokio::time::timeout(BUDGET, async {
@@ -588,53 +595,72 @@ mod tests {
 
     #[tokio::test]
     async fn closing_client_disposes_context_before_disconnect() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
-        let peer = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-            let mut disposals = 0;
-            while let Some(Ok(Frame::Text(text))) = socket.next().await {
-                let wire: Value = serde_json::from_str(&text).unwrap();
-                let result = match wire["method"].as_str().unwrap() {
-                    "Target.createBrowserContext" => json!({"browserContextId":"private"}),
-                    "Target.createTarget" => json!({"targetId":"page"}),
-                    "Target.attachToTarget" => json!({"sessionId":"attached"}),
-                    "Page.getFrameTree" => json!({"frameTree":{"frame":{"id":"main"}}}),
-                    "Target.disposeBrowserContext" => {
-                        assert!(wire.get("sessionId").is_none());
-                        assert_eq!(wire["params"], json!({"browserContextId":"private"}));
-                        disposals += 1;
-                        socket.send(Frame::Ping(vec![1].into())).await.unwrap();
-                        assert!(matches!(
-                            socket.next().await.unwrap().unwrap(),
-                            Frame::Pong(_)
-                        ));
-                        json!({})
+        for detached in [false, true] {
+            let (disposing, disposal_started) = oneshot::channel();
+            let (release, released) = oneshot::channel();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+            let peer = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let mut disposals = 0;
+                let mut gate = Some((disposing, released));
+                while let Some(Ok(Frame::Text(text))) = socket.next().await {
+                    let wire: Value = serde_json::from_str(&text).unwrap();
+                    let result = match wire["method"].as_str().unwrap() {
+                        "Target.createBrowserContext" => json!({"browserContextId":"private"}),
+                        "Target.createTarget" => json!({"targetId":"page"}),
+                        "Target.attachToTarget" => json!({"sessionId":"attached"}),
+                        "Page.getFrameTree" => json!({"frameTree":{"frame":{"id":"main"}}}),
+                        "Target.disposeBrowserContext" => {
+                            assert!(wire.get("sessionId").is_none());
+                            assert_eq!(wire["params"], json!({"browserContextId":"private"}));
+                            disposals += 1;
+                            if detached {
+                                let (disposing, released) = gate.take().unwrap();
+                                disposing.send(()).unwrap();
+                                released.await.unwrap();
+                            }
+                            socket.send(Frame::Ping(vec![1].into())).await.unwrap();
+                            assert!(matches!(
+                                socket.next().await.unwrap().unwrap(),
+                                Frame::Pong(_)
+                            ));
+                            json!({})
+                        }
+                        method => panic!("unexpected command {method}"),
+                    };
+                    socket
+                        .send(Frame::Text(
+                            json!({"id":wire["id"],"result":result}).to_string().into(),
+                        ))
+                        .await
+                        .unwrap();
+                    if detached && wire["method"] == "Page.getFrameTree" {
+                        socket.send(Frame::Text(json!({"method":"Target.detachedFromTarget","params":{"sessionId":"attached"}}).to_string().into())).await.unwrap();
                     }
-                    method => panic!("unexpected command {method}"),
-                };
-                socket
-                    .send(Frame::Text(
-                        json!({"id":wire["id"],"result":result}).to_string().into(),
-                    ))
-                    .await
-                    .unwrap();
+                }
+                assert_eq!(disposals, 1, "shutdown left its isolated context alive");
+            });
+            let mut client = Client::test_connection(endpoint).await.unwrap();
+            client.open_isolated_page().await.unwrap();
+            client
+                .command("Page.getFrameTree", json!({}))
+                .await
+                .unwrap();
+            let clone = client.clone();
+            if detached {
+                disposal_started.await.unwrap();
             }
-            assert_eq!(disposals, 1, "shutdown left its isolated context alive");
-        });
-        let mut client = Client::test_connection(endpoint).await.unwrap();
-        client.open_isolated_page().await.unwrap();
-        client
-            .command("Page.getFrameTree", json!({}))
-            .await
-            .unwrap();
-        let clone = client.clone();
-        client.close();
-        clone.close();
-        drop(client);
-        drop(clone);
-        tokio::time::timeout(BUDGET, peer).await.unwrap().unwrap();
+            client.close();
+            clone.close();
+            if detached {
+                release.send(()).unwrap();
+            }
+            drop(client);
+            drop(clone);
+            tokio::time::timeout(BUDGET, peer).await.unwrap().unwrap();
+        }
     }
 
     #[tokio::test]

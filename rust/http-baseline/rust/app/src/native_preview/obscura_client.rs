@@ -174,7 +174,16 @@ impl Client {
                                 if request.method == "Target.createBrowserContext" && wire.get("error").is_none() {
                                     isolated_context = wire["result"]["browserContextId"].as_str().map(str::to_owned);
                                 }
-                                let _ = request.reply.send(result);
+                                let creating = request.method == "Target.createBrowserContext" && wire.get("error").is_none();
+                                if request.reply.send(result).is_err() && creating {
+                                    if let Some(context) = isolated_context.take() {
+                                        sequence += 1;
+                                        detached_disposal = Some(sequence);
+                                        let dispose = json!({"id":sequence,"method":"Target.disposeBrowserContext",
+                                            "params":{"browserContextId":context}});
+                                        if socket.send(Frame::Text(dispose.to_string().into())).await.is_err() { break; }
+                                    }
+                                }
                             }
                             continue;
                         }
@@ -736,11 +745,17 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_drains_in_flight_context_creation() {
-        for (disposal_error, canceled) in [(false, false), (true, false), (false, true)] {
+        for (disposal_error, canceled, keep_open) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, true, true),
+        ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let endpoint = format!("ws://{}", listener.local_addr().unwrap());
             let (created, creation) = oneshot::channel();
             let (release, released) = oneshot::channel();
+            let (disposed, disposal) = oneshot::channel();
             let peer = tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
@@ -790,6 +805,18 @@ mod tests {
                     .send(Frame::Text(reply.to_string().into()))
                     .await
                     .unwrap();
+                disposed.send(()).unwrap();
+                if keep_open {
+                    let frame = socket.next().await.unwrap().unwrap();
+                    let next: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                    assert_eq!(next["method"], "Browser.getVersion");
+                    socket
+                        .send(Frame::Text(
+                            json!({"id":next["id"],"result":{}}).to_string().into(),
+                        ))
+                        .await
+                        .unwrap();
+                }
                 assert!(!matches!(socket.next().await, Some(Ok(Frame::Text(_)))));
             });
             let mut client = Client::test_connection(endpoint).await.unwrap();
@@ -810,8 +837,21 @@ mod tests {
                     .command("Browser.getVersion", json!({}))
                     .await
                     .unwrap();
-                closing.close();
+                if !keep_open {
+                    closing.close();
+                }
                 release.send(()).unwrap();
+                if keep_open {
+                    tokio::time::timeout(BUDGET, disposal)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    closing
+                        .command("Browser.getVersion", json!({}))
+                        .await
+                        .unwrap();
+                    closing.close();
+                }
                 tokio::time::timeout(BUDGET, peer).await.unwrap().unwrap();
                 continue;
             }

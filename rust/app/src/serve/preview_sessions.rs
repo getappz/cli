@@ -2,7 +2,8 @@
 //! Tabs live for the process; `server_epoch` tells clients when their revisions reset.
 
 use serde_json::{Map, Value, json};
-use std::sync::{Mutex, MutexGuard};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use tokio::sync::mpsc;
 
 mod profiles;
@@ -78,13 +79,36 @@ pub(super) fn scope(method: &str) -> Option<&'static str> {
 /// `Err(Value::Null)` is a payload the contract does not decode.
 pub(super) type Reply = Result<Value, Value>;
 
-pub(super) fn clear_profile(dir: &std::path::Path, payload: &Value) -> Reply {
-    let profile = trimmed(&payload["profileId"], 64)
-        .filter(|id| !id.chars().any(char::is_control))
-        .ok_or(Value::Null)?;
-    if profile == "incognito" {
-        return Ok(Value::Null);
+impl Sessions {
+    pub(super) fn clear_profile(&self, dir: &std::path::Path, payload: &Value) -> Reply {
+        let profile = trimmed(&payload["profileId"], 64)
+            .filter(|id| !id.chars().any(char::is_control))
+            .ok_or(Value::Null)?;
+        if profile == "incognito" {
+            return Ok(Value::Null);
+        }
+        self.with_profile_storage(profile, || remove_profile_storage(dir, profile))
     }
+
+    fn with_profile_storage<T>(&self, profile: &str, operation: impl FnOnce() -> T) -> T {
+        let owner = self.profile_storage_owner(profile);
+        let _lease = owner.lock().unwrap();
+        operation()
+    }
+
+    fn profile_storage_owner(&self, profile: &str) -> Arc<Mutex<()>> {
+        let mut owners = self.storage_owners.lock().unwrap();
+        owners.retain(|_, owner| owner.strong_count() > 0);
+        if let Some(owner) = owners.get(profile).and_then(Weak::upgrade) {
+            return owner;
+        }
+        let owner = Arc::new(Mutex::new(()));
+        owners.insert(profile.to_owned(), Arc::downgrade(&owner));
+        owner
+    }
+}
+
+fn remove_profile_storage(dir: &std::path::Path, profile: &str) -> Reply {
     // Match Node's encodeURIComponent partition names, including dot-only IDs.
     const COMPONENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
         .remove(b'-')
@@ -126,6 +150,7 @@ pub(super) struct Sessions {
     epoch: String,
     state: Mutex<State>,
     profiles: Mutex<profiles::Profiles>,
+    storage_owners: Mutex<HashMap<String, Weak<Mutex<()>>>>,
 }
 
 #[derive(Default)]
@@ -143,6 +168,7 @@ impl Default for Sessions {
             epoch: uuid::Uuid::new_v4().to_string(),
             state: Mutex::default(),
             profiles: Mutex::default(),
+            storage_owners: Mutex::default(),
         }
     }
 }
@@ -156,8 +182,14 @@ impl Sessions {
 
     pub(super) fn call(&self, method: &str, payload: &Value) -> Reply {
         if method == "preview.stopLocalServer" && cfg!(windows) {
-            payload["pid"].as_u64().filter(|pid| *pid > 0 && *pid <= 9_007_199_254_740_991).ok_or(Value::Null)?;
-            payload["port"].as_u64().filter(|port| (1..65536).contains(port)).ok_or(Value::Null)?;
+            payload["pid"]
+                .as_u64()
+                .filter(|pid| *pid > 0 && *pid <= 9_007_199_254_740_991)
+                .ok_or(Value::Null)?;
+            payload["port"]
+                .as_u64()
+                .filter(|port| (1..65536).contains(port))
+                .ok_or(Value::Null)?;
             return Err(json!({"_tag":"PreviewStopLocalServerError","reason":"unsupported"}));
         }
         let thread = trimmed(&payload["threadId"], usize::MAX).ok_or(Value::Null)?;
@@ -591,9 +623,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn profile_storage_operations_share_an_owner_without_blocking_other_profiles() {
+        let sessions = Sessions::default();
+        let owner = sessions.profile_storage_owner("work/team");
+        sessions.with_profile_storage("work/team", || {
+            assert!(
+                owner.try_lock().is_err(),
+                "same profile storage was not exclusively owned"
+            );
+            sessions.with_profile_storage("other", || {
+                assert!(owner.try_lock().is_err());
+            });
+        });
+        assert!(owner.try_lock().is_ok());
+        let retained = sessions.profile_storage_owner("work/team");
+        assert!(Arc::ptr_eq(&owner, &retained));
+        drop(owner);
+        drop(retained);
+        let _other = sessions.profile_storage_owner("other");
+        assert!(
+            !sessions
+                .storage_owners
+                .lock()
+                .unwrap()
+                .contains_key("work/team")
+        );
+    }
+
+    #[test]
     fn clear_profile_removes_only_the_encoded_partition() {
+        let sessions = Sessions::default();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("server-browser/profiles");
+        std::fs::create_dir_all(root.join("survivor")).unwrap();
+        std::fs::write(root.join("survivor/cookies"), "keep").unwrap();
         for (id, encoded) in [
             ("work/team", "work%2Fteam"),
             ("..", "%2E%2E"),
@@ -605,25 +668,29 @@ mod tests {
             std::fs::create_dir_all(&path).unwrap();
             std::fs::write(path.join("cookies"), "fixture").unwrap();
             assert_eq!(
-                clear_profile(dir.path(), &json!({"profileId":id})),
+                sessions.clear_profile(dir.path(), &json!({"profileId":id})),
                 Ok(Value::Null)
             );
             assert!(!path.exists());
             assert!(root.exists());
             assert_eq!(
-                clear_profile(dir.path(), &json!({"profileId":id})),
+                sessions.clear_profile(dir.path(), &json!({"profileId":id})),
                 Ok(Value::Null)
             );
         }
+        assert_eq!(
+            std::fs::read_to_string(root.join("survivor/cookies")).unwrap(),
+            "keep"
+        );
         std::fs::create_dir_all(root.join("incognito")).unwrap();
         assert_eq!(
-            clear_profile(dir.path(), &json!({"profileId":"incognito"})),
+            sessions.clear_profile(dir.path(), &json!({"profileId":"incognito"})),
             Ok(Value::Null)
         );
         assert!(root.join("incognito").exists());
         for id in [json!(null), json!(""), json!("a\nb"), json!("x".repeat(65))] {
             assert_eq!(
-                clear_profile(dir.path(), &json!({"profileId":id})),
+                sessions.clear_profile(dir.path(), &json!({"profileId":id})),
                 Err(Value::Null)
             );
         }
@@ -632,6 +699,7 @@ mod tests {
 
     #[test]
     fn clear_profile_reports_storage_errors() {
+        let sessions = Sessions::default();
         let dir = tempfile::tempdir().unwrap();
         #[cfg(windows)]
         let _locked = {
@@ -647,7 +715,9 @@ mod tests {
         };
         #[cfg(unix)]
         std::os::unix::fs::symlink("server-browser", dir.path().join("server-browser")).unwrap();
-        let error = clear_profile(dir.path(), &json!({"profileId":" default "})).unwrap_err();
+        let error = sessions
+            .clear_profile(dir.path(), &json!({"profileId":" default "}))
+            .unwrap_err();
         assert_eq!(error["_tag"], "PreviewClearProfileError");
         assert_eq!(error["profileId"], "default");
         assert!(

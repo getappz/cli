@@ -2594,7 +2594,7 @@ async fn process(
                             return scope_denied(&request_id, scope);
                         }
                         let result = if tag == "preview.clearProfile" {
-                            preview_sessions::clear_profile(a.dir(), &payload)
+                            a.previews.clear_profile(a.dir(), &payload)
                         } else {
                             a.previews.call(&tag, &payload)
                         };

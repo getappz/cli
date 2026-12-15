@@ -56,6 +56,12 @@ try {
             encodeURIComponent(ticket),
         );
         const signal = AbortSignal.timeout(10_000);
+        const cancelled = new Set();
+        const lateChunks = [];
+        socket.addEventListener("message", (event) => {
+          const frame = JSON.parse(event.data);
+          if (frame._tag === "Chunk" && cancelled.has(frame.requestId)) lateChunks.push(frame);
+        });
         try {
           await NodeEvents.once(socket, "open", { signal });
           for (const subscription of [
@@ -72,12 +78,31 @@ try {
                 [{ refName: "offline-updated", isRepo: true }],
               ],
             },
+            {
+              tag: "subscribeVcsBranch",
+              id: "branch-after-cancel",
+              payload: { cwd: server.workspace },
+              nextBranch: "offline-after-resubscribe",
+              expected: [
+                [{ refName: "offline-after-cancel", isRepo: true }],
+                [{ refName: "offline-after-resubscribe", isRepo: true }],
+              ],
+            },
           ]) {
+            if (subscription.id) {
+              NodeChildProcess.execFileSync("git", ["checkout", "-b", "offline-after-cancel"], {
+                cwd: server.workspace,
+                env: server.env,
+                windowsHide: true,
+                stdio: "pipe",
+              });
+            }
+            const id = subscription.id ?? subscription.tag;
             const messages = NodeEvents.on(socket, "message", { signal });
             socket.send(
               JSON.stringify({
                 _tag: "Request",
-                id: subscription.tag,
+                id,
                 tag: subscription.tag,
                 headers: [],
                 payload: subscription.payload,
@@ -88,32 +113,38 @@ try {
             for await (const [event] of messages) {
               const frame = JSON.parse(event.data);
               if (frame._tag === "Ping") socket.send(JSON.stringify({ _tag: "Pong" }));
-              if (frame.requestId !== subscription.tag) continue;
+              if (frame.requestId !== id) continue;
               if (frame._tag === "Chunk") {
                 NodeAssert.deepEqual(frame.values, subscription.expected[received]);
                 received++;
-                socket.send(JSON.stringify({ _tag: "Ack", requestId: subscription.tag }));
+                socket.send(JSON.stringify({ _tag: "Ack", requestId: id }));
                 if (received < subscription.expected.length) {
-                  NodeChildProcess.execFileSync("git", ["checkout", "-b", "offline-updated"], {
-                    cwd: server.workspace,
-                    env: server.env,
-                    windowsHide: true,
-                    stdio: "pipe",
-                  });
+                  NodeChildProcess.execFileSync(
+                    "git",
+                    ["checkout", "-b", subscription.nextBranch ?? "offline-updated"],
+                    {
+                      cwd: server.workspace,
+                      env: server.env,
+                      windowsHide: true,
+                      stdio: "pipe",
+                    },
+                  );
                 } else {
-                  socket.send(JSON.stringify({ _tag: "Interrupt", requestId: subscription.tag }));
+                  socket.send(JSON.stringify({ _tag: "Interrupt", requestId: id }));
                 }
               }
               if (frame._tag === "Exit") {
                 NodeAssert.ok(frame.exit.cause.some((cause) => cause._tag === "Interrupt"));
                 interrupted = true;
+                cancelled.add(id);
                 break;
               }
             }
             NodeAssert.equal(received, subscription.expected.length);
             NodeAssert.ok(interrupted);
+            NodeAssert.deepEqual(lateChunks, [], "cancelled subscriptions must not emit chunks");
             console.log(
-              `${implementation ? "Rust" : "Node"} ${subscription.tag}: read scope received ${JSON.stringify(subscription.expected)} and interrupt exit`,
+              `${implementation ? "Rust" : "Node"} ${id}: read scope received ${JSON.stringify(subscription.expected)} and interrupt exit`,
             );
           }
         } finally {

@@ -572,6 +572,45 @@ mod tests {
     }
 
     #[test]
+    fn known_child_reasoning_waits_for_its_observed_turn() {
+        let mut agents = Subagents::default();
+        agents.children.insert("child".into());
+        agents.parents.insert("child".into(), "outer".into());
+        let (_fixture, mut server) = lookup_server();
+        let mut events = Vec::new();
+        let mut emit = |event: &Event| {
+            if let Event::Subagent(value) = event { events.push(value.clone()); }
+            Ok(())
+        };
+        for (turn, text) in [("older", "stale"), ("new", "early")] {
+            for (method, params) in [
+                ("item/reasoning/summaryTextDelta", json!({"threadId":"child","turnId":turn,"itemId":"reason","summaryIndex":0,"delta":text})),
+                ("item/reasoning/textDelta", json!({"threadId":"child","turnId":turn,"itemId":"reason","contentIndex":0,"delta":text})),
+                ("item/completed", json!({"threadId":"child","turnId":turn,"item":{"id":"reason","type":"reasoning","summary":[text],"content":[text]}})),
+            ] {
+                agents.route(&mut server, method, &params, &mut emit).unwrap();
+            }
+        }
+        assert!(events.is_empty(), "reasoning must wait for turn ownership");
+        let mut emit = |event: &Event| {
+            if let Event::Subagent(value) = event { events.push(value.clone()); }
+            Ok(())
+        };
+        let started = json!({"threadId":"child","turn":{"id":"new"}});
+        agents.route(&mut server, "turn/started", &started, &mut emit).unwrap();
+        agents.route(&mut server, "turn/started", &started, &mut emit).unwrap();
+        let reasoning: Vec<_> = events.iter().filter(|value| value["type"] == "reasoning").collect();
+        assert_eq!(reasoning.len(), 3);
+        assert_eq!(reasoning[0]["summary"], json!(["early"]));
+        assert_eq!(reasoning[1]["content"], json!(["early"]));
+        assert_eq!(reasoning[2]["summary"], json!(["early"]));
+        assert_eq!(reasoning[2]["content"], json!(["early"]));
+        assert!(reasoning.iter().all(|value| value["owners"] == json!(["outer"])));
+        assert!(agents.pending.is_empty());
+        server.finish_lookup_fixture();
+    }
+
+    #[test]
     fn early_child_notifications_replay_after_spawn_in_order() {
         let mut agents = Subagents::default();
         let mut events = Vec::new();
@@ -906,8 +945,9 @@ impl Subagents {
             return Ok(());
         };
         let known = self.children.contains(thread);
-        if known && (method == "item/agentMessage/delta"
-            || (method == "item/completed" && params["item"]["type"] == "agentMessage"))
+        if known && (matches!(method, "item/agentMessage/delta"
+            | "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta")
+            || (method == "item/completed" && matches!(params["item"]["type"].as_str(), Some("agentMessage" | "reasoning"))))
             && !self.active_turns.contains_key(thread)
             && params["turnId"].as_str().is_some_and(|id| !id.is_empty())
         {

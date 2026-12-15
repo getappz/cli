@@ -7,6 +7,7 @@ use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}};
 #[derive(Default)]
 pub(super) struct Subagents {
     children: HashSet<String>,
+    parents: HashMap<String, String>,
     commands: HashMap<(String, String), Value>,
     /// Threads other than the parent with a turn in progress. A child's `turn/started` can
     /// arrive before the parent names it.
@@ -21,6 +22,40 @@ pub(super) struct Subagents {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_activity_registers_and_replays_descendants_under_their_owner() {
+        let mut agents = Subagents::default();
+        agents.children.insert("child".into());
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.arg("--help");
+        let mut server = AppServer::spawn(command).unwrap();
+        let mut events = Vec::new();
+        for (method, params) in [
+            ("item/agentMessage/delta", json!({"threadId":"grandchild","itemId":"reply","delta":"early"})),
+            ("item/started", json!({"threadId":"child","item":{"id":"nested","type":"subAgentActivity","kind":"started","agentThreadId":"grandchild","agentPath":"worker"}})),
+            ("item/completed", json!({"threadId":"child","item":{"id":"nested","type":"subAgentActivity","kind":"started","agentThreadId":"grandchild"}})),
+            ("item/completed", json!({"threadId":"grandchild","item":{"id":"deep","type":"collabAgentToolCall","tool":"spawnAgent","receiverThreadIds":["deep"],"model":"test"}})),
+            ("item/agentMessage/delta", json!({"threadId":"deep","itemId":"reply","delta":"deep reply"})),
+            ("turn/completed", json!({"threadId":"grandchild","turn":{"status":"completed"}})),
+        ] {
+            agents.route(&mut server, method, &params, &mut |event| {
+                if let Event::Subagent(value) = event { events.push(value.clone()); }
+                Ok(())
+            }).unwrap();
+        }
+        assert_eq!(events.len(), 5);
+        assert_eq!(events[0]["type"], "spawn");
+        assert_eq!(events[0]["owners"], json!(["child"]));
+        assert_eq!(events[1]["text"], "early");
+        assert_eq!(events[1]["owners"], json!(["child"]));
+        assert_eq!(events[2]["owners"], json!(["child", "grandchild"]));
+        assert_eq!(events[3]["text"], "deep reply");
+        assert_eq!(events[3]["owners"], json!(["child", "grandchild"]));
+        assert_eq!(events[4]["status"], "completed");
+        agents.next_turn();
+        assert_eq!(agents.parents["deep"], "grandchild");
+    }
 
     #[test]
     fn resumed_session_routes_known_children_without_replaying_old_frames() {
@@ -290,8 +325,19 @@ mod tests {
 
 }
 
-fn event(value: Value, emit: &mut impl FnMut(&Event) -> Result<(), String>) -> Result<(), String> {
+fn event(value: Value, emit: &mut dyn FnMut(&Event) -> Result<(), String>) -> Result<(), String> {
     emit(&Event::Subagent(value))
+}
+
+fn owners(parents: &HashMap<String, String>, thread: &str) -> Vec<String> {
+    let mut path = Vec::new();
+    let mut owner = parents.get(thread);
+    while let Some(parent) = owner {
+        path.push(parent.clone());
+        owner = parents.get(parent);
+    }
+    path.reverse();
+    path
 }
 
 impl Subagents {
@@ -312,7 +358,7 @@ impl Subagents {
         server: &mut AppServer,
         child: &str,
         mut spawn: Value,
-        emit: &mut impl FnMut(&Event) -> Result<(), String>,
+        emit: &mut dyn FnMut(&Event) -> Result<(), String>,
     ) -> Result<(), String> {
         if !self.selections.contains_key(child)
             && let Some(model) = spawn["model"].as_str().filter(|model| !model.is_empty())
@@ -337,7 +383,7 @@ impl Subagents {
         event(spawn, emit)?;
         if let Some(pending) = self.pending.remove(child) {
             for (method, params) in pending {
-                self.notification(&method, &params, emit)?;
+                self.route(server, &method, &params, emit)?;
             }
         }
         // Multi-agent v2 does not say which model the child runs.
@@ -354,7 +400,7 @@ impl Subagents {
         &mut self,
         server: &mut AppServer,
         frame: &Value,
-        emit: &mut impl FnMut(&Event) -> Result<(), String>,
+        emit: &mut dyn FnMut(&Event) -> Result<(), String>,
     ) -> Result<bool, String> {
         if !frame["method"].is_null() {
             return Ok(false);
@@ -376,8 +422,9 @@ impl Subagents {
         if thread["id"] == child.as_str()
             && let Some(model) = model
         {
+            let owners = owners(&self.parents, &child);
             event(
-                json!({"type":"model","thread":child,"model":model.trim(),
+                json!({"type":"model","thread":child,"model":model.trim(),"owners":owners,
                 "effort":source["reasoningEffort"],"tier":source["serviceTier"]}),
                 emit,
             )?;
@@ -395,7 +442,7 @@ impl Subagents {
         server: &mut AppServer,
         completed: bool,
         item: &Value,
-        emit: &mut impl FnMut(&Event) -> Result<(), String>,
+        emit: &mut dyn FnMut(&Event) -> Result<(), String>,
     ) -> Result<(), String> {
         let Some(call) = item["id"].as_str() else {
             return Ok(());
@@ -454,12 +501,64 @@ impl Subagents {
         Ok(())
     }
 
+    pub(super) fn route(
+        &mut self,
+        server: &mut AppServer,
+        method: &str,
+        params: &Value,
+        emit: &mut dyn FnMut(&Event) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let Some(thread) = params["threadId"].as_str() else { return Ok(()) };
+        let path = owners(&self.parents, thread);
+        let item = &params["item"];
+        if self.children.contains(thread)
+            && matches!(method, "item/started" | "item/completed")
+            && matches!(item["type"].as_str(), Some("subAgentActivity" | "collabAgentToolCall"))
+        {
+            let descendants: Vec<String> = if item["type"] == "subAgentActivity" && item["kind"] == "started" {
+                item["agentThreadId"].as_str().into_iter().map(str::to_owned).collect()
+            } else if item["tool"] == "spawnAgent" && method == "item/completed" {
+                item["receiverThreadIds"].as_array().into_iter().flatten()
+                    .filter_map(Value::as_str).map(str::to_owned).collect()
+            } else { Vec::new() };
+            for child in descendants {
+                // A native thread has one owner; never introduce a cycle on a repeated spawn.
+                if child != thread && !self.children.contains(&child) && !path.contains(&child) {
+                    self.parents.entry(child).or_insert_with(|| thread.to_owned());
+                }
+            }
+            let parents = self.parents.clone();
+            return self.item(server, method == "item/completed", item, &mut |change| {
+                if let Event::Subagent(value) = change {
+                    let mut value = value.clone();
+                    if value.get("owners").is_none() {
+                        value["owners"] = json!(owners(&parents, value["thread"].as_str().unwrap_or_default()));
+                    }
+                    emit(&Event::Subagent(value))
+                } else { emit(change) }
+            });
+        }
+        if path.is_empty() {
+            return self.notification(method, params, emit);
+        }
+        let mut nested_emit = |change: &Event| {
+            if let Event::Subagent(value) = change {
+                let mut value = value.clone();
+                if value.get("owners").is_none() { value["owners"] = json!(path); }
+                emit(&Event::Subagent(value))
+            } else {
+                emit(change)
+            }
+        };
+        self.notification(method, params, &mut nested_emit)
+    }
+
     /// A notification for a thread other than the parent's.
     pub(super) fn notification(
         &mut self,
         method: &str,
         params: &Value,
-        emit: &mut impl FnMut(&Event) -> Result<(), String>,
+        emit: &mut dyn FnMut(&Event) -> Result<(), String>,
     ) -> Result<(), String> {
         let Some(thread) = params["threadId"].as_str() else {
             return Ok(());

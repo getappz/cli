@@ -37,6 +37,31 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "#439: continuing children need original-run ownership across root reset"]
+    fn continuing_child_keeps_approval_ownership_across_root_reset() {
+        let mut agents = Subagents::default();
+        agents.children.insert("child".into());
+        agents.notification(
+            "turn/started",
+            &json!({"threadId":"child","turn":{"id":"original-child-turn"}}),
+            &mut |_| Ok(()),
+        ).unwrap();
+        let current = json!({"threadId":"child","turnId":"original-child-turn"});
+        let stale = json!({"threadId":"child","turnId":"older-child-turn"});
+        assert_eq!(agents.approval_owner(&current, false).as_deref(), Some("child"));
+        assert!(agents.approval_owner(&stale, false).is_none());
+
+        // Completed and failed roots can settle while this native child turn continues.
+        agents.next_turn();
+        assert!(agents.approval_owner(&stale, false).is_none());
+        assert_eq!(
+            agents.approval_owner(&current, false).as_deref(),
+            Some("child"),
+            "root reset must retain the continuing child's original owner",
+        );
+    }
+
+    #[test]
     fn pooled_metadata_publishes_without_starting_another_turn() {
         use super::super::{Key, Pool};
         let (dir, server) = lookup_server();

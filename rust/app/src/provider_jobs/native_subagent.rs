@@ -60,7 +60,7 @@ fn save_item(tx: &Transaction, item: &Value, at: &str) -> Result<()> {
     tx.execute(
         "INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(turn_item_id) DO UPDATE SET status=excluded.status,
-           updated_at=excluded.updated_at,payload_json=excluded.payload_json",
+           run_id=excluded.run_id,updated_at=excluded.updated_at,payload_json=excluded.payload_json",
         params![item["id"].as_str(), item["threadId"].as_str(), item["runId"].as_str(), item["nodeId"].as_str(),
             item["ordinal"].as_i64(), item["type"].as_str(), item["status"].as_str(), at, item.to_string()],
     )?;
@@ -470,6 +470,12 @@ pub(super) fn apply(
             task["completedAt"] = Value::Null;
             task["updatedAt"] = at.into();
             task["runId"] = if change["owners"].as_array().is_some_and(|owners| !owners.is_empty()) { Value::Null } else { json!(rid) };
+            if !task["runId"].is_null() {
+                let root: String = tx.query_row(
+                    "SELECT json_extract(payload_json,'$.rootNodeId') FROM orchestration_v2_projection_runs WHERE run_id=?1",
+                    [rid], |row| row.get(0))?;
+                task["parentNodeId"] = root.into();
+            }
             save_state(tx, &task, at)
         }
         Some("status") => {
@@ -669,6 +675,25 @@ mod tests {
         let nested_task: Value = serde_json::from_str(&nested_task).unwrap();
         assert_eq!(nested_task["threadId"], "thread:subagent:thread:one");
         assert!(nested_task["runId"].is_null());
+        provider_turn::request(
+            &tx,
+            "thread",
+            "run",
+            &native,
+            "nested-approval",
+            "command",
+            &json!({"itemId":"command","approvalOwnerThreadId":"one"}),
+            &at,
+        )
+        .unwrap();
+        let approval: String = tx.query_row("SELECT payload_json FROM orchestration_v2_projection_nodes WHERE node_id='node:runtime-request:nested-approval'", [], |row| row.get(0)).unwrap();
+        let approval: Value = serde_json::from_str(&approval).unwrap();
+        assert_eq!(approval["parentNodeId"], task("one")["id"]);
+        assert_eq!(approval["providerTurnId"], native.turn);
+        assert_eq!(approval["threadId"], "thread");
+        tx.execute("UPDATE orchestration_v2_projection_runtime_requests SET status='resolved',payload_json=json_set(payload_json,'$.decision','accept') WHERE runtime_request_id='nested-approval'", []).unwrap();
+        assert_eq!(interactive::poll(&tx, "run", "nested-approval").unwrap().unwrap()["decision"], "accept");
+        assert!(interactive::poll(&tx, "other-run", "nested-approval").unwrap().is_none());
         let nested_run: Option<String> = tx.query_row(
             "SELECT run_id FROM orchestration_v2_projection_subagents WHERE child_thread_id=?1",
             [nested_thread], |row| row.get(0)).unwrap();
@@ -770,6 +795,24 @@ mod tests {
         // A late snapshot does not reopen a finished child.
         apply(json!({"type":"status","thread":"one","status":"running"}));
         assert_eq!(task("one")["status"], "completed");
+
+        projection::create_run(
+            &tx, "thread", "next-run", "next-message", &selected, "codex", "running", false, None, &at,
+        ).unwrap();
+        let next_native = provider_turn::start(&tx, "next-run", Provider::Codex, "codex", "parent", &at).unwrap();
+        super::apply(&tx, "next-run", &next_native, &json!({"type":"turn","thread":"one"}), &at).unwrap();
+        let next_run = record(&tx, "SELECT payload_json FROM orchestration_v2_projection_runs WHERE run_id=?1", "next-run").unwrap().unwrap();
+        assert_eq!(task("one")["runId"], "next-run");
+        assert_eq!(task("one")["parentNodeId"], next_run["rootNodeId"]);
+        let indexed_run: String = tx.query_row(
+            "SELECT run_id FROM orchestration_v2_projection_turn_items WHERE node_id=?1 AND type='subagent'",
+            [task("one")["id"].as_str().unwrap()], |row| row.get(0)).unwrap();
+        assert_eq!(indexed_run, "next-run");
+        let parent_node: String = tx.query_row(
+            "SELECT parent_node_id FROM orchestration_v2_projection_subagents WHERE child_thread_id=?1",
+            ["thread:subagent:thread:one"], |row| row.get(0)).unwrap();
+        assert_eq!(parent_node, next_run["rootNodeId"].as_str().unwrap());
+        apply(json!({"type":"status","thread":"one","status":"completed"}));
 
         // Multi-agent v2 reports the model only when asked.
         apply(

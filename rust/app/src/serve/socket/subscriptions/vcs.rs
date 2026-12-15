@@ -172,6 +172,7 @@ pub(super) struct Watch {
     /// Held while a full status stream is open.
     _demand: Option<Demand>,
     _fetch_demand: Option<Arc<()>>,
+    _pr_demand: Option<crate::serve::git_pr::Demand>,
     /// The canonical `cwd`, to find other streams' demand by.
     folder: PathBuf,
     seen: Option<Stamp>,
@@ -207,6 +208,8 @@ impl Watch {
         let cwd = PathBuf::from(cwd);
         let folder = std::fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
         Some(Self {
+            _pr_demand: (include_remote == Some(true))
+                .then(|| crate::serve::git_pr::retain(&folder)),
             _fetch_demand: (include_remote == Some(true))
                 .then(|| common_dir(&cwd))
                 .flatten()

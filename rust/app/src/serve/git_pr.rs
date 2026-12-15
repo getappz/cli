@@ -12,7 +12,7 @@ use std::{
     cmp::Reverse,
     collections::HashMap,
     path::Path,
-    sync::{LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
 
@@ -45,12 +45,49 @@ struct Entry {
     found: Found,
     expires: Instant,
     failures: u32,
-    loading: bool,
+    loading: Option<Arc<()>>,
     /// Git actions seen; a lookup that started before one does not outlive it.
     actions: u32,
 }
 
-static CACHE: LazyLock<Mutex<HashMap<String, Entry>>> = LazyLock::new(Default::default);
+#[derive(Default)]
+struct Cache {
+    entries: HashMap<String, Entry>,
+    demand: HashMap<String, usize>,
+}
+
+static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Default::default);
+
+pub(in crate::serve) struct Demand(String);
+
+pub(in crate::serve) fn retain(cwd: &Path) -> Demand {
+    let folder = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned());
+    let folder = folder.to_string_lossy().into_owned();
+    if let Ok(mut cache) = CACHE.lock() {
+        *cache.demand.entry(folder.clone()).or_default() += 1;
+    }
+    Demand(folder)
+}
+
+impl Drop for Demand {
+    fn drop(&mut self) {
+        let Ok(mut cache) = CACHE.lock() else { return };
+        let Some(count) = cache.demand.get_mut(&self.0) else {
+            return;
+        };
+        *count -= 1;
+        if *count != 0 {
+            return;
+        }
+        cache.demand.remove(&self.0);
+        for (key, entry) in &mut cache.entries {
+            if key.split('\0').next() == Some(self.0.as_str()) {
+                // Detached workers may finish, but no longer own publication or failure backoff.
+                entry.loading = None;
+            }
+        }
+    }
+}
 
 fn output(cwd: &Path, args: &[&str]) -> Option<String> {
     let (0, out, _) = git_cmd(cwd, args).ok()? else {
@@ -80,9 +117,19 @@ pub(super) fn apply(cwd: &Path, status: &mut Value, default: Option<String>, fre
     if status["hasPrimaryRemote"] != true {
         return;
     }
+    let folder = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned());
+    let cwd = folder.as_path();
     let lookup = Lookup {
         branch,
-        upstream: output(cwd, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]),
+        upstream: output(
+            cwd,
+            &[
+                "rev-parse",
+                "--abbrev-ref",
+                "--symbolic-full-name",
+                "@{upstream}",
+            ],
+        ),
         default,
     };
     let key = [
@@ -119,22 +166,24 @@ fn cached(cwd: &Path, lookup: &Lookup, key: &str) -> Found {
     let Ok(mut cache) = CACHE.lock() else {
         return Found::default();
     };
-    if cache.len() >= CAPACITY && !cache.contains_key(key) {
-        cache.clear();
+    let wanted = cache
+        .demand
+        .contains_key(&cwd.to_string_lossy().into_owned());
+    if cache.entries.len() >= CAPACITY && !cache.entries.contains_key(key) {
+        cache.entries.retain(|_, entry| entry.loading.is_some());
     }
-    let entry = cache.entry(key.to_owned()).or_insert_with(|| Entry {
-        found: Found::default(),
-        expires: Instant::now(),
-        failures: 0,
-        loading: false,
-        actions: 0,
-    });
-    if !entry.loading && entry.expires <= Instant::now() {
-        entry.loading = true;
+    let entry = cache
+        .entries
+        .entry(key.to_owned())
+        .or_insert_with(empty_entry);
+    if wanted && entry.loading.is_none() && entry.expires <= Instant::now() {
+        let owner = Arc::new(());
+        entry.loading = Some(owner.clone());
+        let seen = entry.actions;
         let (cwd, lookup, key) = (cwd.to_owned(), lookup.clone(), key.to_owned());
         let held = entry.found.pr.clone();
         std::thread::spawn(move || {
-            if load(&cwd, &lookup, &key).pr != held {
+            if complete(&key, &owner, seen, find(&cwd, &lookup)).pr != held {
                 super::socket::repository_changed();
             }
         });
@@ -142,14 +191,26 @@ fn cached(cwd: &Path, lookup: &Lookup, key: &str) -> Found {
     entry.found.clone()
 }
 
+fn empty_entry() -> Entry {
+    Entry {
+        found: Found::default(),
+        expires: Instant::now(),
+        failures: 0,
+        loading: None,
+        actions: 0,
+    }
+}
+
 /// A git action ran in `cwd`: the next read asks again. Readers keep the old answer until then.
 pub(super) fn forget(cwd: &str) {
+    let folder = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.into());
+    let cwd = folder.to_string_lossy();
     let Ok(mut cache) = CACHE.lock() else {
         return;
     };
     let now = Instant::now();
-    for (key, entry) in cache.iter_mut() {
-        if key.split('\0').next() == Some(cwd) {
+    for (key, entry) in cache.entries.iter_mut() {
+        if key.split('\0').next() == Some(cwd.as_ref()) {
             entry.expires = now;
             entry.actions = entry.actions.wrapping_add(1);
         }
@@ -158,16 +219,37 @@ pub(super) fn forget(cwd: &str) {
 
 /// Looks the pull request up and caches it. A failure keeps what was last known and backs off.
 fn load(cwd: &Path, lookup: &Lookup, key: &str) -> Found {
-    let seen = CACHE
-        .lock()
-        .ok()
-        .and_then(|cache| cache.get(key).map(|entry| entry.actions))
-        .unwrap_or(0);
-    let read = find(cwd, lookup);
+    let _demand = retain(cwd);
+    let owner = Arc::new(());
+    let seen = {
+        let Ok(mut cache) = CACHE.lock() else {
+            return find(cwd, lookup).unwrap_or_default();
+        };
+        let entry = cache
+            .entries
+            .entry(key.to_owned())
+            .or_insert_with(empty_entry);
+        entry.loading = Some(owner.clone());
+        entry.actions
+    };
+    complete(key, &owner, seen, find(cwd, lookup))
+}
+
+fn complete(key: &str, owner: &Arc<()>, seen: u32, read: Result<Found, String>) -> Found {
     let Ok(mut cache) = CACHE.lock() else {
         return read.unwrap_or_default();
     };
-    let held = cache.remove(key);
+    let Some(entry) = cache.entries.get(key) else {
+        return read.unwrap_or_default();
+    };
+    if !entry
+        .loading
+        .as_ref()
+        .is_some_and(|active| Arc::ptr_eq(active, owner))
+    {
+        return entry.found.clone();
+    }
+    let held = cache.entries.remove(key);
     let actions = held.as_ref().map_or(0, |entry| entry.actions);
     let (found, ttl, failures) = match read {
         Ok(found) => {
@@ -184,16 +266,20 @@ fn load(cwd: &Path, lookup: &Lookup, key: &str) -> Found {
             let ttl = FAILURE_BASE_TTL
                 .saturating_mul(1 << (failures - 1).min(16))
                 .min(FAILURE_MAX_TTL);
-            (held.map(|entry| entry.found).unwrap_or_default(), ttl, failures)
+            (
+                held.map(|entry| entry.found).unwrap_or_default(),
+                ttl,
+                failures,
+            )
         }
     };
-    cache.insert(
+    cache.entries.insert(
         key.to_owned(),
         Entry {
             found: found.clone(),
             expires: Instant::now() + if actions == seen { ttl } else { Duration::ZERO },
             failures,
-            loading: false,
+            loading: None,
             actions,
         },
     );
@@ -210,7 +296,15 @@ pub(super) fn branch_pull_request(
     let upstream = format!("{branch}@{{upstream}}");
     let lookup = Lookup {
         branch: branch.to_owned(),
-        upstream: output(cwd, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", &upstream]),
+        upstream: output(
+            cwd,
+            &[
+                "rev-parse",
+                "--abbrev-ref",
+                "--symbolic-full-name",
+                &upstream,
+            ],
+        ),
         default: Some(default.to_owned()),
     };
     let Found { mut pr, head_sha } = find(cwd, &lookup)?;
@@ -394,8 +488,11 @@ impl Checkout<'_> {
     fn tracking_remote(&self, branch: &str, preferred: Option<&str>) -> Option<String> {
         let carries = |name: &str| {
             let reference = format!("refs/remotes/{name}/{branch}");
-            output(self.cwd, &["for-each-ref", "--format=%(refname)", &reference])
-                .is_some_and(|refs| refs.lines().any(|line| line == reference))
+            output(
+                self.cwd,
+                &["for-each-ref", "--format=%(refname)", &reference],
+            )
+            .is_some_and(|refs| refs.lines().any(|line| line == reference))
         };
         let matching: Vec<&str> = self
             .remotes
@@ -412,15 +509,17 @@ impl Checkout<'_> {
 
     /// The one remote a branch without an upstream was evidently pushed to.
     fn published_remote(&self, branch: &str) -> Option<String> {
-        let commit = |reference: &str| {
-            output(self.cwd, &["rev-parse", "--verify", "--quiet", reference])
-        };
+        let commit =
+            |reference: &str| output(self.cwd, &["rev-parse", "--verify", "--quiet", reference]);
         let local = commit(&format!("refs/heads/{branch}"))?;
         let pushed: Vec<(&str, String)> = self
             .remotes
             .iter()
             .filter_map(|(name, _)| {
-                Some((name.as_str(), commit(&format!("refs/remotes/{name}/{branch}"))?))
+                Some((
+                    name.as_str(),
+                    commit(&format!("refs/remotes/{name}/{branch}"))?,
+                ))
             })
             .collect();
         let exact: Vec<&str> = pushed
@@ -566,10 +665,7 @@ fn matches(found: &Candidate, head: &Head) -> bool {
     }
     let (repository, owner) = (head.repository.as_deref(), head.owner());
     let theirs = found.repository.as_deref();
-    let their_owner = found
-        .owner
-        .as_deref()
-        .or_else(|| theirs?.split('/').next());
+    let their_owner = found.owner.as_deref().or_else(|| theirs?.split('/').next());
     // A same-repository head may still carry that repository's name from before a rename.
     let same = !head.cross && found.cross == Some(false);
     if !same && repository.is_some() && theirs.is_some() && repository != theirs {
@@ -580,7 +676,8 @@ fn matches(found: &Candidate, head: &Head) -> bool {
     }
     let unknown = theirs.is_none() && their_owner.is_none();
     if head.cross {
-        return found.cross != Some(false) && !((repository.is_some() || owner.is_some()) && unknown);
+        return found.cross != Some(false)
+            && !((repository.is_some() || owner.is_some()) && unknown);
     }
     found.cross != Some(true) || !(repository.is_none() || unknown)
 }
@@ -588,7 +685,13 @@ fn matches(found: &Candidate, head: &Head) -> bool {
 /// The most recently updated open match, else the most recently updated one.
 fn latest(mut found: Vec<Candidate>, head: &Head) -> Option<Candidate> {
     found.retain(|candidate| matches(candidate, head));
-    found.sort_by_key(|candidate| (candidate.state != "open", Reverse(candidate.updated), candidate.number));
+    found.sort_by_key(|candidate| {
+        (
+            candidate.state != "open",
+            Reverse(candidate.updated),
+            candidate.number,
+        )
+    });
     found.into_iter().next()
 }
 
@@ -647,7 +750,10 @@ fn selected(remotes: &[(String, String)]) -> Option<(String, &str)> {
 /// The checkout's remotes and the GitHub repository its pull requests go to.
 fn checkout(cwd: &Path) -> Option<Checkout<'_>> {
     let remotes = fetch_remotes(cwd);
-    let resolved = output(cwd, &["config", "--get-regexp", r"^remote\..*\.gh-resolved$"]);
+    let resolved = output(
+        cwd,
+        &["config", "--get-regexp", r"^remote\..*\.gh-resolved$"],
+    );
     let target = base_repository(&remotes, resolved.as_deref().unwrap_or(""))?;
     Some(Checkout {
         cwd,
@@ -761,11 +867,15 @@ fn find(cwd: &Path, lookup: &Lookup) -> Result<Found, String> {
         Some(target) => find_github(cwd, lookup, &head, target)?,
         None if forge == "gitlab" => {
             let run = gitlab_cli(cwd, url, &remotes);
-            pick(&head, PAGE, |open| forges::gitlab(&run, &head.branch, open, head.cross))?
+            pick(&head, PAGE, |open| {
+                forges::gitlab(&run, &head.branch, open, head.cross)
+            })?
         }
         None if forge == "azure-devops" => {
             let run = azure_cli(cwd);
-            pick(&head, PAGE, |open| forges::azure(&run, url, &head.branch, open))?
+            pick(&head, PAGE, |open| {
+                forges::azure(&run, url, &head.branch, open)
+            })?
         }
         None => {
             let (host, repository, _) = split_remote(url).ok_or("Unreadable remote.")?;
@@ -813,8 +923,14 @@ fn gitlab_cli<'a>(
         .filter(|host| !host.trim().is_empty())
         .unwrap_or_else(|| "gitlab.com".into());
     let default = default.trim().to_ascii_lowercase();
-    let default = default.split_once("://").map_or(default.as_str(), |(_, rest)| rest);
-    let default = default.split(['/', ':']).next().unwrap_or_default().to_owned();
+    let default = default
+        .split_once("://")
+        .map_or(default.as_str(), |(_, rest)| rest);
+    let default = default
+        .split(['/', ':'])
+        .next()
+        .unwrap_or_default()
+        .to_owned();
     let elsewhere = remotes
         .iter()
         .map(|(_, url)| url.as_str())
@@ -878,6 +994,95 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shared_loader_release_is_neutral_and_stale_completion_cannot_publish() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = std::fs::canonicalize(dir.path()).unwrap();
+        let key = format!("{}\0feature\0\0", folder.display());
+        let first = retain(&folder);
+        let survivor = retain(&folder);
+        let old = Arc::new(());
+        {
+            let mut cache = CACHE.lock().unwrap();
+            let mut entry = empty_entry();
+            entry.loading = Some(old.clone());
+            cache.entries.insert(key.clone(), entry);
+        }
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+        let worker_key = key.clone();
+        let worker_owner = old.clone();
+        let worker = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            finish_rx.recv().unwrap();
+            complete(&worker_key, &worker_owner, 0, Err("released worker".into()));
+        });
+        started_rx.recv().unwrap();
+        drop(first);
+        assert!(CACHE.lock().unwrap().entries[&key].loading.is_some());
+        let found = complete(
+            &key,
+            &old,
+            0,
+            Ok(Found {
+                pr: json!({"state":"open", "number":7}),
+                head_sha: None,
+            }),
+        );
+        assert_eq!(found.pr["number"], 7);
+        {
+            let mut cache = CACHE.lock().unwrap();
+            let entry = cache.entries.get_mut(&key).unwrap();
+            assert_eq!(entry.found.pr["number"], 7);
+            entry.expires = Instant::now();
+            entry.loading = Some(old.clone());
+        }
+        // An ordinary fresh caller retains the same folder while a subscription leaves.
+        let ordinary = retain(&folder);
+        drop(survivor);
+        assert!(CACHE.lock().unwrap().entries[&key].loading.is_some());
+        drop(ordinary);
+        {
+            let cache = CACHE.lock().unwrap();
+            let entry = &cache.entries[&key];
+            assert!(entry.loading.is_none(), "final release kept loading");
+            assert_eq!(entry.failures, 0);
+            assert!(entry.expires <= Instant::now());
+        }
+        let newer = Arc::new(());
+        CACHE.lock().unwrap().entries.get_mut(&key).unwrap().loading = Some(newer.clone());
+        finish_tx.send(()).unwrap();
+        worker.join().unwrap();
+        {
+            let cache = CACHE.lock().unwrap();
+            let entry = &cache.entries[&key];
+            assert!(Arc::ptr_eq(entry.loading.as_ref().unwrap(), &newer));
+            assert_eq!(entry.failures, 0);
+        }
+        complete(&key, &newer, 0, Err("genuine failure".into()));
+        {
+            let mut cache = CACHE.lock().unwrap();
+            let entry = cache.entries.get_mut(&key).unwrap();
+            assert!(entry.loading.is_none());
+            assert_eq!(entry.failures, 1);
+            assert!(entry.expires > Instant::now());
+            entry.expires = Instant::now();
+            entry.loading = Some(newer.clone());
+        }
+        complete(
+            &key,
+            &newer,
+            0,
+            Ok(Found {
+                pr: json!({"state":"open"}),
+                head_sha: None,
+            }),
+        );
+        let entry = CACHE.lock().unwrap().entries.remove(&key).unwrap();
+        assert_eq!(entry.failures, 0);
+        assert_eq!(entry.found.pr["state"], "open");
+    }
+
+    #[test]
     fn a_git_action_expires_what_that_folder_holds() {
         let later = Instant::now() + NO_OPEN_TTL;
         for key in ["forget/here\0main\0\0", "forget/there\0main\0\0"] {
@@ -885,15 +1090,15 @@ mod tests {
                 found: Found::default(),
                 expires: later,
                 failures: 0,
-                loading: false,
+                loading: None,
                 actions: 0,
             };
-            CACHE.lock().unwrap().insert(key.to_owned(), entry);
+            CACHE.lock().unwrap().entries.insert(key.to_owned(), entry);
         }
         forget("forget/here");
         let cache = CACHE.lock().unwrap();
-        assert!(cache["forget/here\0main\0\0"].expires < later);
-        assert_eq!(cache["forget/there\0main\0\0"].expires, later);
+        assert!(cache.entries["forget/here\0main\0\0"].expires < later);
+        assert_eq!(cache.entries["forget/there\0main\0\0"].expires, later);
     }
 
     fn node(number: u64, state: &str, updated: &str, repository: &str, cross: bool) -> Candidate {
@@ -935,16 +1140,31 @@ mod tests {
     #[test]
     fn a_fork_head_matches_only_its_own_repository() {
         let fork = head("me/app", true);
-        assert!(matches(&node(1, "OPEN", "2026-01-01T00:00:00Z", "me/app", true), &fork));
-        assert!(!matches(&node(2, "OPEN", "2026-01-01T00:00:00Z", "me/app", false), &fork));
-        assert!(!matches(&node(3, "OPEN", "2026-01-01T00:00:00Z", "you/app", true), &fork));
+        assert!(matches(
+            &node(1, "OPEN", "2026-01-01T00:00:00Z", "me/app", true),
+            &fork
+        ));
+        assert!(!matches(
+            &node(2, "OPEN", "2026-01-01T00:00:00Z", "me/app", false),
+            &fork
+        ));
+        assert!(!matches(
+            &node(3, "OPEN", "2026-01-01T00:00:00Z", "you/app", true),
+            &fork
+        ));
     }
 
     #[test]
     fn the_target_is_the_marked_remote_else_upstream() {
         let remotes = [
-            ("origin".to_owned(), "git@github.com-work:me/app.git".to_owned()),
-            ("upstream".to_owned(), "https://github.com/acme/app".to_owned()),
+            (
+                "origin".to_owned(),
+                "git@github.com-work:me/app.git".to_owned(),
+            ),
+            (
+                "upstream".to_owned(),
+                "https://github.com/acme/app".to_owned(),
+            ),
         ];
         assert_eq!(base_repository(&remotes, "").unwrap().owner, "acme");
         let marked = "remote.origin.gh-resolved base";

@@ -109,7 +109,7 @@ fn wsl() -> bool {
 
 /// Node's `os.hostname()`.
 #[cfg(unix)]
-fn hostname() -> Option<String> {
+pub(crate) fn hostname() -> Option<String> {
     let mut buf = [0u8; 256];
     // SAFETY: the buffer outlives the call and its length is passed.
     if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
@@ -121,7 +121,7 @@ fn hostname() -> Option<String> {
 
 /// Node's `os.hostname()`: libuv's `GetHostNameW`, the DNS host name in its own case.
 #[cfg(windows)]
-fn hostname() -> Option<String> {
+pub(crate) fn hostname() -> Option<String> {
     use windows_sys::Win32::System::SystemInformation::{
         ComputerNameDnsHostname, GetComputerNameExW,
     };

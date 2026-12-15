@@ -94,6 +94,7 @@ pub(crate) mod shell;
 mod share;
 pub(crate) mod storage_cleanup;
 mod socket;
+pub(crate) mod tailscale;
 mod terminal;
 mod thread_detail;
 mod thread_find;
@@ -115,6 +116,8 @@ struct Config {
     browser: bool,
     dev_url: Option<url::Url>,
     share: bool,
+    tailscale_serve: bool,
+    tailscale_serve_port: u16,
 }
 
 fn config(args: &[OsString], root: bool) -> Result<Config> {
@@ -133,6 +136,16 @@ fn config(args: &[OsString], root: bool) -> Result<Config> {
         .map(|value| boolean_literal(&value).ok_or("Invalid T3CODE_NO_BROWSER"))
         .transpose()?
         .unwrap_or_default();
+    let mut tailscale_serve = env::var("T3CODE_TAILSCALE_SERVE")
+        .ok()
+        .map(|value| boolean_literal(&value).ok_or("Invalid T3CODE_TAILSCALE_SERVE"))
+        .transpose()?
+        .unwrap_or_default();
+    let mut tailscale_serve_port = env::var("T3CODE_TAILSCALE_SERVE_PORT")
+        .ok()
+        .map(|value| parse_port(&value))
+        .transpose()?
+        .unwrap_or(tailscale::DEFAULT_SERVE_PORT);
     let mut share = false;
     let mut args = args.iter().peekable();
     let mut cwd = None;
@@ -164,17 +177,13 @@ fn config(args: &[OsString], root: bool) -> Result<Config> {
             "--base-dir" => base = Some(value()?),
             "--dev-url" => dev_url = Some(url::Url::parse(value()?.to_str().ok_or("Invalid dev URL")?)?),
             "--no-browser" | "--no-no-browser" => {
-                let following = args.peek().and_then(|arg| arg.to_str()).and_then(boolean_literal);
-                no_browser = match (name, inline, following) {
-                    ("--no-no-browser", None, None) => false,
-                    ("--no-no-browser", _, _) => return Err("Negated --no-no-browser does not accept a value".into()),
-                    (_, Some(literal), _) => boolean_literal(literal).ok_or("Invalid --no-browser value")?,
-                    (_, None, Some(literal)) => {
-                        args.next();
-                        literal
-                    }
-                    _ => true,
-                };
+                no_browser = boolean_flag(name, "--no-no-browser", inline, &mut args)?;
+            }
+            "--tailscale-serve" | "--no-tailscale-serve" => {
+                tailscale_serve = boolean_flag(name, "--no-tailscale-serve", inline, &mut args)?;
+            }
+            "--tailscale-serve-port" => {
+                tailscale_serve_port = parse_port(value()?.to_str().ok_or("Invalid port")?)?;
             }
             "--share" if inline.is_none() => share = true,
             "--mode" if value()? == "web" => {}
@@ -196,6 +205,8 @@ fn config(args: &[OsString], root: bool) -> Result<Config> {
         browser: root && !no_browser,
         dev_url,
         share,
+        tailscale_serve,
+        tailscale_serve_port,
     })
 }
 
@@ -229,6 +240,29 @@ fn boolean_literal(value: &str) -> Option<bool> {
         "false" | "no" | "off" | "0" | "n" => Some(false),
         _ => None,
     }
+}
+
+/// The value of a boolean flag, which may follow it as `=value` or as its own word; the `negated`
+/// spelling takes none.
+fn boolean_flag<'a>(
+    name: &str,
+    negated: &str,
+    inline: Option<&str>,
+    args: &mut std::iter::Peekable<impl Iterator<Item = &'a OsString>>,
+) -> Result<bool> {
+    let following = args.peek().and_then(|arg| arg.to_str()).and_then(boolean_literal);
+    Ok(match (name == negated, inline, following) {
+        (true, None, None) => false,
+        (true, _, _) => return Err(format!("Negated {negated} does not accept a value").into()),
+        (false, Some(literal), _) => {
+            boolean_literal(literal).ok_or_else(|| format!("Invalid {name} value"))?
+        }
+        (false, None, Some(literal)) => {
+            args.next();
+            literal
+        }
+        (false, None, None) => true,
+    })
 }
 
 fn normalize_cwd(cwd: &str) -> PathBuf {
@@ -438,6 +472,55 @@ fn same_origin(headers: &HeaderMap, origin: &str) -> bool {
         })
 }
 
+/// A `Host` naming this machine on its tailnet, as requests through Tailscale Serve carry, and no
+/// `Origin` or that same one over HTTPS. Only the tailnet resolves the name, so no other site can
+/// rebind it to this server.
+async fn tailnet_origin(headers: &HeaderMap) -> bool {
+    let text = |name| headers.get(name).map(|value| value.to_str().unwrap_or_default());
+    let Some(host) = text(header::HOST) else {
+        return false;
+    };
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if port.parse::<u16>().is_ok() => name,
+        _ => host,
+    };
+    if !name.to_ascii_lowercase().ends_with(".ts.net")
+        || !text(header::ORIGIN).is_none_or(|origin| origin.strip_prefix("https://") == Some(host))
+    {
+        return false;
+    }
+    let own = tokio::task::spawn_blocking(tailscale::magic_dns_name).await;
+    own.ok()
+        .flatten()
+        .is_some_and(|own| own.eq_ignore_ascii_case(name))
+}
+
+/// The client's address. A loopback peer is a proxy on this machine, such as Tailscale Serve, so
+/// only the `X-Forwarded-For` entry it appended is trusted.
+fn client_ip(request: &Request) -> Option<String> {
+    let plain = |ip: &str| {
+        let ip = ip.trim();
+        ip.strip_prefix("::ffff:").unwrap_or(ip).to_owned()
+    };
+    let peer = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()?;
+    let peer = plain(&peer.0.ip().to_string());
+    if !(peer.starts_with("127.") || peer == "::1") {
+        return Some(peer);
+    }
+    let forwarded = request
+        .headers()
+        .get_all("x-forwarded-for")
+        .iter()
+        .next_back()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.rsplit(',').next())
+        .map(plain)
+        .filter(|ip| ip.parse::<std::net::IpAddr>().is_ok());
+    Some(forwarded.unwrap_or(peer))
+}
+
 /// The requests that get a `GET`/`POST` span, as Node's native HTTP layer traces them.
 fn traced_http(method: &Method, path: &str) -> bool {
     (method == Method::GET && path == "/ws")
@@ -550,7 +633,8 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
             return link_thread::handle(authority.clone(), request).await;
         }
         let headers = request.headers();
-        let local = same_origin(headers, &authority.origin) && !headers.contains_key("dpop");
+        let local = (same_origin(headers, &authority.origin) || tailnet_origin(headers).await)
+            && !headers.contains_key("dpop");
         // A signed link or a bearer token is the credential here, so any origin may use it.
         if request.method() == Method::POST && path.starts_with(attachments::UPLOAD_PREFIX) {
             return attachments::receive(authority.clone(), request).await;
@@ -779,6 +863,7 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
                     .get(header::USER_AGENT)
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_owned);
+                let ip = client_ip(&request);
                 let Ok(body) = axum::body::to_bytes(request.into_body(), 16 * 1024).await else {
                     return StatusCode::BAD_REQUEST.into_response();
                 };
@@ -793,7 +878,7 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
                 let cookie = authority.cookie.clone();
                 let Ok(Some((json, token))) = tokio::task::spawn_blocking(move || {
                     authority
-                        .redeem(&code, token.as_deref(), agent.as_deref())
+                        .redeem(&code, token.as_deref(), agent.as_deref(), ip.as_deref())
                         .ok()
                 })
                 .await
@@ -1208,7 +1293,17 @@ pub(crate) async fn shutdown() {
     }
 }
 
-async fn run(config: Config) -> Result<()> {
+/// Exits with Node's `SERVER_EXIT_CODE_MANAGED_POLICY`.
+#[derive(Debug)]
+struct ManagedRefusal(String);
+impl std::fmt::Display for ManagedRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for ManagedRefusal {}
+
+async fn run(config: Config, served: &mut Option<tailscale::server::Served>) -> Result<()> {
     let dir = config.state_dir;
     let _ownership = ownership(&dir)?;
     observability::init(&dir);
@@ -1233,14 +1328,33 @@ async fn run(config: Config) -> Result<()> {
         wildcard @ ("0.0.0.0" | "::") => wildcard,
         _ => host,
     };
+    let managed_policy = crate::policy_cli::installed_policy()?;
+    let policy = managed_policy.as_ref().map(|(_, policy)| policy);
+    // Before the server binds, so that a refused configuration never listens.
+    if config.tailscale_serve
+        && let Some(refusal) = policy.and_then(tailscale::server::refuse_serve)
+    {
+        return Err(ManagedRefusal(refusal).into());
+    }
     let requested = config.port.unwrap_or(3773);
     let listener = match tokio::net::TcpListener::bind((host, requested)).await {
         Err(e) if config.port.is_none() && e.kind() == io::ErrorKind::AddrInUse => {
             tokio::net::TcpListener::bind((host, 0)).await?
         }
-        result => result?,
+        Err(error) => {
+            let refusal = policy
+                .and_then(|policy| tailscale::server::refuse_unbound(policy, host, requested));
+            return Err(refusal.map_or_else(|| error.into(), |text| ManagedRefusal(text).into()));
+        }
+        Ok(listener) => listener,
     };
     let address = listener.local_addr()?;
+    // The port is held from here on, so no other app's routes can be taken for this server's.
+    if let Some(policy) = policy.cloned() {
+        tokio::task::spawn_blocking(move || tailscale::server::close_routes_to(&policy, address))
+            .await?
+            .map_err(ManagedRefusal)?;
+    }
     let mut local_address = address;
     // Keep the startup URL on the listener's address family, even with IPv6-only sockets.
     if address.ip().is_unspecified() {
@@ -1252,6 +1366,7 @@ async fn run(config: Config) -> Result<()> {
     }
     let origin = format!("http://{local_address}");
     let shared = Shared::default();
+    let dev_url = config.dev_url.as_ref().map(url::Url::to_string);
     let development = config.dev_url.map(development::Development::new).map(Arc::new);
     let app = Router::new().fallback(handle).with_state(shared.clone());
     let app = app.layer(axum::middleware::from_fn_with_state(
@@ -1326,7 +1441,6 @@ async fn run(config: Config) -> Result<()> {
     descriptor["capabilities"]["linkThreadStream"] = true.into();
     descriptor["capabilities"]["linkClientPairing"] = true.into();
     descriptor["capabilities"]["linkPairingForLink"] = true.into();
-    let managed_policy = crate::policy_cli::installed_policy()?;
     let local_execution = !remote;
     let local_pairing = local_execution && managed_policy.is_none();
     // A tunnel makes the server public, so it needs the pairing that guards it.
@@ -1380,12 +1494,18 @@ async fn run(config: Config) -> Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
     let start = chrono::DateTime::<chrono::Utc>::from(SystemTime::now())
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    serde_json::to_writer(
-        tmp.as_file_mut(),
-        &json!({"version":1,"pid":std::process::id(),"ownerId":Uuid::new_v4().to_string(),"host":host,"port":address.port(),"origin":origin,"nativeLocalPairing":local_pairing,"startedAt":start,"serverVersion":env!("CARGO_PKG_VERSION")}),
-    )?;
+    let mut runtime = json!({"version":1,"pid":std::process::id(),"ownerId":Uuid::new_v4().to_string(),"host":host,"port":address.port(),"origin":origin,"nativeLocalPairing":local_pairing,"startedAt":start,"serverVersion":env!("CARGO_PKG_VERSION")});
+    // `pair --tailscale` proxies to the web origin a dev server runs on.
+    if let Some(dev_url) = dev_url {
+        runtime["devUrl"] = dev_url.into();
+    }
+    serde_json::to_writer(tmp.as_file_mut(), &runtime)?;
     tmp.as_file_mut().flush()?;
     let rpc_config = Arc::new(rpc_config::base(&dir, &descriptor, &session["auth"], local_pairing)?);
+    if local_pairing {
+        let serve_port = config.tailscale_serve.then_some(config.tailscale_serve_port);
+        tailscale::discovery::enable(&id, serve_port);
+    }
     let client = assets();
     let cwd = env::current_dir()?;
     if let Some(trial) = trial {
@@ -1451,6 +1571,12 @@ async fn run(config: Config) -> Result<()> {
     }
     if let Some(workers) = &provider_workers {
         workers.activate();
+    }
+    if config.tailscale_serve {
+        *served = Some(tailscale::server::Served::start(
+            address,
+            config.tailscale_serve_port,
+        ));
     }
     if local_pairing {
         // The catalog lists each Codex instance as pending until its probe has answered.
@@ -1605,6 +1731,8 @@ pub fn start(args: &[OsString], root: bool) -> ExitCode {
             eprintln!("t3 serve: {error}");
             if error.is::<StateDirOwned>() {
                 ExitCode::from(crate::ownership::STATE_DIR_OWNED_EXIT_CODE)
+            } else if error.is::<ManagedRefusal>() {
+                ExitCode::from(77)
             } else {
                 ExitCode::FAILURE
             }
@@ -1613,8 +1741,21 @@ pub fn start(args: &[OsString], root: bool) -> ExitCode {
 }
 
 async fn run_with_owner(config: Config) -> Result<()> {
+    let mut served = None;
+    let result = run_until_owner_closes(config, &mut served).await;
+    // Held out here so that a closing owner pipe, which drops `run`, still removes the route.
+    if let Some(served) = served {
+        served.stop().await;
+    }
+    result
+}
+
+async fn run_until_owner_closes(
+    config: Config,
+    served: &mut Option<tailscale::server::Served>,
+) -> Result<()> {
     if env::var("T3CODE_TAURI_OWNER_PIPE").as_deref() != Ok("1") {
-        return run(config).await;
+        return run(config, served).await;
     }
     let (closed, owner_closed) = tokio::sync::oneshot::channel();
     std::thread::Builder::new().name("desktop-owner-pipe".into()).spawn(move || {
@@ -1625,7 +1766,7 @@ async fn run_with_owner(config: Config) -> Result<()> {
     tokio::select! {
         biased;
         _ = owner_closed => Ok(()),
-        result = run(config) => result,
+        result = run(config, served) => result,
     }
 }
 

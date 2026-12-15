@@ -4,7 +4,6 @@ use std::{
     io::Read,
     net::SocketAddrV4,
     path::Path,
-    process::Stdio,
     sync::{LazyLock, Mutex},
     time::{Duration, SystemTime},
 };
@@ -240,35 +239,12 @@ async fn edge_reachable() -> bool {
 }
 
 async fn exit_node_hint() -> Option<String> {
-    let mut command = tokio::process::Command::new(if cfg!(windows) {
-        "tailscale.exe"
-    } else {
-        "tailscale"
-    });
-    command
-        .args(["status", "--json"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    #[cfg(windows)]
-    command.creation_flags(0x08000000);
-    let output = tokio::time::timeout(Duration::from_secs(2), command.output())
+    let node = tokio::task::spawn_blocking(crate::serve::tailscale::exit_node)
         .await
         .ok()?
-        .ok()?;
-    let status: Value = serde_json::from_slice(&output.stdout).ok()?;
-    status["ExitNodeStatus"].as_object()?;
-    let name = status["Peer"]
-        .as_object()
-        .and_then(|peers| peers.values().find(|peer| peer["ExitNode"] == true))
-        .and_then(|peer| {
-            peer["DNSName"]
-                .as_str()
-                .and_then(|dns| dns.split('.').next())
-                .filter(|name| !name.is_empty())
-                .or_else(|| peer["HostName"].as_str().map(str::trim))
-        })
-        .filter(|name| !name.is_empty())
+        .ok()??;
+    let name = node
+        .name
         .map_or_else(String::new, |name| format!(" \"{name}\""));
     Some(format!(
         "Tailscale exit node{name} is on. Traffic to Cloudflare goes through it."

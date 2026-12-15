@@ -159,7 +159,7 @@ fn auth(status: &str, account: Option<&str>, host: Option<&str>, detail: Option<
 pub(in crate::serve) struct Output {
     pub(in crate::serve) ok: bool,
     pub(in crate::serve) code: Option<i32>,
-    out: String,
+    pub(in crate::serve) out: String,
     pub(in crate::serve) err: String,
 }
 fn drain(pipe: impl Read + Send + 'static, bytes: u64) -> mpsc::Receiver<String> {
@@ -216,6 +216,11 @@ fn run(spec: &Probe, args: &[&str], settings: &Value) -> io::Result<Output> {
     }
     let limit = Duration::from_secs(if spec.exe == "az" { 120 } else { 5 });
     capture(&mut cmd, limit, 8000)
+}
+
+/// PATH as the login shell has it, for tools a server started from a desktop would not find.
+pub(in crate::serve) fn host_path() -> std::ffi::OsString {
+    shell::environment().path
 }
 
 /// What `glab auth status` says about one host, both output streams together.

@@ -621,6 +621,91 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "N1: adapter must carry original run/native context through request persistence and response routing"]
+    fn continuing_child_approval_cannot_use_the_new_root_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        crate::migrations::startup::standalone(&dir.join("statev2.sqlite"), |_| Ok(())).unwrap();
+        let _workers = prepare(dir, None).unwrap();
+        let mut db = open(dir).unwrap();
+        let tx = db.transaction().unwrap();
+        let selected = json!({"instanceId":"codex","model":"gpt-5"});
+        let at = now();
+        projection::create_thread(
+            &tx,
+            "thread",
+            "project",
+            "Thread",
+            &selected,
+            "codex",
+            "approval-required",
+            "default",
+            "web",
+            None,
+            None,
+            None,
+            None,
+            &at,
+        )
+        .unwrap();
+        projection::create_run(
+            &tx, "thread", "original", "message", &selected, "codex", "running", false, None, &at,
+        )
+        .unwrap();
+        let original =
+            provider_turn::start(&tx, "original", Provider::Codex, "codex", "parent", &at).unwrap();
+        apply(
+            &tx,
+            "original",
+            &original,
+            &json!({"type":"spawn","thread":"child","item":"spawn:child","toolCall":"spawn"}),
+            &at,
+        )
+        .unwrap();
+        let params = json!({"itemId":"command","approvalOwnerThreadId":"child"});
+        provider_turn::request(
+            &tx, "thread", "original", &original, "control", "command", &params, &at,
+        )
+        .unwrap();
+        tx.execute("UPDATE orchestration_v2_projection_runs SET status='completed' WHERE run_id='original'", []).unwrap();
+        projection::create_run(
+            &tx,
+            "thread",
+            "current",
+            "next-message",
+            &selected,
+            "codex",
+            "running",
+            false,
+            None,
+            &at,
+        )
+        .unwrap();
+        let current =
+            provider_turn::start(&tx, "current", Provider::Codex, "codex", "parent", &at).unwrap();
+        // The adapter currently supplies only the child ID; the worker supplies its current run.
+        let result = provider_turn::request(
+            &tx,
+            "thread",
+            "current",
+            &current,
+            "continuing",
+            "command",
+            &params,
+            &at,
+        );
+        assert!(
+            result.is_ok(),
+            "continuing child needs its original persistence context: {result:?}"
+        );
+        let run: String = tx.query_row(
+            "SELECT run_id FROM orchestration_v2_projection_nodes WHERE node_id='node:runtime-request:continuing'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(run, "original");
+    }
+
+    #[test]
     fn a_native_subagent_gets_a_task_a_child_thread_and_its_model() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();

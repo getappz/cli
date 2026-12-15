@@ -277,7 +277,12 @@ fn quiet_git(cwd: &Path, args: &[&str]) -> Command {
     ] {
         command.env(key, value);
     }
-    for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"] {
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+    ] {
         command.env_remove(key);
     }
     command
@@ -316,7 +321,11 @@ fn fetch_remote(cwd: &Path, remote: &str) -> bool {
     let Ok(mut child) = command.spawn() else {
         return false;
     };
-    let deadline = Instant::now() + TIMEOUT;
+    wait_for_fetch(&mut child, TIMEOUT)
+}
+
+fn wait_for_fetch(child: &mut std::process::Child, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return status.success(),
@@ -334,6 +343,24 @@ fn fetch_remote(cwd: &Path, remote: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn fetch_timeout_kills_and_reaps_the_child() {
+        let root = tempfile::tempdir().unwrap();
+        let mut child = quiet_git(root.path(), &["hash-object", "--stdin"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        let fetched = wait_for_fetch(&mut child, Duration::ZERO);
+        let status = child.try_wait().unwrap();
+        if status.is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert!(!fetched);
+        assert!(status.is_some(), "timed-out fetch child must be reaped");
+    }
 
     #[test]
     fn the_interval_follows_the_setting_then_the_profile() {

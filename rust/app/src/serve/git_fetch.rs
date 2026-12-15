@@ -9,7 +9,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, LazyLock, Mutex, mpsc},
+    sync::{Arc, LazyLock, Mutex, Weak, mpsc},
     time::{Duration, Instant},
 };
 
@@ -26,6 +26,7 @@ const REFRESH_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct Repository {
+    demand: Weak<()>,
     next: Option<Instant>,
     running: bool,
     /// Held while fetching, so the poll and an explicit refresh share one fetch.
@@ -53,6 +54,16 @@ fn repositories() -> std::sync::MutexGuard<'static, HashMap<PathBuf, Repository>
         .unwrap_or_else(|error| error.into_inner())
 }
 
+pub(super) fn retain(common: &Path) -> Arc<()> {
+    let mut repositories = repositories();
+    let repository = repositories.entry(common.to_owned()).or_default();
+    repository.demand.upgrade().unwrap_or_else(|| {
+        let demand = Arc::new(());
+        repository.demand = Arc::downgrade(&demand);
+        demand
+    })
+}
+
 /// How many times this server has seen the repository's refs move, and whether this read did.
 pub(super) fn revision(common: &Path, cwd: &Path) -> (u64, bool) {
     let digest = refs_digest(cwd);
@@ -78,14 +89,14 @@ pub(super) fn polls(common: &Path) -> u64 {
 /// Fetches the current branch's upstream when one is due, and pulls it if the project asks.
 /// Cheap enough for every socket tick.
 pub(super) fn tick(common: &Path, cwd: &Path, authority: &Arc<Authority>) {
-    let first = {
+    let (first, demand) = {
         let mut repositories = repositories();
         let repository = repositories.entry(common.to_owned()).or_default();
         if repository.running || repository.next.is_some_and(|next| next > Instant::now()) {
             return;
         }
         repository.running = true;
-        repository.next.is_none()
+        (repository.next.is_none(), repository.demand.clone())
     };
     let (common, cwd, authority) = (common.to_owned(), cwd.to_owned(), authority.clone());
     std::thread::spawn(move || {
@@ -106,7 +117,14 @@ pub(super) fn tick(common: &Path, cwd: &Path, authority: &Arc<Authority>) {
             repository.next = Some(Instant::now() + interval.max(MIN_INTERVAL));
             return;
         }
-        let failures = (!interval.is_zero()).then(|| fetch_if_stale(&common, &cwd));
+        let failures = (!interval.is_zero()).then(|| fetch_if_stale(&common, &cwd, Some(&demand)));
+        if demand.strong_count() == 0 {
+            let mut repositories = repositories();
+            let repository = repositories.entry(common).or_default();
+            repository.running = false;
+            repository.next = None;
+            return;
+        }
         if failures == Some(Some(0)) {
             auto_pull(&common, &cwd, &authority, &settings);
         }
@@ -138,7 +156,7 @@ pub(super) fn refresh(common: &Path, cwd: &Path, authority: &Arc<Authority>) {
     let (done, fetched) = mpsc::channel();
     let (held, folder) = (common.to_owned(), cwd.to_owned());
     std::thread::spawn(move || {
-        fetch_if_stale(&held, &folder);
+        fetch_if_stale(&held, &folder, None);
         let _ = done.send(());
     });
     let _ = fetched.recv_timeout(REFRESH_WAIT);
@@ -153,7 +171,7 @@ fn cooldown(failures: u32) -> Duration {
 
 /// Fetches the upstream's remote unless that was just done or is backing off. How many times it
 /// has now failed in a row, or `None` without a remote upstream.
-fn fetch_if_stale(common: &Path, cwd: &Path) -> Option<u32> {
+fn fetch_if_stale(common: &Path, cwd: &Path, demand: Option<&Weak<()>>) -> Option<u32> {
     let remote = upstream_remote(cwd)?;
     let fetching = repositories()
         .entry(common.to_owned())
@@ -165,7 +183,7 @@ fn fetch_if_stale(common: &Path, cwd: &Path) -> Option<u32> {
         Some(last) if last.until > Instant::now() => return Some(last.failures),
         last => last.map_or(0, |last| last.failures),
     };
-    let failures = if fetch_remote(cwd, &remote) {
+    let failures = if fetch_remote_with_demand(cwd, &remote, demand)? {
         0
     } else {
         before + 1
@@ -306,6 +324,13 @@ pub(super) fn fetch(cwd: &Path) -> Option<bool> {
 }
 
 fn fetch_remote(cwd: &Path, remote: &str) -> bool {
+    fetch_remote_with_demand(cwd, remote, None).unwrap_or(false)
+}
+
+fn fetch_remote_with_demand(cwd: &Path, remote: &str, demand: Option<&Weak<()>>) -> Option<bool> {
+    if demand.is_some_and(|demand| demand.strong_count() == 0) {
+        return None;
+    }
     // No FETCH_HEAD: it is written without a lock, and a user's own `git pull` reads it.
     let mut command = quiet_git(
         cwd,
@@ -319,21 +344,35 @@ fn fetch_remote(cwd: &Path, remote: &str) -> bool {
     );
     command.arg(remote);
     let Ok(mut child) = command.spawn() else {
-        return false;
+        return Some(false);
     };
-    wait_for_fetch(&mut child, TIMEOUT)
+    wait_for_fetch_with_demand(&mut child, TIMEOUT, demand)
 }
 
+#[cfg(test)]
 fn wait_for_fetch(child: &mut std::process::Child, timeout: Duration) -> bool {
+    wait_for_fetch_with_demand(child, timeout, None).unwrap_or(false)
+}
+
+fn wait_for_fetch_with_demand(
+    child: &mut std::process::Child,
+    timeout: Duration,
+    demand: Option<&Weak<()>>,
+) -> Option<bool> {
     let deadline = Instant::now() + timeout;
     loop {
+        if demand.is_some_and(|demand| demand.strong_count() == 0) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
         match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
+            Ok(Some(status)) => return Some(status.success()),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return false;
+                return Some(false);
             }
         }
     }
@@ -343,6 +382,42 @@ fn wait_for_fetch(child: &mut std::process::Child, timeout: Duration) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn final_fetch_demand_cancels_without_backoff_and_reaps_the_child() {
+        let root = tempfile::tempdir().unwrap();
+        let first = retain(root.path());
+        let peer = retain(root.path());
+        let demand = Arc::downgrade(&first);
+        drop(first);
+        assert_eq!(demand.strong_count(), 1, "a peer still needs the fetch");
+        drop(peer);
+        assert_eq!(demand.strong_count(), 0);
+        let restarted = retain(root.path());
+        assert_eq!(
+            demand.strong_count(),
+            0,
+            "new demand cannot revive an old fetch"
+        );
+        let mut child = quiet_git(root.path(), &["hash-object", "--stdin"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        let fetched = wait_for_fetch_with_demand(&mut child, TIMEOUT, Some(&demand));
+        let status = child.try_wait().unwrap();
+        if status.is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert_eq!(
+            fetched, None,
+            "cancellation must not become a failed fetch/backoff"
+        );
+        assert!(status.is_some(), "cancelled fetch child must be reaped");
+        drop(restarted);
+        repositories().remove(root.path());
+    }
 
     #[test]
     fn fetch_timeout_kills_and_reaps_the_child() {

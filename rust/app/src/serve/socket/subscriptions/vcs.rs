@@ -102,10 +102,11 @@ fn git_dir(cwd: &Path) -> Option<PathBuf> {
 /// Where the refs live, which linked worktrees share.
 fn common_dir(cwd: &Path) -> Option<PathBuf> {
     let git = git_dir(cwd)?;
-    Some(match std::fs::read_to_string(git.join("commondir")) {
+    std::fs::canonicalize(match std::fs::read_to_string(git.join("commondir")) {
         Ok(common) => git.join(common.trim()),
         Err(_) => git,
     })
+    .ok()
 }
 
 pub(in crate::serve) fn refresh_upstream(cwd: &str, authority: &Arc<auth::Authority>) {
@@ -170,6 +171,7 @@ pub(super) struct Watch {
     include_remote: Option<bool>,
     /// Held while a full status stream is open.
     _demand: Option<Demand>,
+    _fetch_demand: Option<Arc<()>>,
     /// The canonical `cwd`, to find other streams' demand by.
     folder: PathBuf,
     seen: Option<Stamp>,
@@ -196,6 +198,10 @@ impl Watch {
         let cwd = PathBuf::from(cwd);
         let folder = std::fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
         Some(Self {
+            _fetch_demand: (include_remote == Some(true))
+                .then(|| common_dir(&cwd))
+                .flatten()
+                .map(|common| crate::serve::git_fetch::retain(&common)),
             _demand: (include_remote == Some(true)).then(|| Demand::new(folder.clone())),
             folder,
             cwd,
@@ -355,6 +361,8 @@ mod tests {
     fn vcs_totals_demand_is_released_on_interrupt_and_connection_drop() {
         let directory = tempfile::tempdir().unwrap();
         let folder = std::fs::canonicalize(directory.path()).unwrap();
+        std::fs::create_dir(folder.join(".git")).unwrap();
+        let common = common_dir(&folder).unwrap();
         let input = json!({"tag":"subscribeVcsStatus","payload":{"cwd":folder}});
         let first = RpcId::Text("first".into());
         let second = RpcId::Text("second".into());
@@ -372,6 +380,11 @@ mod tests {
         }
         assert!(connection.start(&first, &input));
         assert!(peer.start(&second, &input));
+        let demand = {
+            let held = crate::serve::git_fetch::retain(&common);
+            Arc::downgrade(&held)
+        };
+        assert_eq!(demand.strong_count(), 2);
         assert_eq!(TOTALS.lock().unwrap().get(&folder), Some(&2));
 
         let exit = connection.interrupt(&first).unwrap();
@@ -379,16 +392,25 @@ mod tests {
         assert!(!connection.contains(&first));
         assert!(connection.interrupt(&first).is_none());
         assert_eq!(TOTALS.lock().unwrap().get(&folder), Some(&1));
+        assert_eq!(demand.strong_count(), 1);
         assert!(peer.interrupt(&second).is_some());
         assert!(!totals_wanted(&folder));
+        assert_eq!(demand.strong_count(), 0);
         assert!(lightweight.contains(&RpcId::Text("subscribeVcsBranch".into())));
         assert!(lightweight.contains(&RpcId::Text("subscribeVcsStatus".into())));
         drop(lightweight);
         assert!(!totals_wanted(&folder));
 
         assert!(connection.start(&first, &input));
+        let restarted = {
+            let held = crate::serve::git_fetch::retain(&common);
+            Arc::downgrade(&held)
+        };
+        assert_eq!(restarted.strong_count(), 1);
+        assert_eq!(demand.strong_count(), 0);
         assert!(totals_wanted(&folder));
         drop(connection);
+        assert_eq!(restarted.strong_count(), 0);
         assert!(!totals_wanted(&folder));
     }
 }

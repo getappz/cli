@@ -1095,7 +1095,11 @@ mod tests {
 
     #[tokio::test]
     async fn canceled_page_setup_disposes_context_with_browser_clone_alive() {
-        for canceled_method in ["Target.createTarget", "Target.attachToTarget"] {
+        for canceled_method in [
+            "Target.createTarget",
+            "Target.attachToTarget",
+            "Target.disposeBrowserContext",
+        ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let endpoint = format!("ws://{}", listener.local_addr().unwrap());
             let (started, ready) = oneshot::channel();
@@ -1107,14 +1111,32 @@ mod tests {
                 loop {
                     let frame = socket.next().await.unwrap().unwrap();
                     let wire: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
-                    if wire["method"] == canceled_method {
+                    if wire["method"] == canceled_method
+                        && canceled_method != "Target.disposeBrowserContext"
+                    {
                         started.take().unwrap().send(()).unwrap();
                         continue;
                     }
                     let result = match wire["method"].as_str().unwrap() {
                         "Target.createBrowserContext" => json!({"browserContextId":"private"}),
+                        "Target.createTarget"
+                            if canceled_method == "Target.disposeBrowserContext" =>
+                        {
+                            socket
+                                .send(Frame::Text(
+                                    json!({"id":wire["id"],"error":{"message":"setup refused"}})
+                                        .to_string()
+                                        .into(),
+                                ))
+                                .await
+                                .unwrap();
+                            continue;
+                        }
                         "Target.createTarget" => json!({"targetId":"page"}),
                         "Target.disposeBrowserContext" => {
+                            if canceled_method == "Target.disposeBrowserContext" {
+                                started.take().unwrap().send(()).unwrap();
+                            }
                             assert_eq!(wire["params"], json!({"browserContextId":"private"}));
                             assert!(wire.get("sessionId").is_none());
                             socket.send(Frame::Ping(vec![1].into())).await.unwrap();
@@ -1129,6 +1151,20 @@ mod tests {
                                 ))
                                 .await
                                 .unwrap();
+                            if canceled_method == "Target.disposeBrowserContext" {
+                                if let Some(Ok(Frame::Text(text))) = socket.next().await {
+                                    let command: Value = serde_json::from_str(&text).unwrap();
+                                    assert_eq!(command["method"], "Browser.getVersion");
+                                    socket
+                                        .send(Frame::Text(
+                                            json!({"id":command["id"],"result":{}})
+                                                .to_string()
+                                                .into(),
+                                        ))
+                                        .await
+                                        .unwrap();
+                                }
+                            }
                             return;
                         }
                         method => panic!("unexpected command {method}"),
@@ -1144,7 +1180,7 @@ mod tests {
             let (socket, _) = connect_async(endpoint).await.unwrap();
             let (released, mut release) = oneshot::channel();
             let mut client = Client::connected(socket, ChildLifetime(Some(released)));
-            let clone = client.clone();
+            let mut clone = client.clone();
             let setup = tokio::spawn(async move {
                 client.open_isolated_page().await.unwrap();
             });
@@ -1156,6 +1192,15 @@ mod tests {
                 Err(oneshot::error::TryRecvError::Empty)
             ));
             acknowledge.send(()).unwrap();
+            if canceled_method == "Target.disposeBrowserContext" {
+                assert!(
+                    clone
+                        .command("Browser.getVersion", json!({}))
+                        .await
+                        .is_err(),
+                    "canceled cleanup kept the browser usable"
+                );
+            }
             tokio::time::timeout(BUDGET, peer).await.unwrap().unwrap();
             release.await.unwrap();
             drop(clone);

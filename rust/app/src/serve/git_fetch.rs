@@ -99,51 +99,54 @@ pub(super) fn tick(common: &Path, cwd: &Path, authority: &Arc<Authority>) {
         (repository.next.is_none(), repository.demand.clone())
     };
     let (common, cwd, authority) = (common.to_owned(), cwd.to_owned(), authority.clone());
-    std::thread::spawn(move || {
-        let settings = super::limit_sources::settings(authority.dir());
-        let interval = interval(&settings);
-        // Like Node, the first read always runs; later ones only while a client is looking.
-        // Node also pauses on host power, which this server does not read.
-        let (performance, pause_low_power) = client_rules(&settings);
-        let folder = cwd.to_string_lossy();
-        if !first
-            && !authority
-                .activity
-                .watches_status(&folder, performance, pause_low_power)
-        {
-            let mut repositories = repositories();
-            let repository = repositories.entry(common).or_default();
-            repository.running = false;
-            repository.next = Some(Instant::now() + interval.max(MIN_INTERVAL));
-            return;
-        }
-        let failures = (!interval.is_zero()).then(|| fetch_if_stale(&common, &cwd, Some(&demand)));
-        if demand.strong_count() == 0 {
-            let mut repositories = repositories();
-            let repository = repositories.entry(common).or_default();
-            repository.running = false;
-            repository.next = None;
-            return;
-        }
-        if failures == Some(Some(0)) {
-            auto_pull(&common, &cwd, &authority, &settings);
-        }
+    std::thread::spawn(move || poll(&common, &cwd, &authority, first, &demand));
+}
+
+fn poll(common: &Path, cwd: &Path, authority: &Authority, first: bool, demand: &Weak<()>) {
+    let settings = super::limit_sources::settings(authority.dir());
+    let interval = interval(&settings);
+    // Like Node, the first read always runs; later ones only while a client is looking.
+    // Node also pauses on host power, which this server does not read.
+    let (performance, pause_low_power) = client_rules(&settings);
+    let folder = cwd.to_string_lossy();
+    if !first
+        && !authority
+            .activity
+            .watches_status(&folder, performance, pause_low_power)
+    {
         let mut repositories = repositories();
-        let repository = repositories.entry(common).or_default();
+        let repository = repositories.entry(common.to_owned()).or_default();
         repository.running = false;
-        let failures = failures.flatten().unwrap_or(0);
-        let wait = if failures > 0 {
-            cooldown(failures)
-        } else if interval.is_zero() {
-            DEFAULT_INTERVAL
-        } else {
-            interval.max(MIN_INTERVAL)
-        };
-        repository.next = Some(Instant::now() + wait);
-        if !interval.is_zero() {
-            repository.polls += 1;
-        }
-    });
+        repository.next =
+            (demand.strong_count() > 0).then(|| Instant::now() + interval.max(MIN_INTERVAL));
+        return;
+    }
+    let failures = (!interval.is_zero()).then(|| fetch_if_stale(common, cwd, Some(demand)));
+    if demand.strong_count() == 0 {
+        let mut repositories = repositories();
+        let repository = repositories.entry(common.to_owned()).or_default();
+        repository.running = false;
+        repository.next = None;
+        return;
+    }
+    if failures == Some(Some(0)) {
+        auto_pull(common, cwd, authority, &settings);
+    }
+    let mut repositories = repositories();
+    let repository = repositories.entry(common.to_owned()).or_default();
+    repository.running = false;
+    let failures = failures.flatten().unwrap_or(0);
+    let wait = if failures > 0 {
+        cooldown(failures)
+    } else if interval.is_zero() {
+        DEFAULT_INTERVAL
+    } else {
+        interval.max(MIN_INTERVAL)
+    };
+    repository.next = Some(Instant::now() + wait);
+    if !interval.is_zero() {
+        repository.polls += 1;
+    }
 }
 
 /// What an explicit status refresh does first: fetches the upstream, then pulls if the project
@@ -385,6 +388,45 @@ fn wait_for_fetch_with_demand(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn paused_poll_releases_its_schedule_when_demand_ends() {
+        let root = tempfile::tempdir().unwrap();
+        let common = root.path().join("repository");
+        let state = root.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let authority = Authority::new(&state, String::new(), "http://localhost".into()).unwrap();
+        let held = retain(&common);
+        let demand = Arc::downgrade(&held);
+        repositories().get_mut(&common).unwrap().running = true;
+        poll(&common, &common, &authority, false, &demand);
+        {
+            let repositories = repositories();
+            let repository = repositories.get(&common).unwrap();
+            assert!(!repository.running);
+            assert!(
+                repository.next.is_some(),
+                "active paused demand keeps its schedule"
+            );
+            assert_eq!(repository.polls, 0);
+        }
+        drop(held);
+        let restarted = retain(&common);
+        repositories().get_mut(&common).unwrap().running = true;
+        poll(&common, &common, &authority, false, &demand);
+        {
+            let repositories = repositories();
+            let repository = repositories.get(&common).unwrap();
+            assert!(!repository.running);
+            assert!(
+                repository.next.is_none(),
+                "released poll must not delay new demand"
+            );
+            assert_eq!(repository.polls, 0);
+        }
+        drop(restarted);
+        repositories().remove(&common);
+    }
 
     #[test]
     fn released_fetch_demand_does_not_reuse_a_cached_result() {

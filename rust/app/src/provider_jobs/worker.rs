@@ -216,6 +216,26 @@ pub(crate) fn prepare(
                     if Instant::now() >= check_rebases_at {
                         let _ = check_rebases(&dir);
                         codex.prune();
+                        if let Err(error) = codex.poll_metadata(|tid, ordinal, event| {
+                            let provider_run::Event::Subagent(change) = event else { return Ok(()) };
+                            let (tid, change) = (tid.to_owned(), change.clone());
+                            SqliteWriter::for_dir(&dir).and_then(|writer| writer.write(move |tx| {
+                                let run: Option<(String, String, String, String)> = tx.query_row(
+                                    "SELECT r.run_id,r.status,r.provider_thread_id,a.provider_turn_id
+                                     FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_run_attempts a
+                                     ON a.attempt_id=json_extract(r.payload_json,'$.activeAttemptId')
+                                     WHERE r.thread_id=?1 AND r.ordinal=?2",
+                                    params![tid, ordinal], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).optional()?;
+                                if let Some((rid, status, thread, turn)) = run {
+                                    if status != "completed" { return Err("Idle Codex run is not completed".into()); }
+                                    let native = provider_turn::Native { thread, turn, driver: "codex" };
+                                    native_subagent::apply(tx, &rid, &native, &change, &now())?;
+                                }
+                                Ok(())
+                            })).map_err(|error| error.to_string())
+                        }) {
+                            eprintln!("Could not publish idle Codex metadata: {error}");
+                        }
                         compactions.dispatch_due(&dir);
                         if let Err(error) = super::delegation::sweep_changed(&dir, &mut swept_tasks) {
                             eprintln!("Could not settle delegated tasks: {error}");

@@ -46,6 +46,11 @@ Enable automatic cleanup in **Settings → Worktrees → Cleanup** (off by defau
 - **Manual run**: Click **Delete now** to run rules immediately and inspect what was removed, kept, or orphaned (untracked folders are listed but never auto-deleted).
 - **Captures and logs**: Browser captures and rotated logs have separate machine-wide retention periods.
 
+In the standalone Rust CLI, run `t3 clean --checkup <directory>` on the machine
+that holds the files. It lists common build and dependency directories, idle
+agent-marked projects outside Git, and files of at least 100 MiB. Add `--json`
+for scripts. The checkup only reads the selected directory.
+
 ## Keep the default branch current
 
 Enable **Settings → Source control & issues → Automatically pull** to fast-forward clean default-branch checkouts from their configured upstream. Skips checkouts with local changes, untracked files, local commits, other branches, or no upstream.

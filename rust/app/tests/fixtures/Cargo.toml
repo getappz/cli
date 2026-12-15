@@ -8,6 +8,10 @@ publish = false
 serde_json = "1"
 
 [[bin]]
+name = "codex_lookup"
+path = "codex_lookup.rs"
+
+[[bin]]
 name = "provider"
 path = "provider.rs"
 

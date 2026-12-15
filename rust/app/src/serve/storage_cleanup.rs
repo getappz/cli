@@ -55,25 +55,59 @@ fn cleanup_settings(dir: &Path) -> Value {
     ])
 }
 
-/// Sweeps at start, hourly, and when a cleanup rule changes, as Node does.
+/// Reads committed events in sequence so a delete from another process still wakes cleanup.
+fn sweep_events(db: &rusqlite::Connection, after: Option<i64>) -> rusqlite::Result<(i64, bool)> {
+    match after {
+        None => db.query_row(
+            "SELECT COALESCE(MAX(sequence),0) FROM orchestration_events
+             WHERE application_event_version=2",
+            [],
+            |row| Ok((row.get(0)?, false)),
+        ),
+        Some(after) => db.query_row(
+            "SELECT COALESCE(MAX(e.sequence),?1), COALESCE(MAX(CASE
+                 WHEN e.aggregate_kind <> 'thread' THEN 0
+                 WHEN e.event_type='thread.deleted' THEN 1
+                 WHEN e.event_type IN ('run.updated','provider-session.updated')
+                   AND json_extract(e.payload_json,'$.status') IN
+                       ('stopped','error','completed','failed','cancelled','interrupted')
+                   AND EXISTS (SELECT 1 FROM orchestration_v2_projection_threads t
+                               WHERE t.thread_id=e.stream_id AND t.deleted_at IS NOT NULL)
+                 THEN 1 ELSE 0 END),0)
+             FROM orchestration_events e WHERE e.application_event_version=2 AND e.sequence>?1",
+            [after],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ),
+    }
+}
+
 pub(super) async fn run(dir: PathBuf, authority: Option<Arc<Authority>>) {
     let Some(authority) = authority else {
         return;
     };
     let mut swept: Option<(Instant, Value)> = None;
+    let mut sequence = None;
     loop {
-        let rules = cleanup_settings(&dir);
-        if swept
-            .as_ref()
-            .is_none_or(|(at, before)| *before != rules || at.elapsed().as_secs() >= 3600)
-        {
-            swept = Some((Instant::now(), rules));
-            let (dir, authority) = (dir.clone(), authority.clone());
-            let _ = tokio::task::spawn_blocking(move || {
-                sweep(&dir, "automatic", &authority.terminals)
-            })
-            .await;
-        }
+        let (dir, authority) = (dir.clone(), authority.clone());
+        let next = tokio::task::spawn_blocking(move || {
+            let rules = cleanup_settings(&dir);
+            let events = super::shell::open(&dir).and_then(|db| Ok(sweep_events(&db, sequence)?));
+            let due = swept
+                .as_ref()
+                .is_none_or(|(at, before)| *before != rules || at.elapsed().as_secs() >= 3600);
+            let swept = if due || events.as_ref().is_ok_and(|(_, relevant)| *relevant) {
+                sweep(&dir, "automatic", &authority.terminals);
+                Some((Instant::now(), rules))
+            } else {
+                swept
+            };
+            (
+                swept,
+                events.ok().map(|(sequence, _)| sequence).or(sequence),
+            )
+        })
+        .await;
+        (swept, sequence) = next.unwrap_or_default();
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
 }
@@ -316,6 +350,37 @@ mod tests {
     use sha2::Digest;
 
     const SENTINEL_AGE: Duration = Duration::from_secs(30 * 86_400);
+
+    #[test]
+    fn only_relevant_new_events_wake_cleanup() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE orchestration_events(sequence INTEGER PRIMARY KEY, application_event_version,
+                aggregate_kind, event_type, stream_id, payload_json);
+             CREATE TABLE orchestration_v2_projection_threads(thread_id, deleted_at);
+             INSERT INTO orchestration_v2_projection_threads VALUES ('gone','gone'),('live',NULL);
+             INSERT INTO orchestration_events VALUES (1,2,'thread','thread.deleted','gone','{}');",
+        )
+        .unwrap();
+        assert_eq!(sweep_events(&db, None).unwrap(), (1, false));
+        db.execute_batch(
+            r#"INSERT INTO orchestration_events VALUES
+                (2,2,'thread','run.updated','live','{"status":"completed"}'),
+                (3,1,'thread','thread.deleted','legacy','{}'),
+                (4,2,'thread','thread.deleted','gone','{}'),
+                (5,2,'thread','run.updated','gone','{"status":"cancelled"}');"#,
+        )
+        .unwrap();
+        assert_eq!(sweep_events(&db, Some(1)).unwrap(), (5, true));
+        assert_eq!(sweep_events(&db, Some(4)).unwrap(), (5, true));
+        assert_eq!(sweep_events(&db, Some(5)).unwrap(), (5, false));
+        db.execute_batch(
+            r#"INSERT INTO orchestration_events VALUES
+                (6,2,'thread','run.updated','live','{"status":"completed"}');"#,
+        )
+        .unwrap();
+        assert_eq!(sweep_events(&db, Some(5)).unwrap(), (6, false));
+    }
 
     fn file(root: &Path, name: &str, old: bool) -> PathBuf {
         let path = root.join(name);

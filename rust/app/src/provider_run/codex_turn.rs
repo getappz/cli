@@ -527,8 +527,7 @@ fn run_on(
                 continue;
             }
             let child_owner = subagents.approval_owner(params, request.is_some_and(|(_, protocol)| protocol == "legacy"));
-            // A child's turn can precede its spawn metadata. Wait for ancestry before
-            // projecting its request; the buffered native thread alone is not an owner.
+            // Requests can precede turn or spawn registration; wait for active ownership.
             if request.is_some() && child_owner.is_none() && !replayed && cancel_deadline.is_none()
                 && subagents.awaiting_registration(params, request.is_some_and(|(_, protocol)| protocol == "legacy"))
             {

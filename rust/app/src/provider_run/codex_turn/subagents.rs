@@ -161,9 +161,36 @@ mod tests {
         assert_eq!(requests.take(now, |frame| agents.approval_owner(&frame["params"], false).is_some()), Some(frame));
         assert!(!agents.awaiting_registration(&params, false));
         agents.next_turn();
-        assert!(!agents.awaiting_registration(&params, false));
+        assert!(agents.awaiting_registration(&params, false));
+        assert!(agents.approval_owner(&params, false).is_none());
     }
 
+    #[test]
+    fn known_child_approval_waits_for_its_turn_started() {
+        let mut agents = Subagents::default();
+        agents.children.extend(["child".into(), "nested".into()]);
+        agents.parents.insert("nested".into(), "child".into());
+        let frame = json!({"id":"wire-early","method":"item/fileChange/requestApproval",
+            "params":{"threadId":"nested","turnId":"next","itemId":"file"}});
+        let params = &frame["params"];
+        assert!(agents.awaiting_registration(params, false));
+        assert!(agents.approval_owner(params, false).is_none());
+        assert!(!agents.awaiting_registration(&json!({"threadId":"unknown","turnId":"next"}), false));
+        assert!(!agents.awaiting_registration(&json!({"threadId":"nested","turnId":""}), false));
+        assert!(!agents.awaiting_registration(&json!({"conversationId":"nested"}), true));
+        let now = Instant::now();
+        let mut requests = super::super::early_requests::EarlyRequests::default();
+        requests.insert(frame.clone(), now);
+        assert!(requests.take(now, |frame| agents.approval_owner(&frame["params"], false).is_some()).is_none());
+        agents.notification("turn/started", &json!({"threadId":"nested","turn":{"id":"next"}}), &mut |_| Ok(())).unwrap();
+        assert_eq!(agents.approval_owner(params, false).as_deref(), Some("child"));
+        assert_eq!(requests.take(now, |frame| agents.approval_owner(&frame["params"], false).is_some()), Some(frame.clone()));
+        assert!(!agents.awaiting_registration(&json!({"threadId":"nested","turnId":"stale"}), false));
+        agents.next_turn();
+        requests.insert(frame.clone(), now);
+        assert_eq!(requests.take(now + Duration::from_secs(5), |_| false), Some(frame));
+        assert!(requests.is_empty());
+    }
     #[test]
     fn approvals_require_the_active_child_turn_and_use_the_outermost_owner() {
         let mut agents = Subagents::default();
@@ -560,7 +587,11 @@ fn owners(parents: &HashMap<String, String>, thread: &str) -> Vec<String> {
 impl Subagents {
     pub(super) fn awaiting_registration(&self, params: &Value, legacy: bool) -> bool {
         let Some(thread) = params[if legacy { "conversationId" } else { "threadId" }].as_str() else { return false };
-        !self.children.contains(thread) && self.pending.get(thread).is_some_and(|frames| {
+        if self.children.contains(thread) {
+            return !legacy && !self.active_turns.contains_key(thread)
+                && params["turnId"].as_str().is_some_and(|id| !id.is_empty());
+        }
+        self.pending.get(thread).is_some_and(|frames| {
             frames.iter().any(|(method, started)| method == "turn/started" && started["turn"]["id"].as_str().is_some_and(|id| !id.is_empty())
                 && (legacy || started["turn"]["id"] == params["turnId"]))
         })

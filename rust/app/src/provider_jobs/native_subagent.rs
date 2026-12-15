@@ -623,6 +623,16 @@ mod tests {
     #[test]
     #[ignore = "N1: adapter must carry original run/native context through request persistence and response routing"]
     fn continuing_child_approval_cannot_use_the_new_root_run() {
+        continuing_child_approval(false);
+    }
+
+    #[test]
+    #[ignore = "N1: response routing must retain the original owner while a new root worker is active"]
+    fn continuing_child_response_reaches_the_new_root_worker() {
+        continuing_child_approval(true);
+    }
+
+    fn continuing_child_approval(response_only: bool) {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         crate::migrations::startup::standalone(&dir.join("statev2.sqlite"), |_| Ok(())).unwrap();
@@ -683,6 +693,31 @@ mod tests {
         .unwrap();
         let current =
             provider_turn::start(&tx, "current", Provider::Codex, "codex", "parent", &at).unwrap();
+        if response_only {
+            // Bypass the known persistence gap to expose the independent response-routing gap.
+            provider_turn::request(
+                &tx,
+                "thread",
+                "original",
+                &original,
+                "continuing",
+                "command",
+                &params,
+                &at,
+            )
+            .unwrap();
+            tx.execute("UPDATE orchestration_v2_projection_runtime_requests SET status='resolved',payload_json=json_set(payload_json,'$.decision','accept') WHERE runtime_request_id='continuing'", []).unwrap();
+            let answer = interactive::poll(&tx, "original", "continuing")
+                .unwrap()
+                .unwrap();
+            assert_eq!(answer["decision"], "accept");
+            assert_eq!(
+                interactive::poll(&tx, "current", "continuing").unwrap(),
+                Some(answer),
+                "the current worker must receive the continuing child's original-run response"
+            );
+            return;
+        }
         // The adapter currently supplies only the child ID; the worker supplies its current run.
         let result = provider_turn::request(
             &tx,

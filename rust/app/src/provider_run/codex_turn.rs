@@ -53,6 +53,9 @@ impl Idle {
         while Instant::now() < deadline && active() && self.server.running() {
             match self.server.receive() {
                 Ok(Some(frame)) => {
+                    if self.subagents.idle_notification(&frame).is_err() {
+                        return false;
+                    }
                     if frame["id"] == self.unsubscribe && frame["method"].is_null() {
                         match frame["result"]["status"].as_str() {
                             Some("notLoaded") => return true,

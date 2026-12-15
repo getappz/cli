@@ -16,6 +16,7 @@ pub(super) struct Subagents {
     /// Pending model lookups: request id to child, and whether it is the `thread/resume` retry.
     lookups: HashMap<u64, (String, bool, Instant)>,
     selections: HashMap<String, Value>,
+    idle_metadata: HashSet<String>,
     // Pending frames belong to the current parent turn, including unregistered threads.
     pending: HashMap<String, Vec<(String, Value)>>,
 }
@@ -23,6 +24,38 @@ pub(super) struct Subagents {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_metadata_survives_reopen_without_carrying_activity() {
+        let mut agents = Subagents::default();
+        agents.children.insert("child".into());
+        agents.selections.insert("child".into(), json!({"type":"model","thread":"child","model":"old","effort":"low","tier":"fast"}));
+        for frame in [
+            json!({"method":"thread/settings/updated","params":{"threadId":"child","threadSettings":{"model":"idle","effort":null}}}),
+            json!({"method":"model/rerouted","params":{"threadId":"child","toModel":"latest"}}),
+            json!({"method":"model/rerouted","params":{"threadId":"unrelated","toModel":"foreign"}}),
+            json!({"method":"turn/started","params":{"threadId":"child","turn":{"id":"old"}}}),
+            json!({"method":"item/agentMessage/delta","params":{"threadId":"child","delta":"stale"}}),
+        ] {
+            agents.idle_notification(&frame).unwrap();
+        }
+        agents.next_turn();
+        assert_eq!(agents.selections["child"]["model"], "latest");
+        assert_eq!(agents.selections["child"]["effort"], Value::Null);
+        assert_eq!(agents.selections["child"]["tier"], "fast");
+        assert!(!agents.selections.contains_key("unrelated"));
+        assert!(agents.pending.is_empty());
+        assert!(agents.idle());
+        assert!(agents.approval_owner(&json!({"threadId":"child","turnId":"old"}), false).is_none());
+        let mut events = Vec::new();
+        agents.notification("turn/started", &json!({"threadId":"child","turn":{"id":"new"}}), &mut |event| {
+            if let Event::Subagent(value) = event { events.push(value.clone()); }
+            Ok(())
+        }).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["type"], "turn");
+        assert_eq!(events[1], agents.selections["child"]);
+    }
 
     #[test]
     fn preregistration_approval_waits_only_for_an_observed_native_turn() {
@@ -478,6 +511,20 @@ impl Subagents {
         self.pending.clear();
     }
 
+    pub(super) fn idle_notification(&mut self, frame: &Value) -> Result<(), String> {
+        let Some(method) = frame["method"].as_str() else { return Ok(()) };
+        let params = &frame["params"];
+        if !matches!(method, "thread/settings/updated" | "model/rerouted")
+            || !params["threadId"].as_str().is_some_and(|thread| self.children.contains(thread))
+        {
+            return Ok(());
+        }
+        // Idle frames have no new run owner. Retain metadata without replaying old activity.
+        self.notification(method, params, &mut |_| Ok(()))?;
+        self.idle_metadata.insert(params["threadId"].as_str().unwrap().to_owned());
+        Ok(())
+    }
+
     pub(super) fn idle(&mut self) -> bool {
         self.lookups.retain(|_, (_, _, deadline)| Instant::now() < *deadline);
         self.lookups.is_empty() && self.working.is_disjoint(&self.children)
@@ -752,6 +799,11 @@ impl Subagents {
                 self.working.insert(thread.to_owned());
                 if known {
                     event(json!({"type":"turn","thread":thread}), emit)?;
+                    if self.idle_metadata.remove(thread)
+                        && let Some(selection) = self.selections.get(thread)
+                    {
+                        event(selection.clone(), emit)?;
+                    }
                 }
             }
             "turn/completed" => {

@@ -67,12 +67,12 @@ pub(crate) struct Client {
 
 struct BrowserOwner {
     commands: mpsc::Sender<Request>,
-    actor: tokio::task::AbortHandle,
+    shutdown: watch::Sender<bool>,
 }
 
 impl Drop for BrowserOwner {
     fn drop(&mut self) {
-        self.actor.abort();
+        let _ = self.shutdown.send(true);
     }
 }
 
@@ -105,7 +105,8 @@ impl Client {
         let (commands, mut requests) = mpsc::channel::<Request>(8);
         let (dialog, _) = watch::channel((0, Value::Null));
         let state = dialog.clone();
-        let actor = tokio::spawn(async move {
+        let (shutdown, mut closing) = watch::channel(false);
+        tokio::spawn(async move {
             let _child = child;
             let mut sequence = 0u64;
             let mut target_session = None;
@@ -114,6 +115,8 @@ impl Client {
             let mut pending = HashMap::<u64, Request>::new();
             loop {
                 tokio::select! {
+                    biased;
+                    _ = closing.changed() => break,
                     request = requests.recv() => {
                         let Some(request) = request else { break };
                         pending.retain(|_, request| !request.reply.is_closed());
@@ -160,6 +163,9 @@ impl Client {
                                 };
                                 if request.method == "Page.getFrameTree" && wire.get("error").is_none() {
                                     main_frame = wire["result"]["frameTree"]["frame"]["id"].as_str().map(str::to_owned);
+                                }
+                                if request.method == "Target.disposeBrowserContext" && wire.get("error").is_none() {
+                                    isolated_context = None;
                                 }
                                 if request.method == "Target.createBrowserContext" && wire.get("error").is_none() {
                                     isolated_context = wire["result"]["browserContextId"].as_str().map(str::to_owned);
@@ -256,12 +262,19 @@ impl Client {
                     }
                 }
             }
+            if let Some(context) = isolated_context.take() {
+                sequence += 1;
+                let dispose = json!({"id":sequence,"method":"Target.disposeBrowserContext",
+                    "params":{"browserContextId":context}});
+                let _ = tokio::time::timeout(
+                    BUDGET,
+                    socket.send(Frame::Text(dispose.to_string().into())),
+                )
+                .await;
+            }
         });
         Self {
-            browser: std::sync::Arc::new(BrowserOwner {
-                commands,
-                actor: actor.abort_handle(),
-            }),
+            browser: std::sync::Arc::new(BrowserOwner { commands, shutdown }),
             page: None,
             dialog,
             resume_on_dialog: false,
@@ -421,7 +434,7 @@ impl Client {
     }
 
     pub(crate) fn close(&self) {
-        self.browser.actor.abort();
+        let _ = self.browser.shutdown.send(true);
     }
 
     pub(crate) fn dialog(&self) -> (u64, Value) {
@@ -535,6 +548,52 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn closing_client_disposes_context_before_disconnect() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        let peer = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut disposals = 0;
+            while let Some(Ok(Frame::Text(text))) = socket.next().await {
+                let wire: Value = serde_json::from_str(&text).unwrap();
+                let result = match wire["method"].as_str().unwrap() {
+                    "Target.createBrowserContext" => json!({"browserContextId":"private"}),
+                    "Target.createTarget" => json!({"targetId":"page"}),
+                    "Target.attachToTarget" => json!({"sessionId":"attached"}),
+                    "Page.getFrameTree" => json!({"frameTree":{"frame":{"id":"main"}}}),
+                    "Target.disposeBrowserContext" => {
+                        assert!(wire.get("sessionId").is_none());
+                        assert_eq!(wire["params"], json!({"browserContextId":"private"}));
+                        disposals += 1;
+                        continue;
+                    }
+                    method => panic!("unexpected command {method}"),
+                };
+                socket
+                    .send(Frame::Text(
+                        json!({"id":wire["id"],"result":result}).to_string().into(),
+                    ))
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(disposals, 1, "shutdown left its isolated context alive");
+        });
+        let mut client = Client::test_connection(endpoint).await.unwrap();
+        client.open_isolated_page().await.unwrap();
+        client
+            .command("Page.getFrameTree", json!({}))
+            .await
+            .unwrap();
+        let clone = client.clone();
+        client.close();
+        clone.close();
+        drop(client);
+        drop(clone);
+        tokio::time::timeout(BUDGET, peer).await.unwrap().unwrap();
+    }
 
     #[tokio::test]
     async fn detached_page_disposes_only_its_context_once() {

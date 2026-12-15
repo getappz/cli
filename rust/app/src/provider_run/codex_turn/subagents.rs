@@ -223,6 +223,40 @@ mod tests {
     }
 
     #[test]
+    fn nested_activity_registers_and_replays_descendants_under_their_owner() {
+        let mut agents = Subagents::default();
+        agents.children.insert("child".into());
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.arg("--help");
+        let mut server = AppServer::spawn(command).unwrap();
+        let mut events = Vec::new();
+        for (method, params) in [
+            ("item/agentMessage/delta", json!({"threadId":"grandchild","itemId":"reply","delta":"early"})),
+            ("item/started", json!({"threadId":"child","item":{"id":"nested","type":"subAgentActivity","kind":"started","agentThreadId":"grandchild","agentPath":"worker"}})),
+            ("item/completed", json!({"threadId":"child","item":{"id":"nested","type":"subAgentActivity","kind":"started","agentThreadId":"grandchild"}})),
+            ("item/completed", json!({"threadId":"grandchild","item":{"id":"deep","type":"collabAgentToolCall","tool":"spawnAgent","receiverThreadIds":["deep"],"model":"test"}})),
+            ("item/agentMessage/delta", json!({"threadId":"deep","itemId":"reply","delta":"deep reply"})),
+            ("turn/completed", json!({"threadId":"grandchild","turn":{"status":"completed"}})),
+        ] {
+            agents.route(&mut server, method, &params, &mut |event| {
+                if let Event::Subagent(value) = event { events.push(value.clone()); }
+                Ok(())
+            }).unwrap();
+        }
+        assert_eq!(events.len(), 5);
+        assert_eq!(events[0]["type"], "spawn");
+        assert_eq!(events[0]["owners"], json!(["child"]));
+        assert_eq!(events[1]["text"], "early");
+        assert_eq!(events[1]["owners"], json!(["child"]));
+        assert_eq!(events[2]["owners"], json!(["child", "grandchild"]));
+        assert_eq!(events[3]["text"], "deep reply");
+        assert_eq!(events[3]["owners"], json!(["child", "grandchild"]));
+        assert_eq!(events[4]["status"], "completed");
+        agents.next_turn();
+        assert_eq!(agents.parents["deep"], "grandchild");
+    }
+
+    #[test]
     fn resumed_session_routes_known_children_without_replaying_old_frames() {
         let mut agents = Subagents::default();
         agents.children.insert("child".into());

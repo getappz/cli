@@ -24,6 +24,17 @@ pub(super) struct Subagents {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod compiler {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/compiler.rs"));
+    }
+
+    fn lookup_server() -> (tempfile::TempDir, AppServer) {
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join(format!("codex_lookup{}", std::env::consts::EXE_SUFFIX));
+        compiler::copy_fixture("codex_lookup", &executable);
+        let server = AppServer::spawn(std::process::Command::new(executable)).unwrap();
+        (dir, server)
+    }
 
     #[test]
     fn idle_metadata_survives_reopen_without_carrying_activity() {
@@ -164,9 +175,7 @@ mod tests {
     fn nested_activity_registers_and_replays_descendants_under_their_owner() {
         let mut agents = Subagents::default();
         agents.children.insert("child".into());
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        command.arg("--help");
-        let mut server = AppServer::spawn(command).unwrap();
+        let (_fixture, mut server) = lookup_server();
         let mut events = Vec::new();
         for (method, params) in [
             ("item/agentMessage/delta", json!({"threadId":"grandchild","itemId":"reply","delta":"early"})),
@@ -190,6 +199,7 @@ mod tests {
         assert_eq!(events[3]["text"], "deep reply");
         assert_eq!(events[3]["owners"], json!(["child", "grandchild"]));
         assert_eq!(events[4]["status"], "completed");
+        server.finish_lookup_fixture();
         agents.next_turn();
         assert_eq!(agents.parents["deep"], "grandchild");
     }
@@ -232,9 +242,7 @@ mod tests {
             }
             Ok(())
         };
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        command.arg("--help");
-        let mut server = AppServer::spawn(command).unwrap();
+        let (_fixture, mut server) = lookup_server();
         children
             .spawn(
                 &mut server,
@@ -271,6 +279,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(events.len(), 2);
+        server.finish_lookup_fixture();
     }
 
     #[test]
@@ -305,9 +314,7 @@ mod tests {
                 &mut emit,
             )
             .unwrap();
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        command.arg("--help");
-        let mut server = AppServer::spawn(command).unwrap();
+        let (_fixture, mut server) = lookup_server();
         children
             .spawn(
                 &mut server,
@@ -346,6 +353,7 @@ mod tests {
             &mut |_| Ok(()),
         ).unwrap();
         assert_eq!(children.selections["child"]["tier"], Value::Null);
+        server.finish_lookup_fixture();
     }
 
     #[test]
@@ -446,9 +454,7 @@ mod tests {
         ] {
             agents.notification(method, &params, &mut emit).unwrap();
         }
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        command.arg("--help");
-        let mut server = AppServer::spawn(command).unwrap();
+        let (_fixture, mut server) = lookup_server();
         agents.spawn(&mut server, "child", json!({"type":"spawn","thread":"child","model":"known"}), &mut emit).unwrap();
         assert_eq!(events.len(), 7);
         assert_eq!(events[0]["type"], "spawn");
@@ -458,6 +464,7 @@ mod tests {
         assert_eq!(events[6]["status"], "completed");
         assert!(agents.idle());
         agents.spawn(&mut server, "child", json!({"type":"spawn","thread":"child","model":"known"}), &mut |_| panic!("duplicate replay")).unwrap();
+        server.finish_lookup_fixture();
     }
 
 }

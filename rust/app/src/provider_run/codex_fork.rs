@@ -400,6 +400,19 @@ pub(super) struct AppServer {
 }
 
 impl AppServer {
+    #[cfg(test)]
+    pub(super) fn finish_lookup_fixture(&mut self) {
+        let id = self.next_id();
+        self.request(
+            json!({"id":id,"method":"fixture/finish"}),
+            id,
+            Instant::now() + Duration::from_secs(10),
+            &mut || true,
+        ).unwrap();
+        assert!(self.process.child_mut().wait().unwrap().success());
+        assert_eq!(self.receive().unwrap_err(), "Codex app server exited");
+    }
+
     pub(super) fn spawn(mut command: Command) -> Result<Self, String> {
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         let live = command.get_current_dir().map(crate::workspace_lease::record);

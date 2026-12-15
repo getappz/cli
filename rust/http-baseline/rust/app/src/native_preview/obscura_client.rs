@@ -430,12 +430,16 @@ impl Client {
             .to_owned();
         let result = self.attach_isolated_page(&context).await;
         if result.is_err() {
-            let _ = self
+            if self
                 .command(
                     "Target.disposeBrowserContext",
                     json!({"browserContextId":context}),
                 )
-                .await;
+                .await
+                .is_err()
+            {
+                return result;
+            }
         }
         setup.0 = None;
         result
@@ -955,7 +959,12 @@ mod tests {
 
     #[tokio::test]
     async fn failed_page_setup_disposes_context_before_returning() {
-        for failed_method in ["Target.createTarget", "Target.attachToTarget"] {
+        for (failed_method, disposal_error) in [
+            ("Target.createTarget", false),
+            ("Target.attachToTarget", false),
+            ("Target.createTarget", true),
+            ("Target.attachToTarget", true),
+        ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let endpoint = format!("ws://{}", listener.local_addr().unwrap());
             let (disposing, disposal_started) = oneshot::channel();
@@ -981,6 +990,11 @@ mod tests {
                                 let (disposing, acknowledged) = disposal_gate.take().unwrap();
                                 disposing.send(()).unwrap();
                                 acknowledged.await.unwrap();
+                                if disposal_error {
+                                    socket.send(Frame::Text(json!({"id":wire["id"],"error":{"message":"cleanup refused"}}).to_string().into())).await.unwrap();
+                                    let _ = socket.next().await;
+                                    return;
+                                }
                                 json!({})
                             }
                             "Runtime.evaluate" => {
@@ -997,7 +1011,10 @@ mod tests {
                         .unwrap();
                 }
             });
-            let mut client = Client::test_connection(endpoint).await.unwrap();
+            let (socket, _) = connect_async(endpoint).await.unwrap();
+            let (released, release) = oneshot::channel();
+            let mut client = Client::connected(socket, ChildLifetime(Some(released)));
+            let clone = client.clone();
             let result = {
                 let setup = client.open_isolated_page();
                 tokio::pin!(setup);
@@ -1011,6 +1028,15 @@ mod tests {
             };
             assert_eq!(result.unwrap_err().to_string(), "setup refused");
             assert!(client.page.is_none());
+            if disposal_error {
+                tokio::time::timeout(BUDGET, release)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                tokio::time::timeout(BUDGET, peer).await.unwrap().unwrap();
+                drop(clone);
+                continue;
+            }
             // A subsequent browser command must follow the disposal acknowledgement.
             let _ = client.command("Runtime.evaluate", json!({})).await;
             peer.await.unwrap();

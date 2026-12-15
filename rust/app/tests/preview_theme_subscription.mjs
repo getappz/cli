@@ -1,3 +1,4 @@
+import * as NodeChildProcess from "node:child_process";
 import * as NodeAssert from "node:assert/strict";
 import * as NodeEvents from "node:events";
 import * as NodeFSP from "node:fs/promises";
@@ -21,6 +22,15 @@ try {
       implementation,
       { scratch, offline: true, settings: () => ({ providerInstances: {} }) },
       async (server) => {
+        NodeChildProcess.execFileSync(
+          "git",
+          ["init", "--initial-branch=offline-subscription", server.workspace],
+          {
+            env: server.env,
+            windowsHide: true,
+            stdio: "pipe",
+          },
+        );
         const paired = server.cli("pair", "--scope", "orchestration:read");
         const credential = /^Token: (.+)$/m.exec(paired)?.[1]?.trim();
         NodeAssert.ok(credential);
@@ -48,38 +58,51 @@ try {
         const signal = AbortSignal.timeout(10_000);
         try {
           await NodeEvents.once(socket, "open", { signal });
-          const messages = NodeEvents.on(socket, "message", { signal });
-          socket.send(
-            JSON.stringify({
-              _tag: "Request",
-              id: "theme",
+          for (const subscription of [
+            {
               tag: "subscribeHtmlPreviewTheme",
-              headers: [],
               payload: { threadId: "offline-theme", theme: { appearance: "dark", colors: {} } },
-            }),
-          );
-          let received = false;
-          let interrupted = false;
-          for await (const [event] of messages) {
-            const frame = JSON.parse(event.data);
-            if (frame._tag === "Ping") socket.send(JSON.stringify({ _tag: "Pong" }));
-            if (frame.requestId !== "theme") continue;
-            if (frame._tag === "Chunk") {
-              NodeAssert.deepEqual(frame.values, [true]);
-              received = true;
-              socket.send(JSON.stringify({ _tag: "Ack", requestId: "theme" }));
-              socket.send(JSON.stringify({ _tag: "Interrupt", requestId: "theme" }));
+              expected: [true],
+            },
+            {
+              tag: "subscribeVcsBranch",
+              payload: { cwd: server.workspace },
+              expected: [{ refName: "offline-subscription", isRepo: true }],
+            },
+          ]) {
+            const messages = NodeEvents.on(socket, "message", { signal });
+            socket.send(
+              JSON.stringify({
+                _tag: "Request",
+                id: subscription.tag,
+                tag: subscription.tag,
+                headers: [],
+                payload: subscription.payload,
+              }),
+            );
+            let received = false;
+            let interrupted = false;
+            for await (const [event] of messages) {
+              const frame = JSON.parse(event.data);
+              if (frame._tag === "Ping") socket.send(JSON.stringify({ _tag: "Pong" }));
+              if (frame.requestId !== subscription.tag) continue;
+              if (frame._tag === "Chunk") {
+                NodeAssert.deepEqual(frame.values, subscription.expected);
+                received = true;
+                socket.send(JSON.stringify({ _tag: "Ack", requestId: subscription.tag }));
+                socket.send(JSON.stringify({ _tag: "Interrupt", requestId: subscription.tag }));
+              }
+              if (frame._tag === "Exit") {
+                NodeAssert.ok(frame.exit.cause.some((cause) => cause._tag === "Interrupt"));
+                interrupted = true;
+                break;
+              }
             }
-            if (frame._tag === "Exit") {
-              NodeAssert.ok(frame.exit.cause.some((cause) => cause._tag === "Interrupt"));
-              interrupted = true;
-              break;
-            }
+            NodeAssert.ok(received && interrupted);
+            console.log(
+              `${implementation ? "Rust" : "Node"} ${subscription.tag}: read scope received ${JSON.stringify(subscription.expected)} and interrupt exit`,
+            );
           }
-          NodeAssert.ok(received && interrupted);
-          console.log(
-            `${implementation ? "Rust" : "Node"} subscribeHtmlPreviewTheme: read scope received [true] and interrupt exit`,
-          );
         } finally {
           socket.close();
           if (socket.readyState !== WebSocket.CLOSED) await NodeEvents.once(socket, "close");

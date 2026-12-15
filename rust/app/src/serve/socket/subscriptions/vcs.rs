@@ -181,6 +181,15 @@ pub(super) struct Watch {
     waiting_for_ack: bool,
 }
 
+impl Drop for Watch {
+    fn drop(&mut self) {
+        // Abort queued reads; blocking Git work that already started must finish.
+        if let Some(reading) = &self.reading {
+            reading.abort();
+        }
+    }
+}
+
 impl Watch {
     pub(super) fn new(input: &Value) -> Option<Self> {
         let payload = &input["payload"];
@@ -356,6 +365,43 @@ pub(super) async fn update(
 mod tests {
     use super::super::{Lifecycle, Subscriptions};
     use super::*;
+
+    #[test]
+    fn dropping_a_watch_cancels_a_queued_status_read() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (started, ready) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        runtime.block_on(async {
+            let blocker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                held.recv().unwrap();
+            });
+            ready.recv().unwrap();
+            let directory = tempfile::tempdir().unwrap();
+            let mut watch = Watch::new(&json!({
+                "tag":"subscribeVcsStatus",
+                "payload":{"cwd":directory.path(),"includeRemote":false}
+            }))
+            .unwrap();
+            let observed = ran.clone();
+            watch.reading = Some(tokio::task::spawn_blocking(move || {
+                observed.store(true, Ordering::SeqCst);
+                Ok((Value::Null, Value::Null))
+            }));
+            drop(watch);
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+        });
+        drop(runtime);
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "released watch must not start queued Git work"
+        );
+    }
 
     #[test]
     fn vcs_totals_demand_is_released_on_interrupt_and_connection_drop() {

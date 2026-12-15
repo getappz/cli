@@ -1,12 +1,34 @@
 //! Node's `thread.delete`: the thread goes with its side chats and the subagents working for it,
 //! nested ones too.
 use super::*;
+use std::collections::BTreeSet;
+
+/// Deleted threads and the attachments nothing else shows.
+#[derive(Default)]
+pub(crate) struct Deleted {
+    pub(crate) threads: Vec<String>,
+    pub(crate) files: BTreeSet<String>,
+}
+
+impl Deleted {
+    /// What a committed deletion still owes outside the database.
+    pub(crate) fn clear(&self, dir: &Path, mut release: impl FnMut(&str)) {
+        for thread in &self.threads {
+            release(thread);
+            publish_projection(thread);
+        }
+        for file in &self.files {
+            // The purge retries what stays behind, from the thread's `attachment.cleanup` effect.
+            let _ = crate::serve::attachments::delete_stored(dir, file);
+        }
+    }
+}
 
 pub(crate) fn dispatch(
     dir: &Path,
     input: &Value,
     authorized: impl Fn() -> bool,
-    mut close_terminals: impl FnMut(&str),
+    release: impl FnMut(&str),
 ) -> Result<Value> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -69,6 +91,7 @@ pub(crate) fn dispatch(
         .collect::<rusqlite::Result<_>>()?
     };
     let at = now();
+    let mut files = BTreeSet::new();
     for thread in &threads {
         let runs: Vec<String> = tx
             .prepare(
@@ -91,7 +114,8 @@ pub(crate) fn dispatch(
         } else {
             format!("{}:cascade:{thread}", command.command_id)
         };
-        crate::project_cli::delete_thread(&tx, thread, &cmd, &at, serde_json::from_str(&payload)?)?;
+        let payload = serde_json::from_str(&payload)?;
+        files.extend(crate::project_cli::delete_thread(&tx, thread, &cmd, &at, payload)?);
     }
     let sequence: i64 = tx.query_row(
         "SELECT coalesce(max(sequence),0) FROM orchestration_events",
@@ -102,10 +126,7 @@ pub(crate) fn dispatch(
     save_receipt(&tx, &key, input, &result)?;
     tx.commit()?;
     worker::notify();
-    for thread in &threads {
-        close_terminals(thread);
-        publish_projection(thread);
-    }
+    Deleted { threads, files }.clear(dir, release);
     Ok(result)
 }
 
@@ -227,6 +248,42 @@ mod tests {
         )
         .unwrap();
         control::enqueue_steer(&tx, "parent", "parent-run", "steer", "also", &at).unwrap();
+        // Files tool results point at go with their thread; another thread's id stays.
+        let attachments = dir.join("attachments");
+        std::fs::create_dir_all(&attachments).unwrap();
+        let id = |thread: &str, n: u8| format!("{thread}-00000000-0000-4000-8000-00000000000{n}");
+        let rendered = format!("{}-html", id("parent", 1));
+        let viewed = format!("{}-html", id("parent", 2));
+        let recorded = format!("{}-webm", id("parent", 3));
+        let borrowed = format!("{}-html", id("used", 4));
+        let html = |id: &str| json!({"htmlRender":{"attachmentId":id,"title":"Page","height":100}});
+        for (item, tool, output) in [
+            ("render", "mcp__t3-code__html_render", html(&rendered)),
+            ("borrow", "html_render", html(&borrowed)),
+            (
+                "view",
+                "demo.chart",
+                json!({"t3McpApp":{"attachmentId":viewed,"server":"demo","tool":"chart",
+                    "resourceUri":"ui://demo/chart"}}),
+            ),
+            ("record", "t3-code.preview_recording_stop", json!({"id":recorded})),
+        ] {
+            tx.execute(
+                "INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,ordinal,type,status,updated_at,payload_json)
+                 VALUES(?1,'parent',1,'dynamic_tool','completed',?2,?3)",
+                params![item, at, json!({"toolName":tool,"output":output}).to_string()],
+            )
+            .unwrap();
+        }
+        let files = [
+            format!("{rendered}.html"),
+            format!("{viewed}.html"),
+            format!("{recorded}.webm"),
+            format!("{borrowed}.html"),
+        ];
+        for file in &files {
+            std::fs::write(attachments.join(file), "x").unwrap();
+        }
         tx.commit().unwrap();
         let deleted = || -> Vec<String> {
             db.prepare(
@@ -248,6 +305,10 @@ mod tests {
         let command = json!({"type":"thread.delete", "commandId":"delete", "threadId":"parent"});
         let first = dispatch_browser_command(dir, &command, || true).unwrap();
         assert_eq!(deleted(), ["child", "grandchild", "parent", "side"]);
+        assert_eq!(
+            files.map(|file| attachments.join(file).exists()),
+            [false, false, false, true]
+        );
         assert_eq!(
             dispatch_browser_command(dir, &command, || true).unwrap(),
             first
@@ -287,5 +348,51 @@ mod tests {
         );
         let unknown = json!({"type":"thread.delete", "commandId":"unknown", "threadId":"nope"});
         assert!(dispatch_browser_command(dir, &unknown, || true).is_err());
+
+        // Deleting the project clears what its remaining threads left behind.
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,ordinal,type,status,updated_at,payload_json)
+             VALUES('own','used',1,'dynamic_tool','completed',?1,?2)",
+            params![at, json!({"toolName":"html_render","output":html(&borrowed)}).to_string()],
+        )
+        .unwrap();
+        let mut released = Vec::new();
+        let remove = json!({"type":"project.delete", "commandId":"remove",
+            "projectId":"project", "force":true});
+        crate::project_cli::mutate_request_releasing(dir, &remove, |thread| {
+            released.push(thread.to_owned())
+        })
+        .unwrap();
+        released.sort();
+        assert_eq!(released, ["fork", "used"]);
+        assert!(!attachments.join(format!("{borrowed}.html")).exists());
+
+        // A file that could not be removed, stood in for by a folder of its name, keeps its effect
+        // and its thread's content until a later sweep removes it.
+        fs::create_dir(attachments.join(format!("{borrowed}.html"))).unwrap();
+        let mut purging = open(dir).unwrap();
+        crate::doctor_cli::store::purge(&mut purging).unwrap();
+        let owed: i64 = db
+            .query_row(
+                "SELECT count(*) FROM orchestration_v2_effect_outbox
+                 WHERE status='pending' AND effect_type='attachment.cleanup'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(owed, 1);
+        fs::remove_dir(attachments.join(format!("{borrowed}.html"))).unwrap();
+
+        // The server's sweep then drops the deleted threads' content.
+        crate::doctor_cli::store::purge(&mut purging).unwrap();
+        let left: (i64, i64) = db
+            .query_row(
+                "SELECT (SELECT count(*) FROM orchestration_v2_projection_turn_items WHERE thread_id='used'),
+                        (SELECT count(*) FROM orchestration_v2_effect_outbox WHERE status='pending')",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(left, (0, 0));
     }
 }

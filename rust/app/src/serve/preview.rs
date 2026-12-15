@@ -86,6 +86,7 @@ const TOOLS: &[(&str, &str)] = &[
 ];
 
 pub(crate) struct Preview {
+    profiles: Arc<super::preview_sessions::Sessions>,
     url: String,
     artifacts: PathBuf,
     attachments: PathBuf,
@@ -179,13 +180,18 @@ impl Drop for Credential {
 }
 
 impl Preview {
-    pub(crate) async fn configured(dir: &Path, origin: &str) -> Result<Option<Arc<Self>>> {
+    pub(super) async fn configured(
+        dir: &Path,
+        origin: &str,
+        profiles: Arc<super::preview_sessions::Sessions>,
+    ) -> Result<Option<Arc<Self>>> {
         let relay = relay::Relay::configured().await?;
         let obscura = obscura_client::configured_executable();
         if relay.is_none() && obscura.is_none() {
             return Ok(None);
         }
         Ok(Some(Arc::new(Self {
+            profiles,
             url: format!("{origin}/mcp"),
             artifacts: dir.join("browser-artifacts"),
             attachments: dir.join("attachments"),
@@ -247,6 +253,8 @@ impl Preview {
         if message.get("id").is_none() {
             return StatusCode::ACCEPTED.into_response();
         }
+        let profile_status = message["method"] == "tools/call"
+            && message["params"]["name"] == "preview_status";
         let mut backend = None;
         let result = match message["method"].as_str() {
             Some("initialize") => json!({
@@ -261,7 +269,12 @@ impl Preview {
                 let state = self.clone();
                 tokio::spawn(async move { state.call(&run, &message).await }).await
             } {
-                Ok(Ok((value, used))) => {
+                Ok(Ok((mut value, used))) => {
+                    if profile_status {
+                        value.as_object_mut().unwrap().extend(
+                            self.profiles.profile_status().as_object().unwrap().clone(),
+                        );
+                    }
                     backend = used;
                     json!({"structuredContent":value,"content":[{"type":"text","text":value.to_string()}]})
                 }
@@ -313,7 +326,11 @@ impl Preview {
                 let result = if tool == "preview_recording_start" {
                     if recording.is_none() {
                         *recording = Some(
-                            recording::Recording::start(control.client, &self.attachments).await?,
+                            recording::Recording::start(
+                                control.client,
+                                &self.attachments,
+                                self.profiles.recording_frame_rate(),
+                            ).await?,
                         );
                     }
                     recording.as_ref().unwrap().status(&id)
@@ -489,14 +506,25 @@ impl Preview {
 
     async fn open(self: &Arc<Self>, id: &str, args: &Value) -> Result<(Tab, Value)> {
         let args_map = args.as_object().ok_or("Supply Preview open arguments.")?;
-        if args_map
-            .keys()
-            .any(|key| !matches!(key.as_str(), "open" | "reuseExistingTab" | "url"))
-            || args
-                .get("reuseExistingTab")
-                .is_some_and(|value| value != false)
+        if args_map.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "open" | "reuseExistingTab" | "url" | "profileId"
+            )
+        }) || args
+            .get("reuseExistingTab")
+            .is_some_and(|value| value != false)
         {
             return Err("Native Preview opens new tabs only.".into());
+        }
+        let requested = args
+            .get("profileId")
+            .map(|value| value.as_str().ok_or("profileId must be a string."))
+            .transpose()?;
+        let profile = self.profiles.resolve_open_profile(requested)?;
+        // Each native tab owns a fresh browser; persistent context storage is not available yet.
+        if profile.as_deref().is_some_and(|id| id != "incognito") {
+            return Err("Persistent browser profiles are not supported by native Preview yet. Use profileId: incognito.".into());
         }
         let url = match args.get("url") {
             None => None,
@@ -513,6 +541,9 @@ impl Preview {
             None => self.relay.is_some(),
             _ => return Err("open must be a boolean.".into()),
         };
+        if shown && profile.is_some() {
+            return Err("Profile selection is not supported by visible native Preview yet. Use open:false with profileId: incognito.".into());
+        }
         match shown {
             true => {
                 let relay = self
@@ -583,6 +614,11 @@ impl Preview {
     ) -> Result<Value> {
         if !shown {
             engine::execute(cdp, EnableParams::default()).await?;
+            if let Cdp::Obscura(client) = cdp {
+                client
+                    .command("Fetch.enable", json!({"handleAuthRequests":true}))
+                    .await?;
+            }
         }
         if let Some(url) = url {
             let navigation = engine::operate(
@@ -637,16 +673,43 @@ async fn resolve_dialog(cdp: &mut Cdp, args: &Value) -> Result<()> {
     if dialog.is_null() {
         return Err("No dialog is pending.".into());
     }
-    if args.get("authChallengeId").is_some() {
+    if args.get("authChallengeId") != dialog.get("authChallengeId") {
         return Err(
             "The browser dialog has changed. Read its current status before responding.".into(),
         );
     }
-    let command = HandleJavaScriptDialogParams {
+    if dialog["type"] == "auth" {
+        let mut response = json!({"response":"CancelAuth"});
+        if accept {
+            let credential = |key: &str| -> Result<&str> {
+                args.get(key)
+                    .map(|value| {
+                        value
+                            .as_str()
+                            .ok_or_else(|| format!("{key} must be a string.").into())
+                    })
+                    .unwrap_or(Ok(""))
+            };
+            response = json!({"response":"ProvideCredentials",
+                "username":credential("username")?,"password":credential("password")?});
+        }
+        client
+            .command(
+                "Fetch.continueWithAuth",
+                json!({"requestId":dialog["requestId"],"authChallengeId":dialog["authChallengeId"],
+            "authChallengeResponse":response}),
+            )
+            .await?;
+        return Ok(());
+    }
+    let mut params = serde_json::to_value(HandleJavaScriptDialogParams {
         accept,
         prompt_text: prompt_text.filter(|_| accept).map(str::to_owned),
-    };
-    client.execute(command).await?;
+    })?;
+    params["dialogGeneration"] = json!(generation);
+    client
+        .command("Page.handleJavaScriptDialog", params)
+        .await?;
     client.clear_dialog(generation);
     Ok(())
 }
@@ -674,15 +737,21 @@ async fn status(id: &str, cdp: &mut Cdp, shown: bool) -> Result<Value> {
         Ok(Value::Null)
     };
     let pending = cdp.dialog().filter(|dialog| !dialog.is_null());
-    let (page, dialog) = if let Some(pending) = pending {
+    let (page, mut dialog) = if let Some(pending) = pending {
         (
             json!({"url":pending["url"],"loading":false}),
             json!({"type":pending["type"],"message":dialog_text(&pending["message"]),
-                "defaultValue":dialog_text(&pending["defaultPrompt"])}),
+                "defaultValue":dialog_text(&pending["defaultPrompt"]),
+                "authChallengeId":pending["authChallengeId"]}),
         )
     } else {
         (page?, Value::Null)
     };
+    if dialog["authChallengeId"].is_null() {
+        if let Some(dialog) = dialog.as_object_mut() {
+            dialog.remove("authChallengeId");
+        }
+    }
     Ok(
         json!({"available":true,"visible":shown,"tabId":id,"url":page["url"],"title":page["title"],
         "loading":page["loading"],"dialog":dialog,"control":{"owner":"agent","ownedByCaller":true,"generation":1}}),
@@ -699,14 +768,14 @@ fn schema(tool: &str) -> Value {
     let boolean = json!({"type":"boolean"});
     let (properties, required) = match tool {
         "preview_open" => (
-            json!({"url":string,"open":boolean,"reuseExistingTab":{"const":false}}),
+            json!({"url":string,"open":boolean,"profileId":string,"reuseExistingTab":{"const":false}}),
             vec![],
         ),
         "preview_status" | "preview_recording_start" | "preview_recording_stop" => {
             (json!({"tabId":tab}), vec![])
         }
         "preview_dialog" => (
-            json!({"tabId":tab,"accept":boolean,"promptText":string,"authChallengeId":string}),
+            json!({"tabId":tab,"accept":boolean,"promptText":string,"authChallengeId":string,"username":string,"password":string}),
             vec!["accept"],
         ),
         "preview_navigate" => (
@@ -758,6 +827,7 @@ mod tests {
 
     fn headless_state() -> Arc<Preview> {
         Arc::new(Preview {
+            profiles: Arc::default(),
             url: "http://127.0.0.1/mcp".into(),
             // Only `save:true` writes here.
             artifacts: PathBuf::new(),
@@ -770,9 +840,168 @@ mod tests {
         })
     }
 
+    #[tokio::test]
+    async fn open_validates_profiles_before_launching_a_browser() {
+        let state = headless_state();
+        for (args, expected) in [
+            (
+                json!({"open":true,"profileId":"incognito"}),
+                "Profile selection is not supported by visible native Preview",
+            ),
+            (
+                json!({"open":false,"profileId":"Personal"}),
+                "No browser profile is named",
+            ),
+            (
+                json!({"open":false,"profileId":42}),
+                "profileId must be a string",
+            ),
+            (
+                json!({"open":false,"profileId":"DEFAULT"}),
+                "Persistent browser profiles are not supported",
+            ),
+        ] {
+            let error = state.open("test", &args).await.err().unwrap().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let reporter = state.profiles.reporter();
+        reporter.report(dir.path(), &json!({
+            "profiles":[{"id":"work","name":"Work","kind":"persistent"}],
+            "defaultProfileId":"work"
+        })).unwrap();
+        let error = state.open("test", &json!({"open":false})).await.err().unwrap().to_string();
+        assert!(error.contains("Persistent browser profiles are not supported"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn status_exposes_the_connected_clients_profile_catalog() {
+        let state = headless_state();
+        let credential = state.authorize();
+        let dir = tempfile::tempdir().unwrap();
+        let reporter = state.profiles.reporter();
+        reporter.report(dir.path(), &json!({
+            "profiles":[{"id":"work","name":"Work","kind":"persistent"}],
+            "defaultProfileId":"work","recordingFrameRate":60
+        })).unwrap();
+        let response = state.handle(&credential.token, Request::builder()
+            .method("POST").header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(request("preview_status", json!({})).to_string())).unwrap()
+        ).await;
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let response: Value = serde_json::from_slice(&body).unwrap();
+        let status = &response["result"]["structuredContent"];
+        assert_eq!(status["defaultProfileId"], "work");
+        assert_eq!(status["profiles"][2], json!({"id":"work","name":"Work"}));
+        assert_eq!(response["result"]["content"][0]["text"], status.to_string());
+    }
+
     fn request(name: &str, arguments: Value) -> Value {
         json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
             "params":{"name":name,"arguments":arguments}})
+    }
+
+    #[tokio::test]
+    async fn http_auth_challenges_validate_replies_and_allow_rechallenge() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        let peer = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let navigation = socket.next().await.unwrap().unwrap();
+            let navigation: Value = serde_json::from_str(navigation.to_text().unwrap()).unwrap();
+            assert_eq!(navigation["method"], "Page.navigate");
+            socket
+                .send(Message::Text(
+                    json!({"method":"Fetch.requestPaused","params":{"requestId":"paused"}})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+            let continued = socket.next().await.unwrap().unwrap();
+            let continued: Value = serde_json::from_str(continued.to_text().unwrap()).unwrap();
+            assert_eq!(continued["method"], "Fetch.continueRequest");
+            assert_eq!(continued["params"], json!({"requestId":"paused"}));
+            for (request_id, expected) in [
+                (
+                    "first",
+                    json!({"response":"ProvideCredentials","username":"user","password":"secret"}),
+                ),
+                ("first", json!({"response":"CancelAuth"})),
+            ] {
+                socket.send(Message::Text(json!({"method":"Fetch.authRequired","params":{
+                    "requestId":request_id,"authChallenge":{"origin":"https://example.test","realm":"Restricted","source":"Server"}
+                }}).to_string().into())).await.unwrap();
+                let reply = socket.next().await.unwrap().unwrap();
+                let reply: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+                assert_eq!(reply["method"], "Fetch.continueWithAuth");
+                assert_eq!(
+                    reply["params"],
+                    json!({"requestId":request_id,"authChallengeResponse":expected})
+                );
+                socket
+                    .send(Message::Text(
+                        json!({"id":reply["id"],"result":{}}).to_string().into(),
+                    ))
+                    .await
+                    .unwrap();
+            }
+        });
+        let client = obscura_client::Client::test_connection(endpoint)
+            .await
+            .unwrap();
+        let mut navigator = client.clone();
+        navigator.resume_on_dialog = true;
+        let navigation = tokio::spawn(async move {
+            navigator
+                .command("Page.navigate", json!({"url":"https://example.test"}))
+                .await
+        });
+        tokio::time::timeout(BUDGET, client.wait_for_dialog())
+            .await
+            .unwrap();
+        let mut cdp = Cdp::Obscura(client.clone());
+        let pending = status("tab", &mut cdp, false).await.unwrap();
+        assert_eq!(pending["dialog"]["type"], "auth");
+        assert_eq!(
+            pending["dialog"]["message"],
+            "https://example.test asks you to sign in. It says: Restricted"
+        );
+        assert!(!pending.to_string().contains("requestId"));
+        let challenge = pending["dialog"]["authChallengeId"].clone();
+        assert!(
+            resolve_dialog(&mut cdp, &json!({"accept":false,"authChallengeId":"stale"}))
+                .await
+                .is_err()
+        );
+        assert!(
+            resolve_dialog(
+                &mut cdp,
+                &json!({"accept":true,"authChallengeId":challenge,"password":7})
+            )
+            .await
+            .is_err()
+        );
+        resolve_dialog(&mut cdp, &json!({"accept":true,"authChallengeId":challenge,"username":"user","password":"secret"})).await.unwrap();
+        tokio::time::timeout(BUDGET, client.wait_for_dialog())
+            .await
+            .unwrap();
+        let repeated = status("tab", &mut cdp, false).await.unwrap();
+        assert_ne!(repeated["dialog"]["authChallengeId"], challenge);
+        assert!(!repeated.to_string().contains("secret"));
+        resolve_dialog(
+            &mut cdp,
+            &json!({"accept":false,"authChallengeId":repeated["dialog"]["authChallengeId"]}),
+        )
+        .await
+        .unwrap();
+        assert!(client.dialog().1.is_null());
+        assert!(navigation.await.unwrap().is_err());
+        peer.await.unwrap();
     }
 
     #[tokio::test]
@@ -1252,6 +1481,7 @@ mod tests {
     #[tokio::test]
     async fn run_credentials_isolate_tabs_and_expire_on_drop() {
         let state = Arc::new(Preview {
+            profiles: Arc::default(),
             url: "http://127.0.0.1/mcp".into(),
             artifacts: PathBuf::new(),
             attachments: PathBuf::new(),

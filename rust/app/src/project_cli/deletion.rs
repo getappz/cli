@@ -1,4 +1,5 @@
 use super::{Result, str_field};
+use crate::provider_jobs::delete::Deleted;
 use rusqlite::{Transaction, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
@@ -9,7 +10,7 @@ pub(super) fn children(
     command: &str,
     now: &str,
     force: bool,
-) -> Result<()> {
+) -> Result<Deleted> {
     let mut stmt=tx.prepare("SELECT thread_id,payload_json FROM orchestration_v2_projection_threads WHERE project_id=? AND deleted_at IS NULL ORDER BY created_at DESC,thread_id")?;
     let rows = stmt
         .query_map([project], |r| {
@@ -19,26 +20,30 @@ pub(super) fn children(
     if !rows.is_empty() && !force {
         return Err(format!("Project {project} is not empty.").into());
     }
+    let mut deleted = Deleted::default();
     for (thread, raw) in rows {
         let cmd = format!("{command}:delete-thread:{thread}");
-        Delete {
-            tx,
-            thread: &thread,
-            cmd: &cmd,
-            now,
-        }
-        .apply(serde_json::from_str(&raw)?)?;
+        deleted.files.extend(
+            Delete {
+                tx,
+                thread: &thread,
+                cmd: &cmd,
+                now,
+            }
+            .apply(serde_json::from_str(&raw)?)?,
+        );
+        deleted.threads.push(thread);
     }
-    Ok(())
+    Ok(deleted)
 }
-/// One thread's deletion, recorded under `cmd`.
+/// One thread's deletion, recorded under `cmd`. Returns the attachments nothing else shows.
 pub(crate) fn thread(
     tx: &Transaction<'_>,
     thread: &str,
     cmd: &str,
     now: &str,
     payload: Value,
-) -> Result<()> {
+) -> Result<BTreeSet<String>> {
     Delete {
         tx,
         thread,
@@ -77,7 +82,7 @@ impl Delete<'_, '_> {
         self.tx.execute("INSERT INTO orchestration_v2_effect_outbox(effect_id,command_id,thread_id,effect_type,payload_json,status,attempt_count,available_at,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,'pending',0,?6,?6,?6)",params![format!("effect:{}:{suffix}",self.cmd),self.cmd,self.thread,str_field(&value,"type")?,value.to_string(),self.now])?;
         Ok(())
     }
-    fn apply(&self, mut t: Value) -> Result<()> {
+    fn apply(&self, mut t: Value) -> Result<BTreeSet<String>> {
         if str_field(&t, "id")? != self.thread {
             return Err("Thread projection identity mismatch.".into());
         }
@@ -189,7 +194,7 @@ impl Delete<'_, '_> {
         )?;
         self.tx.execute("INSERT INTO orchestration_command_receipts(command_id,aggregate_kind,aggregate_id,command_type,accepted_at,result_sequence,status) VALUES (?1,'thread',?2,'thread.delete',?3,?4,'accepted')",params![self.cmd,self.thread,self.now,seq])?;
         self.tx.execute("INSERT INTO orchestration_v2_projection_metadata(projection_name,schema_version,last_sequence,updated_at) VALUES ('thread-projections',2,?1,?2) ON CONFLICT(projection_name) DO UPDATE SET schema_version=2,last_sequence=excluded.last_sequence,updated_at=excluded.updated_at",params![seq,self.now])?;
-        Ok(())
+        Ok(files)
     }
     fn attachment_range(&self, thread: &str, from: i64, through: i64) -> Result<BTreeSet<String>> {
         let mut ids = BTreeSet::new();
@@ -214,6 +219,37 @@ impl Delete<'_, '_> {
                     .query_map(params![thread, from, through], |r| r.get::<_, String>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?,
             );
+        }
+        ids.extend(self.tool_attachments(thread, from, through)?);
+        Ok(ids)
+    }
+    /// Files tool results point at. Only the thread's own ids count, so a fork leaves its
+    /// source's pages alone.
+    fn tool_attachments(&self, thread: &str, from: i64, through: i64) -> Result<Vec<String>> {
+        let Ok(segment) = crate::serve::attachments::thread_segment(thread) else {
+            return Ok(Vec::new());
+        };
+        let items = self
+            .tx
+            .prepare(
+                "SELECT p.payload_json FROM orchestration_v2_projection_turn_items p
+                 LEFT JOIN orchestration_v2_projection_runs r ON r.run_id=p.run_id
+                 WHERE p.thread_id=? AND p.type='dynamic_tool'
+                   AND coalesce(r.ordinal,-1) BETWEEN ? AND ?
+                   AND (p.payload_json LIKE '%htmlRender%' OR p.payload_json LIKE '%t3McpApp%'
+                     OR p.payload_json LIKE '%preview_recording_stop%')",
+            )?
+            .query_map(params![thread, from, through], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut ids = Vec::new();
+        for item in items {
+            let mut item: Value = serde_json::from_str(&item)?;
+            let output = item["output"].take();
+            if let Some(id) = crate::serve::tool_attachment(output, item["toolName"].as_str())
+                && crate::serve::attachments::attachment_segment(&id) == Some(segment.as_str())
+            {
+                ids.push(id);
+            }
         }
         Ok(ids)
     }

@@ -41,13 +41,14 @@ pub(super) fn run(
         Incoming::Request { id, .. } => connection.decline(id),
         Incoming::Notification { .. } => Ok(()),
     };
-    agent
+    let initialized = agent
         .request_while("initialize", initialize(), setup, active, refuse)
         .map_err(|error| failure("initialize", error))?;
     let cwd = turn.cwd.display().to_string();
+    let mcp_servers = super::local_acp::session_servers(turn, &initialized, false)?;
     let (session, opened) = match &turn.resume {
         Some(session) => {
-            let params = json!({"sessionId":session,"cwd":cwd,"mcpServers":[]});
+            let params = json!({"sessionId":session,"cwd":cwd,"mcpServers":mcp_servers});
             let loaded = agent
                 .request_while("session/load", params, setup, active, refuse)
                 .map_err(|error| failure("session/load", error))?;
@@ -57,7 +58,7 @@ pub(super) fn run(
             let created = agent
                 .request_while(
                     "session/new",
-                    json!({"cwd":cwd,"mcpServers":[]}),
+                    json!({"cwd":cwd,"mcpServers":mcp_servers}),
                     setup,
                     active,
                     refuse,

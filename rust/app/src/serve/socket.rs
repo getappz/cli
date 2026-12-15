@@ -6,6 +6,7 @@ use axum::extract::{
 mod guest_share;
 mod provider_auth;
 mod provider_install;
+mod provider_session;
 mod subscriptions;
 pub(super) use subscriptions::repository_changed;
 mod update;
@@ -278,9 +279,7 @@ fn dispatch_command(
         })
     } else if command_type == "thread.delete" {
         crate::provider_jobs::delete::dispatch(authority.dir(), payload, authorized, |thread| {
-            let _ = authority
-                .terminals
-                .rpc("terminal.close", &json!({"threadId":thread,"deleteHistory":true}));
+            authority.release_deleted_thread(thread)
         })
     } else {
         crate::provider_jobs::dispatch_browser_command(authority.dir(), payload, authorized)
@@ -552,6 +551,7 @@ async fn process(
     connector: Arc<crate::connect_cli::reachability::ConnectorState>,
 ) {
     let activity = authority.activity.connect();
+    let profile_reporter = authority.previews.reporter();
     let mut pending: Option<Pending> = None;
     let mut updating: Option<update::Update> = None;
     let mut streams = subscriptions::Subscriptions::new(lifecycle, http_sources);
@@ -1562,6 +1562,37 @@ async fn process(
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))
+                } else if let Some(method @ ("provider.mcpSignIn.start" | "provider.mcpSignIn.complete" | "provider.uploadFeedback")) = input["tag"].as_str() {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let payload = input["payload"].clone();
+                    let method = method.to_owned();
+                    tokio::task::spawn_blocking(move || {
+                        let method = method.as_str();
+                        let scope = if method == "provider.uploadFeedback" { "orchestration:operate" } else { "providers:manage" };
+                        if !a.has_scope(&session, scope) {
+                            return scope_denied(&request_id, scope);
+                        }
+                        let Ok(db) = shell::open(a.dir()) else { return exit(&request_id, None) };
+                        failure(&request_id, match method {
+                            "provider.uploadFeedback" => provider_session::upload_feedback(&db, &payload),
+                            _ => provider_session::mcp_sign_in(&db, &payload, method == "provider.mcpSignIn.complete"),
+                        })
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "orchestration.subscribePromptSuggestion" {
+                    // Rust produces no prompt suggestions, so the stream holds Node's `null` and stays open.
+                    if thread_id(&input).is_none() {
+                        exit(id, None)
+                    } else if !authority.has_scope(&sid, READ_SCOPE) {
+                        read_denied(id)
+                    } else if streams.start(id, &input) {
+                        json!({"_tag":"Chunk","requestId":id,"values":[null]})
+                    } else {
+                        exit(id, None)
+                    }
                 } else if input["tag"] == "provider.consumeResetCredit"
                     && input["payload"].get("sourceId").is_some()
                 {
@@ -2306,11 +2337,13 @@ async fn process(
                         if !a.has_scope(&session, OPERATE_SCOPE) {
                             return scope_denied(&request_id, OPERATE_SCOPE);
                         }
-                        match crate::project_cli::mutate_request(a.dir(), &payload) {
+                        let released = |thread: &str| a.release_deleted_thread(thread);
+                        match crate::project_cli::mutate_request_releasing(a.dir(), &payload, released) {
                             Ok(value) => exit(&request_id, Some(value)),
                             Err(message) => failure(
                                 &request_id,
-                                json!({"_tag":"ProjectMutationError","commandId":payload["commandId"],"message":message}),
+                                json!({"_tag":"ProjectMutationError","commandId":payload["commandId"],
+                                    "message":crate::project_cli::client_message(message)}),
                             ),
                         }
                     })
@@ -2540,6 +2573,15 @@ async fn process(
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "preview.reportProfiles" {
+                    if !authority.has_scope(&sid, "preview:operate") {
+                        scope_denied(id, "preview:operate")
+                    } else {
+                        match profile_reporter.report(authority.dir(), &input["payload"]) {
+                            Ok(value) => exit(id, Some(value)),
+                            Err(_) => exit(id, None),
+                        }
+                    }
                 } else if let Some((tag, scope)) = input["tag"]
                     .as_str()
                     .and_then(|tag| Some((tag.to_owned(), preview_sessions::scope(tag)?)))
@@ -2552,7 +2594,12 @@ async fn process(
                         if !a.has_scope(&session, scope) {
                             return scope_denied(&request_id, scope);
                         }
-                        match a.previews.call(&tag, &payload) {
+                        let result = if tag == "preview.clearProfile" {
+                            preview_sessions::clear_profile(a.dir(), &payload)
+                        } else {
+                            a.previews.call(&tag, &payload)
+                        };
+                        match result {
                             Ok(value) => exit(&request_id, Some(value)),
                             Err(Value::Null) => exit(&request_id, None),
                             Err(cause) => failure(&request_id, cause),

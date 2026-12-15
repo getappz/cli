@@ -167,6 +167,17 @@ fn worker_command() -> Result<Command, String> {
     Ok(command)
 }
 
+pub(super) fn worker_servers(turn: &Turn) -> Result<serde_json::Map<String, Value>, String> {
+    let mut servers: serde_json::Map<_, _> = turn.user_mcp_servers.iter()
+        .map(|server| (server["name"].as_str().unwrap_or_default().to_owned(), super::user_mcp::claude(server, false)))
+        .collect();
+    for (name, mut server) in turn.mcp_servers()? {
+        server["type"] = json!("stdio");
+        servers.insert(name, server);
+    }
+    Ok(servers)
+}
+
 pub(crate) fn worker_available() -> bool {
     worker_command().is_ok()
 }
@@ -211,6 +222,59 @@ fn receive_response(
     }
 }
 
+/// The `open` request, as Node's `makeCursorAgentOptions`.
+fn open_frame(
+    launch: &Launch,
+    cwd: &Path,
+    runtime_mode: &str,
+    mode: &str,
+    resume: Option<&str>,
+) -> Result<Value, String> {
+    let (auto_review, sandboxed) = runtime_policy(runtime_mode)?;
+    let mut sources = vec!["user", "team", "mdm", "plugins"];
+    if runtime_mode == "full-access" {
+        sources.insert(0, "project");
+    }
+    let mut open = json!({
+        "id":1,"type":"open","operation":if resume.is_some() {"resume"} else {"create"},
+        "threadId":launch.thread,"providerSessionId":uuid::Uuid::new_v4().to_string(),
+        "storeCwd":cwd,
+        "options":{"apiKey":launch.key,"model":launch.model,"mode":mode,
+            "name":format!("Appz Studio {}",launch.thread),
+            "local":{"cwd":cwd,"autoReview":auto_review,"settingSources":sources,
+                "sandboxOptions":{"enabled":sandboxed},"enableAgentRetries":true}},
+    });
+    if let Some(id) = resume {
+        open["agentId"] = json!(id);
+    }
+    Ok(open)
+}
+
+/// Drops everything the agent's conversation gained after `run`, as Node's `rewindAfterRun` does.
+pub(crate) fn rewind(
+    launch: &Launch,
+    cwd: &Path,
+    runtime_mode: &str,
+    agent: &str,
+    run: &str,
+) -> Result<(), String> {
+    let open = open_frame(launch, cwd, runtime_mode, "agent", Some(agent))?;
+    let mut command = worker_command()?;
+    let mut worker =
+        Connection::start(&mut command).map_err(|_| "Could not start the Grok Build SDK worker")?;
+    let deadline = || Instant::now() + Duration::from_secs(60);
+    worker.write(&open).map_err(transport_error)?;
+    receive_response(&worker, 1, deadline(), || true)?;
+    worker
+        .write(&json!({"id":2,"type":"rewindAfterRun","sessionId":1,"runId":run}))
+        .map_err(transport_error)?;
+    receive_response(&worker, 2, deadline(), || true)?;
+    if worker.write(&json!({"id":3,"type":"close"})).is_ok() {
+        let _ = receive_response(&worker, 3, Instant::now() + Duration::from_secs(2), || true);
+    }
+    Ok(())
+}
+
 pub(super) fn run(
     turn: &Turn,
     active: impl FnMut() -> bool,
@@ -220,15 +284,12 @@ pub(super) fn run(
         .cursor
         .as_ref()
         .ok_or("Missing Grok Build SDK configuration")?;
-    let (auto_review, sandboxed) = runtime_policy(&turn.runtime_mode)?;
+    let mode = if turn.plan { "plan" } else { "agent" };
+    let open = open_frame(launch, &turn.cwd, &turn.runtime_mode, mode, turn.resume.as_deref())?;
     if turn.prompt.len() > MAX_PROMPT_BYTES
         || (turn.prompt.trim().is_empty() && turn.images.is_empty())
     {
         return Err("Invalid provider prompt".into());
-    }
-    let mut sources = vec!["user", "team", "mdm", "plugins"];
-    if turn.runtime_mode == "full-access" {
-        sources.insert(0, "project");
     }
     let message = if turn.images.is_empty() {
         json!(turn.prompt)
@@ -243,10 +304,7 @@ pub(super) fn run(
             .collect();
         json!({"text":turn.prompt,"images":images})
     };
-    let mut servers = turn.mcp_servers()?;
-    for server in servers.values_mut() {
-        server["type"] = json!("stdio");
-    }
+    let servers = worker_servers(turn)?;
     let active = RefCell::new(active);
     let active = || (active.borrow_mut())();
     if !active() {
@@ -255,18 +313,6 @@ pub(super) fn run(
     let mut command = worker_command()?;
     let mut worker =
         Connection::start(&mut command).map_err(|_| "Could not start the Grok Build SDK worker")?;
-    let mut open = json!({
-        "id":1,"type":"open","operation":if turn.resume.is_some() {"resume"} else {"create"},
-        "threadId":launch.thread,"providerSessionId":uuid::Uuid::new_v4().to_string(),
-        "storeCwd":turn.cwd,
-        "options":{"apiKey":launch.key,"model":launch.model,"mode":"agent",
-            "name":format!("Appz Studio {}",launch.thread),
-            "local":{"cwd":turn.cwd,"autoReview":auto_review,"settingSources":sources,
-                "sandboxOptions":{"enabled":sandboxed},"enableAgentRetries":true}},
-    });
-    if let Some(id) = &turn.resume {
-        open["agentId"] = json!(id);
-    }
     worker.write(&open).map_err(transport_error)?;
     let opened = receive_response(&worker, 1, Instant::now() + Duration::from_secs(60), active)?;
     let agent = opened["agentId"]
@@ -280,7 +326,7 @@ pub(super) fn run(
     if !active() {
         return Err(CANCELED.into());
     }
-    let mut options = json!({"mode":"agent","model":launch.model});
+    let mut options = json!({"mode":mode,"model":launch.model});
     if !servers.is_empty() {
         options["mcpServers"] = json!(servers);
     }
@@ -327,13 +373,15 @@ fn run_updates(
                 if result["agentId"] != agent {
                     return Err("Grok Build SDK worker returned a different agent".into());
                 }
-                run = Some(
-                    result["runId"]
-                        .as_str()
-                        .filter(|id| !id.is_empty())
-                        .ok_or("Grok Build SDK worker did not return a run ID")?
-                        .to_owned(),
-                );
+                let id = result["runId"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or("Grok Build SDK worker did not return a run ID")?;
+                // Where a rollback to this turn rewinds to, recorded now so a stopped turn has it too.
+                emit(&Event::Item(
+                    json!({"id":id,"type":"run_boundary","session":agent}),
+                ))?;
+                run = Some(id.to_owned());
             }
             Some("delta") if frame["sendId"] == 2 && frame["update"]["type"] == "text-delta" => {
                 if let Some(delta) = frame["update"]["text"].as_str() {
@@ -343,6 +391,13 @@ fn run_updates(
                         text: text.clone(),
                         streaming: true,
                     })?;
+                }
+            }
+            Some("delta")
+                if frame["sendId"] == 2 && frame["update"]["toolCall"]["type"] == "createPlan" =>
+            {
+                if let Some(item) = plan_item(&frame["update"]) {
+                    emit(&Event::Item(item))?;
                 }
             }
             Some("runDone") if frame["sendId"] == 2 => done = Some(checked_result(&frame)?.clone()),
@@ -370,10 +425,28 @@ fn run_updates(
     }
     Ok(Completed {
         session_id: agent.to_owned(),
-        cursor: None,
+        cursor: run,
         text,
         completed_at: None,
         context_tokens: None,
         prompt_cache_expires_at: None,
     })
 }
+
+/// A `createPlan` tool call as the thread's proposed plan. Its arguments arrive in pieces.
+fn plan_item(update: &Value) -> Option<Value> {
+    let call = update["callId"].as_str().filter(|id| !id.is_empty())?;
+    let plan = update["toolCall"]["args"]["plan"].as_str()?;
+    let status = if update["type"] != "tool-call-completed" {
+        "in_progress"
+    } else if update["toolCall"]["result"]["status"] == "error" {
+        "failed"
+    } else {
+        "completed"
+    };
+    Some(json!({"id":call,"type":"proposed_plan","status":status,"text":plan}))
+}
+
+#[cfg(test)]
+#[path = "cursor_tests.rs"]
+mod tests;

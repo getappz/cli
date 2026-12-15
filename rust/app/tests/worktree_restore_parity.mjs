@@ -4,14 +4,13 @@
 //   node rust/app/tests/worktree_restore_parity.mjs <Rust binary> [node|rust]
 import * as NodeAssert from "node:assert/strict";
 import * as NodeChildProcess from "node:child_process";
-import * as NodeEvents from "node:events";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeTest from "node:test";
 
 import { withParent } from "./fixtures/paired_parent.mjs";
-import { buildFixtureCodex, waitFor } from "./fixtures/paired_server.mjs";
+import { buildFixtureCodex, session, waitFor } from "./fixtures/paired_server.mjs";
 
 const [binary, selected] = process.argv.slice(2);
 NodeAssert.ok(binary, "Usage: node worktree_restore_parity.mjs <Rust binary> [node|rust]");
@@ -36,48 +35,16 @@ const exists = (path) =>
     () => false,
   );
 
-async function session({ origin, cookie }) {
-  const ticketResponse = await fetch(origin + "/api/auth/websocket-ticket/rpc", {
-    method: "POST",
-    headers: { cookie },
-  });
-  NodeAssert.equal(ticketResponse.status, 200);
-  const { ticket } = await ticketResponse.json();
-  const socket = new WebSocket(
-    origin.replace("http:", "ws:") +
-      "/ws?orchestrationProtocol=2&wsTicket=" +
-      encodeURIComponent(ticket),
-  );
-  await NodeEvents.once(socket, "open", { signal: AbortSignal.timeout(10_000) });
-  const waiting = new Map();
-  socket.addEventListener("message", (event) => {
-    const frame = JSON.parse(event.data);
-    if (frame._tag === "Ping") socket.send(JSON.stringify({ _tag: "Pong" }));
-    if (frame._tag === "Exit") waiting.get(frame.requestId)?.(frame.exit);
-    // A stream's first chunk is all a case reads.
-    if (frame._tag === "Chunk") {
-      waiting.get(frame.requestId)?.({ _tag: "Success", value: frame.values[0] });
-      socket.send(JSON.stringify({ _tag: "Interrupt", requestId: frame.requestId }));
-    }
-  });
-  let next = 0;
-  return {
-    close: () => socket.close(),
-    call: (tag, payload) => {
-      const id = String(++next);
-      const exit = new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error(tag + " did not answer")), 60_000);
-        waiting.set(id, (value) => {
-          clearTimeout(timer);
-          waiting.delete(id);
-          resolve(value);
-        });
-      });
-      socket.send(JSON.stringify({ _tag: "Request", id, tag, headers: [], payload }));
-      return exit;
-    },
-  };
-}
+const LAYOUT = `
+import { execFileSync } from "node:child_process";
+import { appendFileSync } from "node:fs";
+const { T3_PROJECT_ROOT: cwd, T3_WORKTREE_BRANCH: branch, T3_WORKTREE_BASE: base } = process.env;
+const path = process.env.T3_WORKTREE_PROJECT_PATH;
+const git = (...args) => execFileSync("git", args, { cwd, stdio: "ignore" });
+appendFileSync("laid.log", JSON.stringify({ branch, base }) + "\\n");
+if (process.argv[2] === "fail") process.exit(3);
+git("worktree", "add", ...(base ? ["-b", branch, path, base] : [path, branch]));
+`;
 
 async function cases({ agent, db, server, cookie }) {
   const { home, workspace } = server;
@@ -227,6 +194,72 @@ async function cases({ agent, db, server, cookie }) {
     seen.outsideBranch = await checkout("outside");
     seen.present = await terminal("open", "present");
 
+    // A project that lays its own worktrees out rebuilds them with that command, when it may.
+    await NodeFSP.writeFile(NodePath.join(workspace, "layout.mjs"), LAYOUT);
+    const layout = async (create) => {
+      await NodeFSP.writeFile(
+        NodePath.join(workspace, "t3.json"),
+        JSON.stringify({ worktreeLayout: { create } }),
+      );
+    };
+    const approve = (command) =>
+      answer("workspace.approveLayoutCommands", {
+        projectId,
+        approvals: [{ kind: "create", command }],
+      });
+    const run = "node layout.mjs";
+    await layout(run);
+    seen.approve = await approve(run);
+    const laidOut = ["laid", "laid-unapproved", "laid-failed"];
+    const folderOf = (thread) =>
+      JSON.parse(
+        db
+          .prepare("SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id=?")
+          .get(thread).payload_json,
+      ).worktreePath;
+    for (const name of laidOut) {
+      seen["launch " + name] = await answer("orchestration.launchThread", {
+        commandId: "launch-" + name,
+        projectId,
+        threadId: name,
+        title: name,
+        modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+        runtimeMode: "auto-accept-edits",
+        interactionMode: "default",
+        workspaceStrategy: { type: "worktree", baseRef: "main", branch: name },
+      });
+      await waitFor(
+        async () => folderOf(name) && (await exists(NodePath.join(folderOf(name), ".git"))),
+        () => name + " was not laid out",
+      );
+    }
+    for (const name of laidOut) git(workspace, "worktree", "remove", "--force", folderOf(name));
+    const runs = async () =>
+      (await NodeFSP.readFile(NodePath.join(workspace, "laid.log"), "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+    const reopen = async (name) => {
+      const before = (await runs()).length;
+      const exit = await answer("terminal.open", {
+        threadId: name,
+        terminalId: "term-1",
+        cwd: folderOf(name),
+      });
+      return {
+        exit,
+        branch: git(folderOf(name), "branch", "--show-current"),
+        ran: (await runs()).slice(before),
+      };
+    };
+    seen.laid = await reopen("laid");
+    seen.withdraw = await approve(null);
+    seen.laidUnapproved = await reopen("laid-unapproved");
+    const failing = "node layout.mjs fail";
+    await layout(failing);
+    seen.approveFailing = await approve(failing);
+    seen.laidFailed = await reopen("laid-failed");
+
     // thread.delete
     const deleted = (thread) =>
       db
@@ -259,6 +292,61 @@ async function cases({ agent, db, server, cookie }) {
       () => "The deleted thread's terminal stayed open",
     );
     seen.deletedFolderKept = await checkout("open");
+
+    // A delete takes the thread's stored files and preview tabs, and no other thread's.
+    const upload = async ({ bytes, ...metadata }) => {
+      metadata.sizeBytes = bytes.length;
+      const issued = await answer("attachments.createUploadUrl", metadata, (value) => value);
+      const response = await fetch(server.origin + issued.relativeUrl, {
+        method: "POST",
+        body: bytes,
+        signal: AbortSignal.timeout(10_000),
+      });
+      NodeAssert.equal(response.status, 204);
+      return { ...metadata, id: issued.attachmentId };
+    };
+    const owners = ["present", "attach"];
+    const text = Buffer.from("abc");
+    // The Rust server checks an image's first bytes.
+    const png = Buffer.from("89504e470d0a1a0a", "hex");
+    for (const thread of owners) {
+      const attachments = [
+        await upload({ type: "file", name: "notes.txt", mimeType: "text/plain", bytes: text }),
+        await upload({ type: "image", name: "shot.png", mimeType: "image/png", bytes: png }),
+      ];
+      seen[thread + " attached"] = await command("message.dispatch", "files-" + thread, {
+        threadId: thread,
+        messageId: "files-" + thread,
+        text: "Go [answer]",
+        attachments,
+        createdBy: "user",
+        creationSource: "web",
+        dispatchMode: { type: "start_immediately" },
+      });
+      await settled(thread);
+      seen[thread + " tab"] = await answer("preview.open", { threadId: thread });
+    }
+    const storedFiles = async () => {
+      const names = await NodeFSP.readdir(NodePath.join(server.state, "attachments"));
+      return names.filter((name) => !name.startsWith("pending-")).sort();
+    };
+    const filesOf = async (thread) =>
+      (await storedFiles())
+        .filter((name) => name.startsWith(thread + "-"))
+        .map((name) => NodePath.extname(name))
+        .sort();
+    const tabs = (thread) =>
+      answer("preview.list", { threadId: thread }, (value) => value.sessions.length);
+    seen.ownedBefore = [await filesOf("present"), await filesOf("attach"), await tabs("present")];
+    NodeAssert.equal(seen.ownedBefore[2], 1, JSON.stringify(seen["present tab"]));
+    seen.deleteOwner = await command("thread.delete", "delete-owner", { threadId: "present" });
+    // Node cleans up after answering.
+    await waitFor(
+      async () =>
+        (await filesOf("present")).length === 0 && (await tabs("present")) === 0 ? true : undefined,
+      () => "The deleted thread kept its files or preview tabs",
+    );
+    seen.ownedAfter = [await filesOf("attach"), await tabs("attach")];
 
     // The parent goes with its side chat and its running subagent.
     seen.fork = await command("thread.fork", "fork-side", {
@@ -325,11 +413,15 @@ for (const [label, native] of [
         codex: { driver: "codex", enabled: true, config: { binaryPath: codex } },
       },
     });
-    await withParent(native, { scratch, settings }, async (context) => {
-      const seen = await cases(context);
-      outcomes.set(label, seen);
-      if (process.env.T3_PARITY_PRINT) console.log(label, JSON.stringify(seen, null, 1));
-    });
+    await withParent(
+      native,
+      { scratch, settings, scopes: ["preview:operate"] },
+      async (context) => {
+        const seen = await cases(context);
+        outcomes.set(label, seen);
+        if (process.env.T3_PARITY_PRINT) console.log(label, JSON.stringify(seen, null, 1));
+      },
+    );
   });
 }
 

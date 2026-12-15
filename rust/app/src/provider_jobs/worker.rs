@@ -392,6 +392,10 @@ fn is_rate_limit_error(message: &str) -> bool {
         || lower.contains("rate_limit")
         || lower.contains("too many requests")
         || lower.contains("usage limit")
+        || lower.contains("credit balance is too low")
+        || lower.contains("out of credits")
+        || lower.contains("out of extra usage")
+        || lower.contains("hit your limit")
         || lower.contains("insufficient_quota")
         || lower.contains("quota")
 }
@@ -411,7 +415,7 @@ fn try_failover_same_turn(dir: &Path, rid: &str, reason: &str) -> Option<String>
     let overrides = &policy.settings["projectSettingsOverrides"][&project_id];
     let plan = crate::auto_router::plan_for_settings(
         dir,
-        &policy.settings,
+        &policy,
         Some(overrides),
         "",
         false,
@@ -690,8 +694,8 @@ fn execute(
 ) -> Result<Execution> {
     let db = open(dir)?;
     let writer = SqliteWriter::for_dir(dir)?;
-    let (raw, mode, prompt, workspace, resume, check_worktree, attached, branch, design, ordinal, plan, output_schema, fresh):
-        (String, String, String, String, Option<String>, bool, bool, Option<String>, Option<String>, i64, bool, Option<Value>, bool) = db.query_row(
+    let (raw, mode, prompt, workspace, resume, check_worktree, attached, branch, design, ordinal, plan, output_schema, fresh, project_id, tool_overrides):
+        (String, String, String, String, Option<String>, bool, bool, Option<String>, Option<String>, i64, bool, Option<Value>, bool, String, Option<String>) = db.query_row(
         "SELECT j.selection,j.mode,j.prompt,
                 coalesce(json_extract(t.payload_json,'$.worktreePath'),p.workspace_root),
                 CASE WHEN EXISTS(SELECT 1 FROM native_provider_fresh_sessions f WHERE f.run_id=j.run_id) THEN NULL ELSE n.native_session END,
@@ -703,7 +707,8 @@ fn execute(
                           AND json_extract(args,'$.launch.workspace.type')='existing_worktree'),
                 json_extract(t.payload_json,'$.branch'), d.selection, r.ordinal, t.interaction_mode='plan',
                 json_extract(r.payload_json,'$.outputSchema'),
-                json_extract(r.payload_json,'$.freshContext') IS 1
+                json_extract(r.payload_json,'$.freshContext') IS 1,
+                j.project_id, json_extract(t.payload_json,'$.toolOverrides.mcpServers')
          FROM native_provider_jobs j
          LEFT JOIN native_provider_design d ON d.run_id=j.run_id
          JOIN native_provider_threads n ON n.thread_id=j.thread_id
@@ -712,7 +717,7 @@ fn execute(
          JOIN orchestration_v2_projection_runs r ON r.run_id=j.run_id
          WHERE j.run_id=?1 AND p.archived_at IS NULL AND p.deleted_at IS NULL
            AND t.archived_at IS NULL AND t.deleted_at IS NULL",
-        [rid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?)),
+        [rid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?)),
     )?;
     let selection: Value = serde_json::from_str(&raw)?;
     let instance = selection["instanceId"].as_str().ok_or("Invalid provider")?;
@@ -723,7 +728,7 @@ fn execute(
         let policy = ExecutionPolicy::read(dir)?;
         policy.check_mode(&mode)?;
         let (provider, executable, item) = policy.driver(instance)?;
-        if plan && !matches!(provider, Provider::Codex | Provider::Claude) {
+        if plan && !matches!(provider, Provider::Codex | Provider::Claude | Provider::Cursor) {
             return Err("The selected provider does not support plan mode in the native server".into());
         }
         let environment = provider_configuration::environment(dir, instance, &item)?;
@@ -751,11 +756,21 @@ fn execute(
             }).transpose()?;
         (policy, provider, executable, item, environment, antigravity, local_acp)
     };
+    // Claude reports API ids; the turn keeps the catalog slug, as in Node.
+    let custom = custom_models(dir, instance);
+    let reported_model = |model: &str| match provider {
+        Provider::Claude => claude_reported_slug(&custom, model),
+        _ => model.to_owned(),
+    };
     let cfg = &policy.settings;
     // Waits out a removal of the folder; the turn then counts as live there until it ends.
     let _live = crate::workspace_lease::start(Path::new(&workspace));
-    super::worktree_restore::restore(&db, dir, tid, &|| !stop.load(Ordering::Acquire))?;
-    if check_worktree {
+    super::worktree_restore::restore(&db, dir, tid, rid, &|| !stop.load(Ordering::Acquire))?;
+    // Node runs a No project folder as it is: there is no checkout there to bring up to date.
+    let scratch = Path::new(&workspace)
+        .parent()
+        .is_some_and(|parent| crate::serve::managed_projects::is_scratch_project(dir, parent));
+    if check_worktree && !scratch {
         worktree_freshness::ensure_fresh(Path::new(&workspace), branch.as_deref(), attached, stop)?;
     }
     let owner: String = db.query_row(
@@ -885,6 +900,13 @@ fn execute(
         preview_thread_id: (cfg!(unix) && !compact).then(|| tid.to_owned()),
         delivery_scope: (!compact).then(|| (dir.to_owned(), rid.into())),
         skill_state_dir: (!compact).then(|| dir.to_owned()),
+        user_mcp_servers: if compact {
+            Vec::new()
+        } else {
+            let overrides = tool_overrides.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or(Value::Null);
+            let servers = provider_run::user_mcp::resolve(dir, &crate::serve::rpc_config::effective_saved_settings(dir), Some(&project_id), &overrides);
+            provider_run::user_mcp::expand_from_environment(servers)
+        },
         preview: preview
             .filter(|_| !compact && policy.allows_preview())
             .map(|service| service.authorize()),
@@ -1028,12 +1050,36 @@ fn execute(
                                 None
                             }
                         }
+                        provider_run::Event::Model(model) => {
+                            if let Some(native_ref) = native.clone() {
+                                let model = reported_model(model);
+                                writer.write(move |tx| {
+                                    if !force_stopped(tx, &rid_owned)? {
+                                        provider_turn::model(tx, &rid_owned, &native_ref, &model, &now())?;
+                                    }
+                                    Ok(())
+                                })?;
+                            }
+                            None
+                        }
                         provider_run::Event::Item(item) => {
                             if let Some(native_ref) = native.clone() {
                                 let item = item.clone();
                                 writer.write(move |tx| {
                                     if !force_stopped(tx, &rid_owned)? {
                                         provider_turn::item(tx, &rid_owned, &native_ref, &item, &now())?;
+                                    }
+                                    Ok(())
+                                })?;
+                            }
+                            None
+                        }
+                        provider_run::Event::Subagent(change) => {
+                            if let Some(native_ref) = native.clone() {
+                                let change = change.clone();
+                                writer.write(move |tx| {
+                                    if !force_stopped(tx, &rid_owned)? {
+                                        native_subagent::apply(tx, &rid_owned, &native_ref, &change, &now())?;
                                     }
                                     Ok(())
                                 })?;
@@ -1049,14 +1095,15 @@ fn execute(
                     publish_projection(tid);
                     Ok(())
                 };
-                // Work items only show progress: a failed write must not fail the provider turn.
-                let result = if matches!(event, provider_run::Event::Item(_)) {
+                let is_progress = matches!(event, provider_run::Event::Item(item) if item["type"] != "run_boundary");
+                // Boundaries are required for rollback; other items only show progress.
+                let result = if is_progress {
                     apply()
                 } else {
                     retry_busy(stop, &mut apply)
                 };
                 match result {
-                    Err(error) if !matches!(event, provider_run::Event::Item(_)) => Err(error.to_string()),
+                    Err(error) if !is_progress => Err(error.to_string()),
                     _ => Ok(()),
                 }
             })?,
@@ -1219,6 +1266,28 @@ fn execute(
                         Ok(())
                     })?;
                 }
+                provider_run::Event::Model(model) => {
+                    if let Some(native_ref) = native.clone() {
+                        let model = reported_model(model);
+                        writer.write(move |tx| {
+                            if !force_stopped(tx, &rid_owned)? {
+                                provider_turn::model(tx, &rid_owned, &native_ref, &model, &now())?;
+                            }
+                            Ok(())
+                        })?;
+                    }
+                }
+                provider_run::Event::Subagent(change) => {
+                    if let Some(native_ref) = native.clone() {
+                        let change = change.clone();
+                        writer.write(move |tx| {
+                            if !force_stopped(tx, &rid_owned)? {
+                                native_subagent::apply(tx, &rid_owned, &native_ref, &change, &now())?;
+                            }
+                            Ok(())
+                        })?;
+                    }
+                }
                 provider_run::Event::Item(item) => {
                     if let Some(native_ref) = native.clone() {
                         let item = item.clone();
@@ -1234,12 +1303,9 @@ fn execute(
             publish_projection(tid);
             Ok(())
         };
-        let is_progress = matches!(
-            event,
-            provider_run::Event::Item(_)
-                | provider_run::Event::AssistantOutput { streaming: true, .. }
-        );
-        // Work items and streaming output deltas only show progress: a failed write must not fail the provider turn.
+        let is_progress = matches!(event, provider_run::Event::Item(item) if item["type"] != "run_boundary")
+            || matches!(event, provider_run::Event::AssistantOutput { streaming: true, .. });
+        // Boundaries are required for rollback; other items and streaming output only show progress.
         let write_result = if is_progress {
             apply()
         } else {
@@ -1372,6 +1438,7 @@ fn end(
     )?;
     interactive::cancel(tx, &tid, rid, completed_at)?;
     if current == Some("interrupted") {
+        control::interrupt_result(tx, rid, completed_at)?;
         for text in control::cancel_steers(tx, &tid, rid, completed_at)? {
             notice(tx, rid, &format!("The agent did not confirm reading your steer before Stop. It may not have been delivered. Resend it if needed: {text:?}"), completed_at)?;
         }
@@ -1476,6 +1543,124 @@ pub(super) fn notice(tx: &Transaction, rid: &str, error: &str, at: &str) -> Resu
             "nativeItemRef":null,"parentItemId":null,"ordinal":ordinal,"status":"completed","title":null,"startedAt":at,"completedAt":at,"updatedAt":at,"type":"system_notice","message":error});
     tx.execute("INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json) VALUES (?1,?2,?3,?4,?5,'system_notice','completed',?6,?7)",params![item,tid,rid,format!("node:{rid}"),ordinal,at,payload.to_string()])?;
     projection::event(tx, &tid, Some(rid), "turn-item.updated", &payload, at)
+}
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::*;
+
+    #[test]
+    fn grok_boundary_write_failures_are_required_in_both_event_sinks() {
+        crate::provider_run::cursor::signin::tests::fake_worker();
+        for switching in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let dir = home.path();
+            crate::migrations::startup::standalone(&dir.join("statev2.sqlite"), |_| Ok(())).unwrap();
+            let _workers = prepare(dir, None).unwrap();
+            fs::write(dir.join("environment-id"), "environment").unwrap();
+            fs::write(dir.join("settings.json"), json!({"providerInstances":{
+                "grok":{"driver":"cursor","enabled":true,
+                    "environment":[{"name":"CURSOR_API_KEY","value":"test-key","sensitive":false}]}}}).to_string()).unwrap();
+            let mut db = open(dir).unwrap();
+            let tx = db.transaction().unwrap();
+            let at = now();
+            let selection = json!({"instanceId":"grok","model":"auto","options":[]});
+            tx.execute("INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at,tracked_folders_json)
+                VALUES('project','Project',?1,'[]',?2,?2,'[]')", params![dir.to_str(), at]).unwrap();
+            projection::create_thread(&tx, "thread", "project", "Thread", &selection, "cursor",
+                "full-access", "default", "web", None, None, None, None, &at).unwrap();
+            projection::create_run(&tx, "thread", "run", "message", &selection, "cursor", "running",
+                false, None, &at).unwrap();
+            tx.execute("INSERT INTO native_provider_threads VALUES('thread',NULL)", []).unwrap();
+            tx.execute("INSERT INTO native_provider_owner VALUES('thread',?1)",
+                [if switching { "previous" } else { "grok" }]).unwrap();
+            tx.execute("INSERT INTO native_provider_jobs(run_id,thread_id,project_id,selection,mode,prompt,state)
+                VALUES('run','thread','project',?1,'full-access','go','running')", [selection.to_string()]).unwrap();
+            tx.execute_batch("CREATE TRIGGER reject_boundary BEFORE INSERT ON native_provider_boundaries
+                BEGIN SELECT RAISE(ABORT,'boundary write failed'); END;").unwrap();
+            tx.commit().unwrap();
+            let result = execute(dir, "run", "thread", &AtomicBool::new(false), None, &provider_run::CodexPool::default());
+            let error = result.err().expect("the boundary write must fail the turn");
+            assert!(error.to_string().contains("boundary write failed"), "{error}; switching={switching}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod stop_row_tests {
+    use super::*;
+
+    fn signals(db: &rusqlite::Connection, run: &str) -> Vec<(String, String, String, Option<String>, String)> {
+        db.prepare(
+            "SELECT type,status,json_extract(payload_json,'$.title'),json_extract(payload_json,'$.parentItemId'),
+                json_extract(payload_json,'$.message')
+             FROM orchestration_v2_projection_turn_items WHERE run_id=?1 AND type LIKE 'run_interrupt_%' ORDER BY ordinal",
+        )
+        .unwrap()
+        .query_map([run], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
+
+    #[test]
+    fn a_stopped_run_shows_its_stop_row_with_the_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        crate::migrations::startup::standalone(&dir.join("statev2.sqlite"), |_| Ok(())).unwrap();
+        let _workers = prepare(dir, None).unwrap();
+        let mut db = open(dir).unwrap();
+        let at = now();
+        let tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at,tracked_folders_json)
+            VALUES('project','Project',?1,'[]',?2,?2,'[]')", params![dir.to_str(), at]).unwrap();
+        let selection = json!({"instanceId":"codex","model":"gpt-5","options":[]});
+        for (thread, status, job) in [("running", "running", "running"), ("unstarted", "preparing", "queued")] {
+            projection::create_thread(
+                &tx, thread, "project", "Thread", &selection, "codex", "approval-required",
+                "default", "web", None, None, None, None, &at,
+            )
+            .unwrap();
+            projection::create_run(&tx, thread, thread, &format!("{thread}-message"), &selection, "codex", status, false, None, &at)
+                .unwrap();
+            tx.execute(
+                "INSERT INTO native_provider_jobs(run_id,thread_id,project_id,selection,mode,prompt,state)
+                 VALUES(?1,?1,'project','{}','default','go',?2)",
+                params![thread, job],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        for run in ["running", "unstarted"] {
+            control::dispatch(
+                dir,
+                &json!({"type":"run.interrupt","commandId":format!("stop-{run}"),"threadId":run,"runId":run,"reason":"Not this way"}),
+                || true,
+            )
+            .unwrap();
+        }
+
+        let request = |_run: &str| {
+            ("run_interrupt_request".to_owned(), "completed".to_owned(), "Interrupt requested".to_owned(), None, "Not this way".to_owned())
+        };
+        let result = |run: &str| {
+            (
+                "run_interrupt_result".to_owned(),
+                "interrupted".to_owned(),
+                "Interrupted".to_owned(),
+                Some(format!("turn-item:run:{run}:signal:interrupt-request")),
+                "Not this way".to_owned(),
+            )
+        };
+        // A run the provider never started ends at Stop; a running turn ends when its provider stops.
+        assert_eq!(signals(&db, "unstarted"), [request("unstarted"), result("unstarted")]);
+        assert_eq!(signals(&db, "running"), [request("running")]);
+
+        let tx = db.transaction().unwrap();
+        end(&tx, "running", "interrupted", None, None, None, None, false).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(signals(&db, "running"), [request("running"), result("running")]);
+    }
 }
 
 #[cfg(test)]

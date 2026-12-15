@@ -145,6 +145,10 @@ pub(super) fn sweep(dir: &Path, trigger: &str, terminals: &Manager) -> Value {
             "bytes": (files > 0).then_some(bytes), "files": (files > 0).then_some(files),
         }));
     }
+    // Last, so the passes above still find what a deleted thread left.
+    if let Err(error) = purge_deleted_threads(dir) {
+        eprintln!("Could not purge deleted threads: {error}");
+    }
     let count = |outcome: &str| entries.iter().filter(|e| e["outcome"] == outcome).count();
     let counts =
         json!({"removed": count("removed"), "kept": count("kept"), "failed": count("failed")});
@@ -167,6 +171,15 @@ pub(super) fn sweep(dir: &Path, trigger: &str, terminals: &Manager) -> Value {
     });
     *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = report.clone();
     report
+}
+
+fn purge_deleted_threads(dir: &Path) -> rusqlite::Result<()> {
+    let mut db = rusqlite::Connection::open_with_flags(
+        dir.join("statev2.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    crate::doctor_cli::store::purge(&mut db)
 }
 
 fn clean_files(

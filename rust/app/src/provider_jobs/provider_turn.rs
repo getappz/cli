@@ -89,6 +89,19 @@ pub(super) fn start(tx: &Transaction, rid: &str, provider: Provider, instance: &
     Ok(Native { thread, turn, driver })
 }
 
+/// Keeps the model the provider reported on the running turn, where `executedModel` is read from.
+pub(super) fn model(
+    tx: &Transaction, rid: &str, native: &Native, model: &str, at: &str,
+) -> Result<()> {
+    let Some((tid, raw)): Option<(String, String)> = tx.query_row(
+        "UPDATE orchestration_v2_projection_provider_turns SET payload_json=json_set(payload_json,'$.model',?2)
+         WHERE provider_turn_id=?1 AND json_extract(payload_json,'$.model') IS NOT ?2
+         RETURNING thread_id,payload_json",
+        params![native.turn, model], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()? else { return Ok(()) };
+    projection::event(tx, &tid, Some(rid), "provider-turn.updated", &serde_json::from_str(&raw)?, at)
+}
+
 pub(super) fn request(
     tx: &Transaction, tid: &str, rid: &str, native: &Native, request: &str,
     kind: &str, params: &Value, at: &str,
@@ -181,7 +194,21 @@ pub(super) fn claim(tx: &Transaction, native: &Native, mid: &str, at: &str) -> R
 
 /// Projects one Codex `exec --json` item in the shape Node gives the same item from the app server.
 pub(super) fn item(tx: &Transaction, rid: &str, native: &Native, item: &Value, at: &str) -> Result<()> {
+    project_item(tx, rid, native, item, None, at)
+}
+
+pub(super) fn child_item(tx: &Transaction, task: &Value, item: &Value, at: &str) -> Result<()> {
+    let native = Native { thread: task["providerThreadId"].as_str().unwrap_or_default().into(), turn: String::new(), driver: "codex" };
+    project_item(tx, task["id"].as_str().unwrap_or_default(), &native, item, Some(task), at)
+}
+
+fn project_item(tx: &Transaction, rid: &str, native: &Native, item: &Value, child: Option<&Value>, at: &str) -> Result<()> {
     let Some(native_id) = item["id"].as_str() else { return Ok(()) };
+    if item["type"] == "run_boundary" {
+        tx.execute("INSERT OR REPLACE INTO native_provider_boundaries(run_id,session,cursor) VALUES (?1,?2,?3)",
+            params![rid, item["session"].as_str(), native_id])?;
+        return Ok(());
+    }
     let status = match item["status"].as_str() {
         Some("in_progress") | None => "running",
         Some("completed") => "completed",
@@ -248,9 +275,19 @@ pub(super) fn item(tx: &Transaction, rid: &str, native: &Native, item: &Value, a
             entries.push((native_id.into(), "todo_list", "todo_list",
                 json!({"planId":format!("plan:{rid}:{native_id}"),"steps":steps})));
         }
+        Some("proposed_plan") => {
+            entries.push((native_id.into(), "proposed_plan", "plan",
+                json!({"planId":format!("plan:{rid}:{native_id}"),"markdown":item["text"],"streaming":status == "running"})));
+        }
         _ => return Ok(()),
     }
-    let tid: String = tx.query_row("SELECT thread_id FROM orchestration_v2_projection_runs WHERE run_id=?1", [rid], |r| r.get(0))?;
+    let tid: String = match child {
+        Some(task) => task["childThreadId"].as_str().unwrap_or_default().into(),
+        None => tx.query_row("SELECT thread_id FROM orchestration_v2_projection_runs WHERE run_id=?1", [rid], |r| r.get(0))?,
+    };
+    let root = if child.is_some() { format!("{rid}:thread-root") } else { root(rid) };
+    let run = child.is_none().then_some(rid);
+    let turn = child.is_none().then_some(native.turn.as_str());
     let ended = (!matches!(status, "pending" | "running" | "waiting")).then_some(at);
     // A node has no pending state of its own.
     let node_status = if status == "pending" { "running" } else { status };
@@ -267,16 +304,27 @@ pub(super) fn item(tx: &Transaction, rid: &str, native: &Native, item: &Value, a
             None => (tx.query_row("SELECT coalesce(max(ordinal),0)+1 FROM orchestration_v2_projection_turn_items WHERE thread_id=?1",
                 [&tid], |r| r.get(0))?, at.into()),
         };
-        let node_payload = json!({"id":node,"threadId":tid,"runId":rid,"parentNodeId":root(rid),"rootNodeId":root(rid),
-            "kind":node_kind,"status":node_status,"countsForRun":item["counts_for_run"] == true,"providerThreadId":native.thread,"providerTurnId":native.turn,
+        let node_payload = json!({"id":node,"threadId":tid,"runId":run,"parentNodeId":root.clone(),"rootNodeId":root.clone(),
+            "kind":node_kind,"status":node_status,"countsForRun":item["counts_for_run"] == true,"providerThreadId":native.thread,"providerTurnId":turn,
             "nativeItemRef":item_ref,"runtimeRequestId":fields["requestId"],"checkpointScopeId":null,"startedAt":started,"completedAt":ended});
         tx.execute("INSERT INTO orchestration_v2_projection_nodes(node_id,thread_id,run_id,root_node_id,kind,status,started_at,completed_at,payload_json)
             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(node_id) DO UPDATE SET status=excluded.status,
             completed_at=excluded.completed_at,payload_json=excluded.payload_json",
-            params![node, tid, rid, root(rid), node_kind, node_status, started.as_str(), ended, node_payload.to_string()])?;
-        projection::event(tx, &tid, Some(rid), "node.updated", &node_payload, at)?;
-        let mut payload = json!({"id":item_id,"threadId":tid,"runId":rid,"nodeId":node,"providerThreadId":native.thread,
-            "providerTurnId":native.turn,"nativeItemRef":item_ref,"parentItemId":null,"ordinal":ordinal,"status":status,
+            params![node, tid, run, root.clone(), node_kind, node_status, started.as_str(), ended, node_payload.to_string()])?;
+        projection::event(tx, &tid, run, "node.updated", &node_payload, at)?;
+        if kind == "proposed_plan" {
+            // `active` is what offers "Implement plan"; a draft is still being written.
+            let state = if status == "running" { "draft" } else { "active" };
+            let plan = json!({"id":fields["planId"],"threadId":tid,"runId":run,"nodeId":node,"kind":kind,
+                "status":state,"markdown":fields["markdown"]});
+            tx.execute("INSERT INTO orchestration_v2_projection_plans(plan_id,thread_id,run_id,node_id,kind,status,payload_json)
+                VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(plan_id) DO UPDATE SET status=excluded.status,
+                payload_json=excluded.payload_json",
+                params![fields["planId"].as_str(), tid, run, node, kind, state, plan.to_string()])?;
+            projection::event(tx, &tid, run, "plan.updated", &plan, at)?;
+        }
+        let mut payload = json!({"id":item_id,"threadId":tid,"runId":run,"nodeId":node,"providerThreadId":native.thread,
+            "providerTurnId":turn,"nativeItemRef":item_ref,"parentItemId":null,"ordinal":ordinal,"status":status,
             "title":item["title"],"startedAt":started,"completedAt":ended,"updatedAt":at,"type":kind});
         for (key, value) in fields.as_object().into_iter().flatten() {
             payload[key] = value.clone();
@@ -284,8 +332,8 @@ pub(super) fn item(tx: &Transaction, rid: &str, native: &Native, item: &Value, a
         tx.execute("INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json)
             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(turn_item_id) DO UPDATE SET type=excluded.type,status=excluded.status,
             updated_at=excluded.updated_at,payload_json=excluded.payload_json",
-            params![item_id, tid, rid, node, ordinal, kind, status, at, payload.to_string()])?;
-        projection::event(tx, &tid, Some(rid), "turn-item.updated", &payload, at)?;
+            params![item_id, tid, run, node, ordinal, kind, status, at, payload.to_string()])?;
+        projection::event(tx, &tid, run, "turn-item.updated", &payload, at)?;
     }
     Ok(())
 }
@@ -302,6 +350,7 @@ pub(super) fn end(
     tx: &Transaction, rid: &str, outcome: &str, at: &str, cache_usage: Option<&Value>,
 ) -> Result<()> {
     let status = if outcome == "superseded" { "interrupted" } else { outcome };
+    super::native_subagent::end(tx, rid, status, at)?;
     // Work the provider never finished (a stop, a crash) ends with the run instead of spinning.
     let open: Vec<(String, String, String)> = tx.prepare(
         "SELECT 'node',node_id,payload_json FROM orchestration_v2_projection_nodes

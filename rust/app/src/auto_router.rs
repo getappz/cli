@@ -407,7 +407,7 @@ pub(crate) fn plan_from_inputs(
 /// Build an ordered cross-provider fallback plan from Studio `settings.json` + live usage readings.
 pub(crate) fn plan_for_settings(
     dir: &Path,
-    settings: &Value,
+    policy: &crate::provider_jobs::ExecutionPolicy,
     overrides: Option<&Value>,
     prompt: &str,
     design: bool,
@@ -415,40 +415,40 @@ pub(crate) fn plan_for_settings(
     active_jobs_by_instance: &HashMap<String, usize>,
 ) -> RoutePlan {
     let mut instances = Vec::new();
-    if let Some(map) = settings["providerInstances"].as_object() {
-        for (id, cfg) in map {
-            let Some(driver) = cfg["driver"].as_str() else {
-                continue;
-            };
-            let Some(provider) = parse_provider(driver) else {
-                continue;
-            };
-            let base_enabled = cfg["enabled"].as_bool().unwrap_or(true);
-            let override_enabled = overrides
-                .and_then(|o| o["providerInstances"][id]["enabled"].as_bool())
-                .unwrap_or(true);
-            let default_model = cfg["defaultModel"]
-                .as_str()
-                .or_else(|| cfg["model"].as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && *s != "auto")
-                .map(ToOwned::to_owned);
-            let usage = crate::serve::usage::instance_usage_percent(dir, id, cfg).map(
-                |(used_percent, resets_at_ms)| UsageSnapshot {
-                    used_percent,
-                    resets_at_ms,
-                },
-            );
-            let active_jobs = active_jobs_by_instance.get(id).copied().unwrap_or(0);
-            instances.push(InstanceInput {
-                instance_id: id.clone(),
-                provider,
-                enabled: base_enabled && override_enabled,
-                default_model,
-                usage,
-                active_jobs,
-            });
+    let configured = policy.settings["providerInstances"].as_object();
+    let ids = configured.into_iter().flat_map(|map| map.keys().map(String::as_str))
+        .chain(["codex", "claudeAgent"].into_iter()
+            .filter(|id| configured.is_none_or(|map| !map.contains_key(*id))));
+    for id in ids {
+        let Ok((provider, executable, cfg)) = policy.driver(id) else {
+            continue;
+        };
+        if overrides.is_some_and(|o| o["providerInstances"][id]["enabled"] == false)
+            || crate::serve::provider_configuration::check_executable(dir, id, &cfg, provider, executable).is_err()
+        {
+            continue;
         }
+        let default_model = cfg["defaultModel"]
+            .as_str()
+            .or_else(|| cfg["model"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "auto")
+            .map(ToOwned::to_owned);
+        let usage = crate::serve::usage::instance_usage_percent(dir, id, &cfg).map(
+            |(used_percent, resets_at_ms)| UsageSnapshot {
+                used_percent,
+                resets_at_ms,
+            },
+        );
+        let active_jobs = active_jobs_by_instance.get(id).copied().unwrap_or(0);
+        instances.push(InstanceInput {
+            instance_id: id.to_owned(),
+            provider,
+            enabled: true,
+            default_model,
+            usage,
+            active_jobs,
+        });
     }
     let total_active: usize = active_jobs_by_instance.values().sum();
     let resources = SystemResources::sample(total_active);
@@ -511,22 +511,6 @@ fn provider_tier_fit(provider: Provider, tier: Tier) -> i32 {
 
 fn is_local_heavy(provider: Provider) -> bool {
     matches!(provider, Provider::LocalAcp | Provider::Pi | Provider::Muse)
-}
-
-fn parse_provider(driver: &str) -> Option<Provider> {
-    match driver {
-        "codex" => Some(Provider::Codex),
-        "claudeAgent" | "claude" => Some(Provider::Claude),
-        "kiro" => Some(Provider::Kiro),
-        "fx" => Some(Provider::Fx),
-        "antigravity" => Some(Provider::Antigravity),
-        "localAcp" => Some(Provider::LocalAcp),
-        "cursor" => Some(Provider::Cursor),
-        "opencode" => Some(Provider::OpenCode),
-        "pi" => Some(Provider::Pi),
-        "muse" => Some(Provider::Muse),
-        _ => None,
-    }
 }
 
 fn now_ms() -> i64 {

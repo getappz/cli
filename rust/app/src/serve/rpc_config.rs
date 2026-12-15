@@ -735,6 +735,60 @@ pub(crate) fn save_project_settings(
     }
 }
 
+/// As Node does when it starts: a deletion's best-effort cleanup can leave overrides behind.
+pub(super) fn sweep_project_settings(dir: &Path) -> Result<(), String> {
+    let Some(saved) = fs::read_to_string(dir.join("settings.json"))
+        .ok()
+        .and_then(|text| crate::theme_cli::parse_settings(&text))
+    else {
+        return Ok(());
+    };
+    let db = rusqlite::Connection::open_with_flags(
+        dir.join("statev2.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(|e| e.to_string())?;
+    let deleted: std::collections::HashMap<String, bool> = db
+        .prepare("SELECT project_id, deleted_at IS NOT NULL FROM projection_projects")
+        .and_then(|mut query| {
+            query
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect()
+        })
+        .map_err(|e| e.to_string())?;
+    let sweep = |settings: &mut Value| {
+        let ids: Vec<String> = settings["projectSettingsOverrides"]
+            .as_object()
+            .map(|overrides| overrides.keys().cloned().collect())
+            .unwrap_or_default();
+        for id in ids {
+            match deleted.get(&id) {
+                Some(false) => {}
+                Some(true) => {
+                    crate::project_scripts::save_project(settings, &id, &ProjectDefaults::Forget);
+                }
+                None => {
+                    if let Some(overrides) = settings["projectSettingsOverrides"].as_object_mut() {
+                        overrides.shift_remove(&id);
+                    }
+                }
+            }
+        }
+    };
+    let mut swept = saved.clone();
+    sweep(&mut swept);
+    if swept == saved {
+        return Ok(());
+    }
+    edit_settings_with_secrets(dir, "projectSettingsOverrides", |settings| {
+        let before = settings.clone();
+        sweep(settings);
+        mcp_settings::plan(dir, &before, settings).map_err(drop)
+    })
+    .map(drop)
+    .map_err(|error| error.to_string())
+}
+
 pub(crate) fn save_settings(
     dir: &Path,
     payload: &Value,
@@ -1226,6 +1280,33 @@ pub(super) fn snapshot(dir: &Path, base: &Value, mut state: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_keeps_only_what_live_and_deleted_projects_still_need() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = rusqlite::Connection::open(dir.path().join("statev2.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE projection_projects (project_id TEXT, deleted_at TEXT);
+             INSERT INTO projection_projects VALUES ('live', NULL), ('kept', 'x'), ('gone', 'x');",
+        )
+        .unwrap();
+        let path = dir.path().join("settings.json");
+        let entry = json!({"defaultAutoPull":true});
+        let cleanup = json!({"mode":"off"});
+        let saved = json!({"projectSettingsOverrides":{
+            "live": entry,
+            "kept": {"defaultAutoPull":true,"worktreeCleanup":cleanup},
+            "gone": entry,
+            "unknown": {"worktreeCleanup":cleanup},
+        }});
+        fs::write(&path, saved.to_string()).unwrap();
+        sweep_project_settings(dir.path()).unwrap();
+        let swept: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            swept["projectSettingsOverrides"],
+            json!({"live": entry, "kept": {"worktreeCleanup":cleanup}})
+        );
+    }
 
     #[test]
     fn lean_ctx_workspace_settings_round_trip() {

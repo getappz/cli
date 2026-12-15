@@ -98,7 +98,9 @@ pub(crate) mod tailscale;
 mod terminal;
 mod thread_detail;
 mod thread_find;
-pub(crate) use thread_detail::{compact as compact_tool_output, truncate as truncate_detail};
+pub(crate) use thread_detail::{
+    compact as compact_tool_output, tool_attachment, truncate as truncate_detail,
+};
 pub(crate) mod usage;
 mod workflow_script;
 
@@ -643,11 +645,14 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
         if read && path.starts_with(crate::project_coordination::references::PREFIX) {
             return attachments::reference_view(authority.clone(), request).await;
         }
-        if local && (request.method() == Method::GET && path == "/oauth/mcp/authorize"
-            || request.method() == Method::POST && path.starts_with("/oauth/mcp/")) {
+        // A linked environment or MCP client carries its own credential and arrives under
+        // whatever name a tunnel, proxy or LAN gives this server. Browsers send `Origin`.
+        let machine = !headers.contains_key(header::ORIGIN) && !headers.contains_key("dpop");
+        if local && request.method() == Method::GET && path == "/oauth/mcp/authorize"
+            || (local || machine) && request.method() == Method::POST && path.starts_with("/oauth/mcp/") {
             return crate::environment_cli::oauth::handle(authority.clone(), request).await;
         }
-        if local && path == "/mcp" {
+        if (local || machine) && path == "/mcp" {
             let Some(token) = headers
                 .get(header::AUTHORIZATION)
                 .and_then(|v| v.to_str().ok())
@@ -700,12 +705,13 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
                 {
                     principal.runtime_mode_ceiling = mode.into();
                 }
+                // A link keeps its write scope, as in Node: the few tools it may call hold it
+                // to the narrowed modes. Other clients reach tools that do not, so lose it.
                 if interaction == "plan" || mode != "full-access" {
-                    let writes = principal.scopes.iter().any(|s| s == "orchestration:operate");
-                    principal.scopes.retain(|s| s == "orchestration:read");
-                    if writes && principal.peer_link {
-                        principal.scopes.push(crate::mcp_server::RECEIVES_MOVES.into());
-                    }
+                    let link = principal.peer_link;
+                    principal.scopes.retain(|s| {
+                        s == "orchestration:read" || link && s == "orchestration:operate"
+                    });
                 }
             }
             let expires = principal.link_expires_at.take();
@@ -1301,6 +1307,7 @@ async fn run(config: Config, served: &mut Option<tailscale::server::Served>) -> 
     let dir = config.state_dir;
     let _ownership = ownership(&dir)?;
     observability::init(&dir);
+    git_pr::configure(&dir);
     let trial = trial::Trial::open(&dir).await?;
     if trial.is_none()
         && dir.file_name().is_some_and(|name| name == "userdata")
@@ -1454,8 +1461,17 @@ async fn run(config: Config, served: &mut Option<tailscale::server::Served>) -> 
             descriptor["capabilities"]["serverSelfUpdateProgress"] = true.into();
         }
     }
+    let authority = if local_pairing {
+        Some(Arc::new(auth::Authority::new(
+            &dir,
+            cookie,
+            origin.clone(),
+        )?))
+    } else {
+        None
+    };
     let preview = if local_pairing {
-        preview::Preview::configured(&dir, &origin)
+        preview::Preview::configured(&dir, &origin, authority.as_ref().unwrap().previews.clone())
             .await
             .map_err(|error| error.to_string())?
     } else {
@@ -1463,15 +1479,6 @@ async fn run(config: Config, served: &mut Option<tailscale::server::Served>) -> 
     };
     let provider_workers = if local_execution {
         Some(crate::provider_jobs::prepare(&dir, preview.clone())?)
-    } else {
-        None
-    };
-    let authority = if local_pairing {
-        Some(Arc::new(auth::Authority::new(
-            &dir,
-            cookie,
-            origin.clone(),
-        )?))
     } else {
         None
     };
@@ -1510,6 +1517,9 @@ async fn run(config: Config, served: &mut Option<tailscale::server::Served>) -> 
     }
     if stop_requested.try_recv().is_ok() {
         return Ok(());
+    }
+    if let Err(error) = rpc_config::sweep_project_settings(&dir) {
+        eprintln!("Failed to sweep orphaned project settings overrides: {error}");
     }
     let mut ready_payload = json!({"at": rpc_config::server_time(), "environment": descriptor});
     // The trial must pass its commit gate before the service selection is reported.

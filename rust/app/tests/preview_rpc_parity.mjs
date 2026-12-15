@@ -181,6 +181,35 @@ try {
   send("subscribePreviewEvents", {});
   const threadId = "thread-preview-parity";
   const results = {};
+  results.profiles = await ok("preview.reportProfiles", {
+    profiles: [{ id: " work ", name: " Work ", kind: "incognito" }],
+    defaultProfileId: "work",
+    recordingFrameRate: 60,
+  });
+  results.savedProfiles = JSON.parse(
+    await NodeFSP.readFile(
+      NodePath.join(base, "userdata/server-browser/reported-profiles.json"),
+      "utf8",
+    ),
+  );
+  NodeAssert.default.deepEqual(results.savedProfiles, {
+    profiles: [{ id: "work", name: "Work", kind: "persistent" }],
+    defaultProfileId: "work",
+  });
+  results.invalidProfiles = [];
+  for (const payload of [
+    { profiles: [], defaultProfileId: "default", recordingFrameRate: 24 },
+    { profiles: [], defaultProfileId: "bad\u0000id" },
+    { profiles: [{ id: "a", name: "", kind: "persistent" }], defaultProfileId: "a" },
+  ]) {
+    results.invalidProfiles.push((await rpc("preview.reportProfiles", payload))._tag);
+  }
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- This standalone subprocess comparison targets the host OS.
+  if (NodeOS.platform() === "win32") {
+    results.stopLocalServer = await failed("preview.stopLocalServer", { pid: process.pid, port });
+    NodeAssert.default.equal(results.stopLocalServer.reason, "unsupported");
+    results.invalidStop = (await rpc("preview.stopLocalServer", { pid: 0, port }))._tag;
+  }
   const blank = await ok("preview.open", { threadId });
   const local = await ok("preview.open", {
     threadId: `  ${threadId}  `,

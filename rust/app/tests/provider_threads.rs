@@ -233,6 +233,15 @@ export default T3.workflow("agent-restart", {
     wait(&db, &turn, "interrupted");
     wait(&db, sibling["runId"].as_str().unwrap(), "completed");
     assert_eq!(status(&cancelled), "cancelled");
+    let stopped: String = db
+        .query_row(
+            "SELECT json_extract(payload_json,'$.message') FROM orchestration_v2_projection_turn_items
+             WHERE run_id=?1 AND type='run_interrupt_request'",
+            [&turn],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stopped, "Its workflow run was cancelled");
 
     fs::remove_file(home.join("design-gate-ready")).unwrap();
     let recovering = launch("recover", true);
@@ -1203,6 +1212,40 @@ fn auto_launch_checks_quota_before_selecting_the_provider() {
 }
 
 #[test]
+fn auto_thread_retries_claude_credit_failure_with_codex() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let bin = temp.path().join("bin");
+    let cwd = temp.path().join("project");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir(&cwd).unwrap();
+    fs::write(cwd.join("workspace"), "").unwrap();
+    let executable = |name| bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let claude = executable("claude");
+    compiler::copy_fixture("provider", &claude);
+    fs::copy(&claude, executable("codex")).unwrap();
+    let project = cwd.to_str().unwrap();
+    command(&home, &bin, &["project", "add", project]);
+    fs::write(home.join("userdata/settings.json"), json!({
+        "defaultRuntimeMode": "approval-required",
+        "defaultModelSelection": {"instanceId": "claudeAgent", "model": "auto"},
+        "providerInstances": {"claudeAgent": {"config": {"binaryPath": claude}}}
+    }).to_string()).unwrap();
+    let _server = server(&home, &bin);
+    let start: Value = serde_json::from_str(&command(&home, &bin, &[
+        "thread", "start", project, "fixture first", "--auto", "--wait", "--json",
+    ])).unwrap();
+    assert_eq!(start["reply"], "Claude response");
+    let tid = start["threadId"].as_str().unwrap();
+    let reply: Value = serde_json::from_str(&command(&home, &bin, &[
+        "thread", "send", tid, "fixture Claude credit exhausted", "--wait", "--json",
+    ])).unwrap();
+    assert_eq!(reply["threadId"], tid);
+    assert_eq!(reply["status"], "completed");
+    assert_eq!(reply["reply"], "Codex response");
+}
+
+#[test]
 fn original_turn_resumes_after_resolving_a_rebase_conflict() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
@@ -1757,6 +1800,71 @@ fn quiet_codex_turn_recovers_its_answer_and_original_completion_time() {
     assert_eq!(answers, ["Recovered answer"]);
 }
 
+#[test]
+fn codex_subagents_get_a_task_a_child_thread_and_their_model() {
+    check_codex_subagents("fixture subagents");
+}
+
+#[test]
+fn codex_recovered_subagents_settle_after_later_snapshot() {
+    check_codex_subagents("fixture recovered subagents");
+}
+
+fn check_codex_subagents(prompt: &str) {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let bin = home.join("bin");
+    let project = home.join("project");
+    fs::create_dir(&bin).unwrap();
+    fs::create_dir(&project).unwrap();
+    compiler::copy_fixture("provider", &bin.join(format!("codex{}", std::env::consts::EXE_SUFFIX)));
+    let path = project.to_str().unwrap();
+    command(home, &bin, &["project", "add", path]);
+    let _server = server(home, &bin);
+    let start: Value = serde_json::from_str(&command(home, &bin,
+        &["thread", "start", path, prompt, "--json"])).unwrap();
+    let rid = start["runId"].as_str().unwrap();
+    let db = Connection::open(home.join("userdata/statev2.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(3)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let status: String = db.query_row(
+            "SELECT status FROM orchestration_v2_projection_runs WHERE run_id=?1", [rid], |row| row.get(0)).unwrap();
+        if status == "completed" { break; }
+        assert!(Instant::now() < deadline, "turn remained {status}");
+        thread::sleep(Duration::from_millis(100));
+    }
+    let tasks: Vec<(String, String, String, String)> = db.prepare(
+        "SELECT child_thread_id,status,json_extract(payload_json,'$.model'),json_extract(payload_json,'$.result')
+         FROM orchestration_v2_projection_subagents WHERE run_id=?1 ORDER BY child_thread_id").unwrap()
+        .query_map([rid], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).unwrap()
+        .collect::<Result<_, _>>().unwrap();
+    let task = |child: &str, model: &str, result: &str|
+        (format!("thread:subagent:{}:{child}", start["threadId"].as_str().unwrap()), "completed".to_owned(), model.to_owned(), result.to_owned());
+    assert_eq!(tasks, [task("child-one", "gpt-5.4-mini", "It is private."), task("child-two", "gpt-6", "Hello.")]);
+    let child: String = db.query_row(
+        "SELECT json_extract(payload_json,'$.lineage.parentThreadId') FROM orchestration_v2_projection_threads WHERE thread_id=?1",
+        [&tasks[0].0], |row| row.get(0)).unwrap();
+    assert_eq!(child, start["threadId"].as_str().unwrap());
+    let commentary: String = db.query_row(
+        "SELECT json_extract(payload_json,'$.text') FROM orchestration_v2_projection_messages WHERE thread_id=?1 AND json_extract(payload_json,'$.text')='Finishing up.'",
+        [&tasks[0].0], |row| row.get(0)).unwrap();
+    assert_eq!(commentary, "Finishing up.");
+    let thoughts: Vec<String> = db.prepare(
+        "SELECT json_extract(payload_json,'$.text') FROM orchestration_v2_projection_turn_items
+         WHERE thread_id=?1 AND type='reasoning' ORDER BY ordinal").unwrap()
+        .query_map([&tasks[0].0], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+    assert_eq!(thoughts, ["Checking.", "Detailed reasoning."]);
+    let work: Vec<(String, String, Option<String>)> = db.prepare(
+        "SELECT type,status,json_extract(payload_json,'$.output') FROM orchestration_v2_projection_turn_items
+         WHERE thread_id=?1 AND type IN ('command_execution','dynamic_tool') ORDER BY ordinal").unwrap()
+        .query_map([&tasks[0].0], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap()
+        .collect::<Result<_, _>>().unwrap();
+    assert_eq!(work, [("command_execution".into(), "completed".into(), Some("workspace\n".into())),
+        ("dynamic_tool".into(), "completed".into(), Some(r#"{"content":[]}"#.into()))]);
+
+}
+
 /// The Node server projects each Codex item as it arrives, on a provider turn of the run's active
 /// attempt; without that turn the web client keeps showing "Starting Codex".
 #[test]
@@ -2186,6 +2294,57 @@ fn worktree_launches_run_the_project_setup_script() {
         .query_row("SELECT status FROM orchestration_v2_projection_runs WHERE run_id=?1", [&run], |row| row.get(0))
         .unwrap();
     assert_eq!(status, "failed");
+
+    // A stopped held setup takes its worktree back and unbinds the thread from it.
+    let (run, worktree) = launch("stopped-setup", marks(&["setup-started", "setup-done"], 30, 0), true);
+    appears(&worktree.join("setup-started"));
+    db.execute("UPDATE orchestration_v2_projection_runs SET status='interrupted' WHERE run_id=?1", [&run])
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(30);
+    while held(&run) {
+        assert!(Instant::now() < end, "the stopped setup was never recorded");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!worktree.exists());
+    let unbound: bool = db
+        .query_row(
+            "SELECT json_extract(payload_json,'$.worktreePath') IS NULL
+                AND json_extract(payload_json,'$.branch') IS NULL
+             FROM orchestration_v2_projection_threads WHERE thread_id='stopped-setup'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(unbound);
+
+    // One stopped after the thread moved on leaves the thread where it is. One transaction, so the
+    // script's thread sees the stop and the move together.
+    let (run, worktree) = launch("moved-setup", marks(&["setup-started", "setup-done"], 30, 0), true);
+    appears(&worktree.join("setup-started"));
+    db.execute_batch(&format!(
+        "BEGIN IMMEDIATE;
+         UPDATE orchestration_v2_projection_runs SET status='interrupted' WHERE run_id='{run}';
+         UPDATE orchestration_v2_projection_threads
+         SET payload_json=json_set(payload_json,'$.worktreePath','elsewhere','$.branch','kept')
+         WHERE thread_id='moved-setup';
+         COMMIT;"
+    ))
+    .unwrap();
+    let end = Instant::now() + Duration::from_secs(30);
+    while held(&run) {
+        assert!(Instant::now() < end, "the stopped setup was never recorded");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!worktree.exists());
+    let binding: (String, String) = db
+        .query_row(
+            "SELECT json_extract(payload_json,'$.worktreePath'), json_extract(payload_json,'$.branch')
+             FROM orchestration_v2_projection_threads WHERE thread_id='moved-setup'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(binding, ("elsewhere".into(), "kept".into()));
 
     // A server that stops while it holds a launch fails it on restart instead of starting the agent.
     let (run, worktree) = launch("restarted-setup", marks(&["setup-started", "setup-done"], 4, 0), true);

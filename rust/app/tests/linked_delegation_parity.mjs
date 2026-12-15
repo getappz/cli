@@ -166,6 +166,22 @@ async function cases(parent, peer) {
   const { row, runsThere, woken, outcome, delegate, taskId, running, ended, recorded } =
     await linkPeer(parent, peer, there);
 
+  // The linked environment lists its own providers, and a driver there is picked from that list.
+  const listed = bodyOf(
+    await agent.call("orchestrator_capabilities", { environmentId: peer.environmentId }),
+  );
+  seen.capabilities = (listed.providers ?? [])
+    .filter((provider) => provider.driverKind === "codex")
+    .map(({ providerInstanceId, canRunChildTask }) => ({ providerInstanceId, canRunChildTask }));
+  seen.byDriver = outcome(
+    await delegate({
+      task: "Report back [answer]",
+      target: { environmentId: peer.environmentId, driverKind: "codex" },
+      mode: "wait",
+      timeoutMs: 45_000,
+      clientRequestId: "by-driver",
+    }),
+  );
   seen.worktree = outcome(await delegate({ task: "x", isolation: "worktree" }));
   seen.unlinked = outcome(
     await agent.call("delegate_task", { task: "x", target: { environmentId: "elsewhere" } }),
@@ -234,6 +250,39 @@ async function cases(parent, peer) {
     }))(row(sent.taskId)),
   };
 
+  // A cancel of a finished task still stops its thread there, and leaves its result.
+  seen.cancelFinished = outcome(await agent.call("task_cancel", { taskId: started }));
+
+  // A follow-up still queued there shares the thread with the running one, so cancelling it
+  // cancels only its own run.
+  const send = async (message, extra) => {
+    const body = bodyOf(
+      await agent.call("t3_thread_send", {
+        environmentId: peer.environmentId,
+        threadId: row(started).remoteChild.threadId,
+        message,
+        clientRequestId: message,
+        ...extra,
+      }),
+    );
+    NodeAssert.ok(body.taskId, JSON.stringify(body));
+    return body.taskId;
+  };
+  const lastRuns = (id, expected) =>
+    waitFor(
+      () => runsThere(id).slice(-expected.length).join() === expected.join(),
+      () => "Expected " + expected.join() + ": " + JSON.stringify([row(id), runsThere(id)]),
+    );
+  const busy = await send("Hold the thread");
+  await running(busy);
+  const waiting = await send("Never runs", { mode: "queue" });
+  await lastRuns(waiting, ["running", "queued"]);
+  seen.cancelQueued = outcome(await agent.call("task_cancel", { taskId: waiting }));
+  await lastRuns(waiting, ["running", "cancelled"]);
+  seen.busy = outcome(await agent.call("task_status", { taskId: busy })).status;
+  await agent.call("task_cancel", { taskId: busy });
+  await lastRuns(busy, ["interrupted", "cancelled"]);
+
   // With the linked machine out of reach, a task ends here at once and is stopped there later.
   const held = taskId(await delegate({ task: "Hold", clientRequestId: "held" }));
   await running(held);
@@ -259,6 +308,7 @@ async function cases(parent, peer) {
     threadId: "parent",
     runId,
     holdQueue: true,
+    reason: "enough",
   });
   seen.stop = stop._tag;
   await recorded(stopped);
@@ -271,6 +321,17 @@ async function cases(parent, peer) {
     delivery: completionDelivery?.state,
     there: runsThere(stopped),
   };
+  // A finished task keeps its result, and the Stop still reaches its thread there.
+  const finished = [started, held];
+  await waitFor(
+    () =>
+      finished.every((id) => {
+        const { stopCount, stoppedThere } = row(id).remoteChild;
+        return stopCount === 1 && stoppedThere === true;
+      }),
+    () => "No stop for finished tasks: " + JSON.stringify(finished.map((id) => row(id))),
+  );
+  seen.restopped = finished.map((id) => ({ status: row(id).status, result: row(id).result }));
   return seen;
 }
 
@@ -313,8 +374,8 @@ async function restartCases(parent, peer) {
   const ending = (id) => ({
     status: row(id).status,
     result: row(id).result?.split(" It could not")[0],
-    // Both wake the parent. While that turn runs Node still reads `claimed` and Rust already
-    // `delivered`, as for a task run here.
+    // Both wake the parent. Rust steers the wake into the turn this fixture has running, so it has
+    // landed there, where Node queues a turn for it and still reads `claimed`.
     delivery: row(id).completionDelivery?.state.replace(/^(claimed|delivered)$/, "woken"),
     stoppedThere: row(id).remoteChild.stoppedThere,
     there: runsThere(id),
@@ -353,11 +414,14 @@ await withServer(peerBinary, { scratch, settings }, async (server) => {
         outcomes.set(name, seen);
         if (selected || process.env.DUMP) console.log("SEEN " + JSON.stringify(seen));
         NodeAssert.equal(seen.waited.summary, "the report");
+        NodeAssert.ok(seen.capabilities.length > 0, "No providers listed for the linked machine");
+        NodeAssert.equal(seen.byDriver.summary, "the report");
         NodeAssert.equal(seen.later.status, "completed");
         NodeAssert.equal(seen.followed.delivery, "started");
         NodeAssert.equal(seen.cancelled.status, "cancelled");
         NodeAssert.equal(seen.stop, "Success");
         NodeAssert.equal(seen.stopped.delivery, "disposed");
+        NodeAssert.equal(seen.stopped.result, "Stopped with its parent: enough");
       }),
     );
     await NodeTest.test(name + " linked delegation across a restart", { timeout: 300_000 }, () =>

@@ -1,6 +1,16 @@
 [
   {
     "surface": "rpc",
+    "name": "preview.clearProfile",
+    "status": "partially-implemented",
+    "nodeSource": "apps/server/src/preview/ServerBrowserContexts.ts",
+    "rustSource": "rust/app/src/serve/preview_sessions.rs",
+    "evidence": "Offline temporary-directory tests cover encoded partition deletion, incognito, validation and storage errors. Rust has no persistent browser context pool to close; real and paired browser behavior remains unverified.",
+    "nodeDispatch": "preview.clearProfile -> ServerBrowser.clearProfile -> contexts.clearProfile",
+    "rustDispatch": "serve/socket.rs -> preview_sessions::clear_profile (preview:operate)"
+  },
+  {
+    "surface": "rpc",
     "name": "terminal.open",
     "status": "implemented",
     "nodeSource": "apps/server/src/ws.ts",
@@ -95,7 +105,7 @@
     "status": "partially-implemented",
     "nodeSource": "apps/server/src/mcp/OrchestratorMcpService.ts",
     "rustSource": "rust/app/src/provider_jobs/delegation.rs",
-    "evidence": "delegation_parity.mjs pairs completed, cancelled and unknown tasks against Node. Rust leaves latestTerminalSummary and executedModel null and does not read linked-environment tasks.",
+    "evidence": "delegation_parity.mjs pairs completed, cancelled and unknown tasks against Node. Rust leaves latestTerminalSummary null and does not read linked-environment tasks.",
     "nodeDispatch": "Orchestrator toolkit task_status -> OrchestratorMcpService",
     "rustDispatch": "mcp_server::handle -> provider_jobs::task_status"
   },
@@ -323,13 +333,8 @@
       "orchestration.getWorktreeThreadIds",
       "orchestration.searchThreads",
       "orchestration.subscribeCommandOutput",
-      "orchestration.subscribePromptSuggestion",
-      "preview.clearProfile",
       "preview.reportProfiles",
       "preview.stopLocalServer",
-      "provider.mcpSignIn.complete",
-      "provider.mcpSignIn.start",
-      "provider.uploadFeedback",
       "server.acceptAcpRegistryUrlAuth",
       "server.checkSecretSource",
       "server.deleteAcpRegistrySession",
@@ -371,7 +376,6 @@
       "link_pull_request",
       "link_pull_requests",
       "list_thread_pull_requests",
-      "orchestrator_capabilities",
       "preview_dialog",
       "preview_recording_start",
       "preview_recording_stop",
@@ -476,7 +480,7 @@
     "nodeDispatch": "ensureScratchProject and createNamedProject",
     "rustSource": "rust/app/src/serve/managed_projects.rs",
     "rustDispatch": "socket.rs -> managed_projects::handle",
-    "evidence": "managed_projects_parity.mjs pairs the records, files and commits with Node, on Windows. A thread in the scratch project runs in the scratch folder itself: the per-thread folder is made at thread launch, which Rust does not do yet, so createFromThread only promotes folders Node's launches made. The fixture seeds those threads."
+    "evidence": "managed_projects_parity.mjs pairs the records, files and commits with Node, on Windows. scratch_folders_parity.mjs pairs the folder each scratch thread gets at launch."
   },
   {
     "surface": "rpc",
@@ -525,5 +529,30 @@
     "rustSource": "rust/app/src/serve/source_control.rs",
     "rustDispatch": "socket.rs -> source_control::handle",
     "evidence": "source_control_sign_in_parity.mjs pairs these calls with Node on a server with no GitHub app client ID, which is Node's default. The enabled device flow (start, wait, cancel against a live app) is not implemented and was not run."
+  },
+  {
+    "surface": "rpc",
+    "name": "provider.uploadFeedback",
+    "status": "partially-implemented",
+    "nodeSource": "apps/server/src/ws.ts",
+    "rustSource": "rust/app/src/serve/socket/provider_session.rs",
+    "evidence": "Rust keeps no provider session open between turns, so it answers each with Node's ended-session reply: uploadFeedback and mcpSignIn fail with Node's typed errors and messages, and subscribePromptSuggestion holds null until interrupted. Unit tests cover the replies; provider_capabilities_parity.mjs pairs them with Node for a missing and an idle thread only, with a fixture Codex and no open provider session.",
+    "nodeDispatch": "WS_METHODS.providerUploadFeedback / providerMcpSignIn* -> runtime of the live provider session; ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion -> providerSessionManager.subscribePromptSuggestion",
+    "rustDispatch": "serve/socket.rs -> provider_session::{upload_feedback, mcp_sign_in}; subscribePromptSuggestion answers one null chunk",
+    "relatedNames": [
+      "provider.mcpSignIn.start",
+      "provider.mcpSignIn.complete",
+      "orchestration.subscribePromptSuggestion"
+    ]
+  },
+  {
+    "surface": "mcp",
+    "name": "orchestrator_capabilities",
+    "status": "partially-implemented",
+    "nodeSource": "apps/server/src/mcp/toolkits/orchestrator/tools.ts",
+    "nodeDispatch": "Toolkit registration -> orchestrator capabilities from the provider registry, settings and the caller's thread",
+    "rustSource": "rust/app/src/provider_jobs/capabilities.rs",
+    "rustDispatch": "mcp_server.rs -> provider_jobs::orchestrator_capabilities",
+    "evidence": "Ported from Node's capability listing: constraints, short model lists with favourites and inherited model pinned, search, option defaults, inherited options and features. Every Rust provider has a runner, so the missing-adapter constraint never appears. Unit tests cover listing, search, inheritance and a project-disabled instance; provider_capabilities_parity.mjs pairs it with Node across every configured provider instance except the dev replay agent, including create_threads targets; a fixture Codex is the one runnable provider. linked_delegation_parity.mjs pairs a call into a linked environment."
   }
 ]

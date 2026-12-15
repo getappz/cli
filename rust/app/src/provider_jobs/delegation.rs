@@ -147,8 +147,34 @@ fn finish_rows(tx: &Transaction, task: &Value, at: &str) -> Result<()> {
     Ok(())
 }
 
-/// Node's `subagentResultForRun`, without the earlier-report and executed-model notes.
+/// The requested model of a run and the one its provider reported on the latest turn of the
+/// active attempt.
+fn run_models(db: &Connection, run: &str) -> Result<(Option<String>, Option<String>)> {
+    Ok(db
+        .query_row(
+            "SELECT json_extract(r.payload_json,'$.modelSelection.model'),json_extract(t.payload_json,'$.model')
+             FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_provider_turns t
+               ON t.thread_id=r.thread_id AND t.run_attempt_id=json_extract(r.payload_json,'$.activeAttemptId')
+             WHERE r.run_id=?1 ORDER BY t.ordinal DESC,t.provider_thread_id LIMIT 1",
+            [run],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .unwrap_or_default())
+}
+
+/// Node's `subagentResultForRun`, without the earlier-report note.
 fn result_text(db: &Connection, run: &str, status: &str) -> Result<String> {
+    let text = outcome_text(db, run, status)?;
+    Ok(match run_models(db, run)? {
+        (Some(requested), Some(executed)) if requested != executed => format!(
+            "Requested model {requested}; the provider reported running {executed}.\n\n{text}"
+        ),
+        _ => text,
+    })
+}
+
+fn outcome_text(db: &Connection, run: &str, status: &str) -> Result<String> {
     if status == "failed"
         && let Some(message) = one(
             db,
@@ -326,6 +352,11 @@ fn accept(tx: &Transaction, parent: &str, mut run: Value, at: &str) -> Result<bo
             "cancelled" | "failed" | "interrupted"
         )
     {
+        return Ok(false);
+    }
+    // A wake with a run of its own stays claimed until that turn ends, as Node settles it. One
+    // that joined a running turn has landed once the provider takes it.
+    if sent["userMessageId"] == delivery["messageId"] && !terminal(text_of(&sent, "status")) {
         return Ok(false);
     }
     for id in delivery["taskIds"]
@@ -834,8 +865,19 @@ fn read_task(
         [&child, parent], |row| row.get(0)).optional().map_err(|error| broken(error))?;
     let environment = fs::read_to_string(dir.join("environment-id")).map_err(broken)?;
     let title = text_of(&record, "title").replace(['[', ']', '\\', '\r', '\n'], " ");
-    let selection = if run["modelSelection"].is_object() {
-        &run["modelSelection"]
+    // Once the task has a result, its model is that of the run the result came from.
+    let source = transfer
+        .as_deref()
+        .filter(|_| !task["result"].is_null())
+        .and_then(|id| id.strip_prefix("context-transfer:subagent-result:"));
+    let execution = match source {
+        Some(id) => run_record(&tx, id).map_err(broken)?,
+        None => None,
+    };
+    let execution = execution.as_ref().unwrap_or(&run);
+    let executed = run_models(&tx, text_of(execution, "id")).map_err(broken)?.1;
+    let selection = if execution["modelSelection"].is_object() {
+        &execution["modelSelection"]
     } else {
         &record["modelSelection"]
     };
@@ -843,7 +885,7 @@ fn read_task(
         "link":format!("[{}](t3-thread://v2/{}/{child})", title.split_whitespace().collect::<Vec<_>>().join(" "), environment.trim()),
         "childRunId":run["id"],"childNodeId":task_id,"status":status,"workState":work_state,
         "hasPendingChildRuns":pending,"providerInstanceId":selection["instanceId"],"model":selection["model"],
-        "executedModel":null,"options":selection.get("options").cloned().unwrap_or_else(|| json!([])),
+        "executedModel":executed,"options":selection.get("options").cloned().unwrap_or_else(|| json!([])),
         "summary":task["result"],"resultContextTransferId":transfer,
         "latestTerminalRunId":if terminal(run_status) { run["id"].clone() } else { Value::Null },
         "latestTerminalStatus":if terminal(run_status) { Value::from(run_status) } else { Value::Null },
@@ -941,7 +983,7 @@ pub(super) fn drop_wakes(
 }
 
 /// The first non-empty line, cut as Node's `subagentThreadTitle` cuts it.
-fn child_title(parent: &str, title: Option<&str>, task: &str, ordinal: i64) -> String {
+pub(super) fn child_title(parent: &str, title: Option<&str>, task: &str, ordinal: i64) -> String {
     let Some(detail) = title
         .or(Some(task))
         .map(str::trim)
@@ -1255,6 +1297,7 @@ fn spawn_task(
         &launch,
         &principal.scopes,
         ceiling,
+        principal.plan_only,
         None,
         false,
     )?
@@ -1412,26 +1455,38 @@ fn latest_run(db: &Connection, thread: &str) -> Result<Option<String>> {
 }
 
 /// Stops the child's runs, then its own tasks' children.
-fn stop_child(
+pub(super) fn stop_child(
     tx: &Transaction,
     child: &str,
     depth: u8,
+    reason: &str,
     at: &str,
     touched: &mut Vec<String>,
 ) -> Result<()> {
     let runs = tx.prepare(&format!("SELECT run_id,status FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND status IN {LIVE} ORDER BY ordinal DESC"))?
         .query_map([child], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    // A child whose turn has ended still records the Stop, read before its tasks are ended.
+    if runs.iter().all(|(_, status)| status == "queued") {
+        match control::delegating_run(tx, child)? {
+            Some(run) => {
+                projection::status(tx, &run, "interrupted", at)?;
+                control::request_interrupt(tx, child, &run, Some(reason), at)?;
+            }
+            None => control::mark_stopped(tx, child, Some(reason), at)?,
+        }
+    }
     for (run, status) in runs {
         if status == "queued" {
             tx.execute("UPDATE native_provider_jobs SET state='cancelled' WHERE run_id=?1 AND state='queued'", [&run])?;
             projection::status(tx, &run, "cancelled", at)?;
         } else {
             control::interrupt_run(tx, child, &run, at)?;
+            control::request_interrupt(tx, child, &run, Some(reason), at)?;
         }
     }
     touched.push(child.to_owned());
-    remote::stop_all(tx, child, at)?;
+    remote::stop_all(tx, child, Some(reason), at)?;
     for mut task in rows(tx, "SELECT payload_json FROM orchestration_v2_projection_subagents WHERE thread_id=?1
         AND origin='app_owned' AND child_thread_id IS NOT NULL AND status IN ('idle','pending','running','waiting')", [child])?
     {
@@ -1439,7 +1494,7 @@ fn stop_child(
         task["cancelledRunId"] = latest_run(tx, &grandchild)?.into();
         delivery_state(tx, &mut task, "disposed", at)?;
         if depth < 16 {
-            stop_child(tx, &grandchild, depth + 1, at, touched)?;
+            stop_child(tx, &grandchild, depth + 1, reason, at, touched)?;
         }
     }
     Ok(())
@@ -1478,7 +1533,7 @@ pub(crate) fn task_cancel(dir: &Path, principal: &McpPrincipal, args: &Value) ->
         tx.commit().map_err(broken)?;
         publish_projection(thread);
         // One try now; a machine that is down is retried by the task's stopper.
-        if let Err(error) = remote::cancel(dir, thread, task_id, reason) {
+        if let Err(error) = remote::cancel(dir, thread, task_id, reason, done) {
             eprintln!("stopping delegated task {task_id}: {error}");
         }
         sweep(dir).map_err(broken)?;
@@ -1494,8 +1549,9 @@ pub(crate) fn task_cancel(dir: &Path, principal: &McpPrincipal, args: &Value) ->
     let mut touched = vec![thread.to_owned()];
     if !done {
         task["cancelledRunId"] = latest_run(&tx, &child).map_err(broken)?.into();
-        task["cancelReason"] = control::agent_stop_reason(args["reason"].as_str()).into();
-        stop_child(&tx, &child, 0, &at, &mut touched).map_err(broken)?;
+        let reason = control::agent_stop_reason(args["reason"].as_str());
+        stop_child(&tx, &child, 0, &reason, &at, &mut touched).map_err(broken)?;
+        task["cancelReason"] = reason.into();
     }
     if task["completionDelivery"]["state"] != "disposed" {
         withdraw(&tx, &mut task, "disposed", &at).map_err(broken)?;
@@ -1507,4 +1563,77 @@ pub(crate) fn task_cancel(dir: &Path, principal: &McpPrincipal, args: &Value) ->
     worker::notify();
     sweep(dir).map_err(broken)?;
     Ok(json!({"taskId":task_id,"status":if done { status.as_str() } else { "cancel_requested" }}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wake_with_its_own_turn_is_delivered_when_that_turn_ends() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        crate::migrations::startup::standalone(&dir.join("statev2.sqlite"), |_| Ok(())).unwrap();
+        let _workers = worker::prepare(dir, None).unwrap();
+        let mut db = open(dir).unwrap();
+        let at = now();
+        let tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at,tracked_folders_json)
+            VALUES('project','Project',?1,'[]',?2,?2,'[]')", params![dir.to_str(), at]).unwrap();
+        let selection = json!({"instanceId":"codex","model":"gpt-5","options":[]});
+        projection::create_thread(
+            &tx, "parent", "project", "Thread", &selection, "codex", "approval-required",
+            "default", "web", None, None, None, None, &at,
+        )
+        .unwrap();
+        for (run, message, status) in [("spawning", "ask", "completed"), ("woken", "wake", "queued")] {
+            projection::create_run(&tx, "parent", run, message, &selection, "codex", status, false, None, &at)
+                .unwrap();
+        }
+        projection::message(&tx, "parent", "woken", "wake", "user", "server", "done", &[], None, None, None, &at)
+            .unwrap();
+        let claimed = || {
+            let mut run = run_record(&tx, "spawning").unwrap().unwrap();
+            run["delegatedCompletion"] = json!({"disposition":"open","nextGeneration":2,
+                "delivery":{"generation":1,"messageId":"wake","taskIds":[]}});
+            run
+        };
+
+        projection::status(&tx, "woken", "running", &at).unwrap();
+        assert!(!accept(&tx, "parent", claimed(), &at).unwrap());
+        projection::status(&tx, "woken", "completed", &at).unwrap();
+        assert!(accept(&tx, "parent", claimed(), &at).unwrap());
+    }
+
+    #[test]
+    fn a_result_says_which_model_ran_only_when_it_differs() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        crate::migrations::startup::standalone(&dir.join("statev2.sqlite"), |_| Ok(())).unwrap();
+        let _workers = worker::prepare(dir, None).unwrap();
+        let mut db = open(dir).unwrap();
+        let at = now();
+        let tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at,tracked_folders_json)
+            VALUES('project','Project',?1,'[]',?2,?2,'[]')", params![dir.to_str(), at]).unwrap();
+        let selection = json!({"instanceId":"codex","model":"gpt-5","options":[]});
+        projection::create_thread(
+            &tx, "child", "project", "Thread", &selection, "codex", "approval-required",
+            "default", "web", None, None, None, None, &at,
+        )
+        .unwrap();
+        projection::create_run(&tx, "child", "run", "ask", &selection, "codex", "running", false, None, &at)
+            .unwrap();
+        let native = provider_turn::start(&tx, "run", Provider::Codex, "codex", "session", &at).unwrap();
+        let empty = "Child task completed without an assistant result.";
+        assert_eq!(result_text(&tx, "run", "completed").unwrap(), empty);
+        provider_turn::model(&tx, "run", &native, "gpt-5", &at).unwrap();
+        assert_eq!(result_text(&tx, "run", "completed").unwrap(), empty);
+        provider_turn::model(&tx, "run", &native, "gpt-5.4-mini", &at).unwrap();
+        provider_turn::end(&tx, "run", "completed", &at, None).unwrap();
+        assert_eq!(
+            result_text(&tx, "run", "completed").unwrap(),
+            format!("Requested model gpt-5; the provider reported running gpt-5.4-mini.\n\n{empty}")
+        );
+    }
 }

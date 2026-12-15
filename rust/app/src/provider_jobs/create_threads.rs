@@ -114,7 +114,7 @@ fn requests(args: &Value) -> Outcome<Vec<Request<'_>>> {
         .collect()
 }
 
-fn record(db: &Connection, thread: &str) -> Result<Option<Value>> {
+pub(super) fn record(db: &Connection, thread: &str) -> Result<Option<Value>> {
     db.query_row(
         "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id=?1",
         [thread],
@@ -439,6 +439,7 @@ pub(crate) fn create_threads(dir: &Path, principal: &McpPrincipal, args: &Value)
                     &launch,
                     &principal.scopes,
                     ceiling,
+                    principal.plan_only,
                     None,
                     false,
                 )

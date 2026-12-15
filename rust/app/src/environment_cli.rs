@@ -50,6 +50,7 @@ pub(crate) fn allowed_tool(p: &McpPrincipal, tool: &str, args: &Value) -> bool {
                 | "t3_thread_list"
                 | "t3_thread_read"
                 | "t3_thread_wait"
+                | "orchestrator_capabilities"
                 | "list_scheduled_tasks"
                 | "t3_attachment_prepare_upload"
                 | "t3_attachment_discard"
@@ -1148,6 +1149,24 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_link_may_read_capabilities_here_but_not_relay_them_on() {
+        let link = super::McpPrincipal {
+            peer_link: true,
+            schedule_write: false,
+            plan_only: false,
+            link_expires_at: None,
+            session_id: "link".into(),
+            thread_id: None,
+            scopes: vec!["orchestration:read".into()],
+            runtime_mode_ceiling: "approval-required".into(),
+        };
+        let allowed = |args| super::allowed_tool(&link, "orchestrator_capabilities", &args);
+        assert!(allowed(serde_json::json!({"search":"mini"})));
+        assert!(!allowed(serde_json::json!({"environmentId":"elsewhere"})));
+        assert!(crate::mcp_server::forward::FORWARDED.contains(&"orchestrator_capabilities"));
+    }
+
     #[test]
     fn plain_http_peers_need_loopback_or_a_tailscale_only_address() {
         for url in [

@@ -199,13 +199,38 @@ async function cases({ agent, db, state }) {
     () => "The held task's provider turn did not start",
   );
   seen.running = outcome(await agent.call("task_status", { taskId: taskId(held) }));
-  seen.cancel = outcome(await agent.call("task_cancel", { taskId: taskId(held) }));
+  seen.cancel = outcome(
+    await agent.call("task_cancel", { taskId: taskId(held), reason: "enough" }),
+  );
   await waitFor(
     () => row(taskId(held)).status !== "running",
     () => "The cancelled task did not settle",
   );
   seen.cancelled = outcome(await agent.call("task_status", { taskId: taskId(held) }));
+  // What the child's transcript records for the cancel: the Stop and its reason.
+  seen.cancelStop = db
+    .prepare(
+      `SELECT status,json_extract(payload_json,'$.title') AS title,
+              json_extract(payload_json,'$.message') AS message
+         FROM orchestration_v2_projection_turn_items
+        WHERE thread_id=? AND type='run_interrupt_request'`,
+    )
+    .all(row(taskId(held)).childThreadId)
+    .map((item) => ({ ...item }));
   seen.cancelFinished = outcome(await agent.call("task_cancel", { taskId: taskId(started) }));
+  // A Stop on a thread with nothing running is still recorded, on its last run.
+  const idle = row(taskId(started)).childThreadId;
+  seen.idleStop = outcome(await agent.call("t3_thread_interrupt", { threadId: idle, stop: true }));
+  seen.idleStopRecords = db
+    .prepare(
+      `SELECT run.status AS run,json_extract(item.payload_json,'$.message') AS message,
+              json_extract(item.payload_json,'$.providerTurnId') AS turn
+         FROM orchestration_v2_projection_turn_items AS item
+         JOIN orchestration_v2_projection_runs AS run USING(run_id)
+        WHERE item.thread_id=? AND item.type='run_interrupt_request'`,
+    )
+    .all(idle)
+    .map((item) => ({ ...item }));
   seen.unknown = Boolean((await agent.call("task_status", { taskId: "node:absent" })).isError);
   seen.broader = outcome(
     await agent.call("delegate_task", { task: "x", runtimeMode: "full-access" }),
@@ -342,6 +367,13 @@ for (const [name, native] of [
       NodeAssert.equal(seen.settled.summary, "the report");
       NodeAssert.equal(seen.waited.summary, "the report");
       NodeAssert.equal(seen.cancel.status, "cancel_requested");
+      NodeAssert.deepEqual(seen.cancelStop, [
+        {
+          status: "completed",
+          title: "Interrupt requested",
+          message: "Stopped by an agent: enough",
+        },
+      ]);
     }),
   );
 }

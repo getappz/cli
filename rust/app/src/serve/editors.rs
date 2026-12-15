@@ -888,20 +888,49 @@ fn no_editors() -> Value {
 /// has them.
 /// `resolveCommandPath` against this server's PATH.
 pub(super) fn command_path(command: &str) -> Option<String> {
-    let env: Env = ["PATH", "Path", "path", "PATHEXT"]
+    command_path_with(command, None)
+}
+
+/// `resolveCommandPath` against `path`, or this server's PATH without one.
+pub(crate) fn command_path_with(command: &str, path: Option<&str>) -> Option<String> {
+    let mut env: Env = ["PATH", "Path", "path", "PATHEXT"]
         .iter()
         .filter_map(|key| {
             let value = std::env::var_os(key)?;
             Some((key.to_string(), value.to_string_lossy().into_owned()))
         })
         .collect();
-    Host {
+    if let Some(path) = path {
+        env.insert("PATH".to_owned(), path.to_owned());
+    }
+    let found = Host {
         platform: PLATFORM,
         env: &env,
         root: None,
         probes: &Spawn,
     }
-    .which(command)
+    .which(command)?;
+    if command.contains('/') || (cfg!(windows) && command.contains('\\')) {
+        return Some(found);
+    }
+    // A relative or empty PATH entry matched in T3's folder, and the caller may run it elsewhere.
+    let found = std::path::absolute(&found).ok()
+        .and_then(|path| path.into_os_string().into_string().ok())
+        .unwrap_or(found);
+    if cfg!(windows) {
+        return Some(listed_spelling(&found).unwrap_or(found));
+    }
+    Some(found)
+}
+
+/// Node lists the folder of a PATH match and returns the file's own spelling, not PATHEXT's.
+fn listed_spelling(found: &str) -> Option<String> {
+    let path = Path::new(found);
+    let name = path.file_name()?.to_str()?;
+    let listed = fs::read_dir(path.parent()?).ok()?.flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .find(|listed| listed.eq_ignore_ascii_case(name))?;
+    path.with_file_name(listed).into_os_string().into_string().ok()
 }
 
 pub(super) fn config() -> Value {
@@ -915,6 +944,24 @@ pub(super) use launch::launch;
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn a_relative_path_entry_matches_as_an_absolute_path() {
+        // The test's working folder stands in for T3's; the agent runs somewhere else.
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let file = if cfg!(windows) { "t3-relative.cmd" } else { "t3-relative" };
+        let tool = dir.path().join(file);
+        fs::write(&tool, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let entry = dir.path().file_name().unwrap().to_str().unwrap();
+        let found = command_path_with("t3-relative", Some(entry)).unwrap();
+        assert!(Path::new(&found).is_absolute(), "{found}");
+        assert!(Path::new(&found).is_file(), "{found}");
+    }
 
     /// Probe answers by resolved path (exactly as the lookup spells it); the paths asked about
     /// are recorded.

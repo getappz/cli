@@ -195,7 +195,10 @@ pub(super) fn call(
             request[*key] = value.clone();
         }
     }
-    let project = crate::project_cli::mutate_request(dir, &request).map_err(refused)?;
+    let project = crate::project_cli::mutate_request_releasing(dir, &request, |thread| {
+        authority.release_deleted_thread(thread)
+    })
+    .map_err(refused)?;
     Ok(if kind == "project.delete" {
         project
     } else {

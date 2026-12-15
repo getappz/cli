@@ -1,6 +1,6 @@
 use super::*;
 
-fn fake_worker() {
+pub(crate) fn fake_worker() {
     static WORKER: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
     WORKER.get_or_init(|| {
         let dir = tempfile::tempdir().unwrap();

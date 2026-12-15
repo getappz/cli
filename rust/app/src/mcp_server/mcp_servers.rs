@@ -18,7 +18,7 @@ fn invalid(message: &str) -> Failure {
 }
 
 /// Where a server lives: `None` for the environment, or one project's overrides.
-fn secret_name(project: Option<&str>, server: &str, kind: &str, variable: &str) -> String {
+pub(crate) fn secret_name(project: Option<&str>, server: &str, kind: &str, variable: &str) -> String {
     let encode = |value: &str| URL_SAFE_NO_PAD.encode(value);
     let owner = project.map_or("env".into(), |id| format!("project-{}", encode(id)));
     format!("mcp-{owner}-{}-{kind}-{}", encode(server), encode(variable))

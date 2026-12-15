@@ -122,12 +122,19 @@ impl Client {
             let mut target_session = None;
             let mut isolated_context = None;
             let mut detached_disposal = None;
+            let mut detached_deadline = None;
             let mut main_frame = None;
             let mut pending = HashMap::<u64, Request>::new();
             loop {
                 tokio::select! {
                     biased;
                     _ = closing.changed() => break,
+                    _ = async {
+                        match detached_deadline {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending().await,
+                        }
+                    } => break,
                     request = requests.recv() => {
                         let Some(request) = request else { break };
                         pending.retain(|_, request| !request.reply.is_closed() || request.method == "Target.createBrowserContext");
@@ -206,6 +213,7 @@ impl Client {
                             if let Some(context) = isolated_context.take() {
                                 sequence += 1;
                                 detached_disposal = Some(sequence);
+                                detached_deadline = Some(tokio::time::Instant::now() + BUDGET);
                                 let dispose = json!({"id":sequence,"method":"Target.disposeBrowserContext",
                                     "params":{"browserContextId":context}});
                                 if socket.send(Frame::Text(dispose.to_string().into())).await.is_err() { break; }
@@ -302,7 +310,7 @@ impl Client {
             });
             drop(pending);
             // Keep the process guard alive through cleanup replies, under one shutdown budget.
-            let _ = tokio::time::timeout(BUDGET, async {
+            let _ = tokio::time::timeout_at(detached_deadline.unwrap_or_else(|| tokio::time::Instant::now() + BUDGET), async {
                 loop {
                     if disposing.is_none() {
                         if let Some(context) = isolated_context.take() {
@@ -623,65 +631,77 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_releases_process_at_deadline_without_disposal_reply() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
-        let peer = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-            loop {
-                let frame = socket.next().await.unwrap().unwrap();
-                let wire: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
-                let result = match wire["method"].as_str().unwrap() {
-                    "Target.createBrowserContext" => json!({"browserContextId":"private"}),
-                    "Target.createTarget" => json!({"targetId":"page"}),
-                    "Target.attachToTarget" => json!({"sessionId":"attached"}),
-                    "Target.disposeBrowserContext" => {
-                        assert_eq!(wire["params"], json!({"browserContextId":"private"}));
-                        assert!(wire.get("sessionId").is_none());
-                        return socket;
-                    }
-                    method => panic!("unexpected command {method}"),
-                };
-                socket
-                    .send(Frame::Text(
-                        json!({"id":wire["id"],"result":result}).to_string().into(),
-                    ))
-                    .await
-                    .unwrap();
+        for detached in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+            let peer = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                loop {
+                    let frame = socket.next().await.unwrap().unwrap();
+                    let wire: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                    let result = match wire["method"].as_str().unwrap() {
+                        "Target.createBrowserContext" => json!({"browserContextId":"private"}),
+                        "Target.createTarget" => json!({"targetId":"page"}),
+                        "Target.attachToTarget" => json!({"sessionId":"attached"}),
+                        "Page.enable" => {
+                            socket.send(Frame::Text(json!({"method":"Target.detachedFromTarget","params":{"sessionId":"attached"}}).to_string().into())).await.unwrap();
+                            json!({})
+                        }
+                        "Target.disposeBrowserContext" => {
+                            assert_eq!(wire["params"], json!({"browserContextId":"private"}));
+                            assert!(wire.get("sessionId").is_none());
+                            return socket;
+                        }
+                        method => panic!("unexpected command {method}"),
+                    };
+                    socket
+                        .send(Frame::Text(
+                            json!({"id":wire["id"],"result":result}).to_string().into(),
+                        ))
+                        .await
+                        .unwrap();
+                }
+            });
+            let (socket, _) = connect_async(endpoint).await.unwrap();
+            let (released, mut release) = oneshot::channel();
+            let mut client = Client::connected(socket, ChildLifetime(Some(released)));
+            client.open_isolated_page().await.unwrap();
+            // A blocking task prevents paused time from auto-advancing during socket I/O.
+            let (clock_hold, clock_gate) = std::sync::mpsc::channel::<()>();
+            let (started, ready) = oneshot::channel();
+            let clock_guard = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = clock_gate.recv();
+            });
+            ready.await.unwrap();
+            tokio::time::pause();
+            if detached {
+                // Session commands establish the page routing used by detach events.
+                client.command("Page.enable", json!({})).await.unwrap();
+            } else {
+                client.close();
             }
-        });
-        let (socket, _) = connect_async(endpoint).await.unwrap();
-        let (released, mut release) = oneshot::channel();
-        let mut client = Client::connected(socket, ChildLifetime(Some(released)));
-        client.open_isolated_page().await.unwrap();
-        // A blocking task prevents paused time from auto-advancing during socket I/O.
-        let (clock_hold, clock_gate) = std::sync::mpsc::channel::<()>();
-        let (started, ready) = oneshot::channel();
-        let clock_guard = tokio::task::spawn_blocking(move || {
-            started.send(()).unwrap();
-            let _ = clock_gate.recv();
-        });
-        ready.await.unwrap();
-        tokio::time::pause();
-        client.close();
-        let mut socket = peer.await.unwrap();
-        tokio::time::advance(BUDGET - Duration::from_millis(1)).await;
-        socket.send(Frame::Ping(vec![1].into())).await.unwrap();
-        assert!(matches!(
-            socket.next().await.unwrap().unwrap(),
-            Frame::Pong(_)
-        ));
-        assert!(matches!(
-            release.try_recv(),
-            Err(oneshot::error::TryRecvError::Empty)
-        ));
-        // Tokio timers have millisecond resolution; cross the deadline tick.
-        tokio::time::advance(Duration::from_millis(2)).await;
-        let _ = socket.send(Frame::Ping(vec![2].into())).await;
-        assert!(!matches!(socket.next().await, Some(Ok(Frame::Pong(_)))));
-        release.await.unwrap();
-        drop(clock_hold);
-        clock_guard.await.unwrap();
+            let mut socket = peer.await.unwrap();
+            tokio::time::advance(BUDGET - Duration::from_millis(1)).await;
+            socket.send(Frame::Ping(vec![1].into())).await.unwrap();
+            assert!(matches!(
+                socket.next().await.unwrap().unwrap(),
+                Frame::Pong(_)
+            ));
+            assert!(matches!(
+                release.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            // Tokio timers have millisecond resolution; cross the deadline tick.
+            tokio::time::advance(Duration::from_millis(2)).await;
+            let _ = socket.send(Frame::Ping(vec![2].into())).await;
+            assert!(!matches!(socket.next().await, Some(Ok(Frame::Pong(_)))));
+            release.await.unwrap();
+            drop(clock_hold);
+            clock_guard.await.unwrap();
+            tokio::time::resume();
+        }
     }
 
     #[tokio::test]

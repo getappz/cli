@@ -176,6 +176,7 @@ impl Client {
                         if let Some(id) = wire["id"].as_u64() {
                             if detached_disposal == Some(id) {
                                 detached_disposal = None;
+                                detached_deadline = None;
                                 // A detached page no longer needs its dedicated browser guard.
                                 if target_session.is_some() || wire.get("error").is_some() { break; }
                             }
@@ -198,6 +199,7 @@ impl Client {
                                     if let Some(context) = isolated_context.take() {
                                         sequence += 1;
                                         detached_disposal = Some(sequence);
+                                        detached_deadline = Some(tokio::time::Instant::now() + BUDGET);
                                         let dispose = json!({"id":sequence,"method":"Target.disposeBrowserContext",
                                             "params":{"browserContextId":context}});
                                         if socket.send(Frame::Text(dispose.to_string().into())).await.is_err() { break; }
@@ -631,7 +633,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_releases_process_at_deadline_without_disposal_reply() {
-        for detached in [false, true] {
+        for mode in ["close", "detach", "canceled_creation"] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let endpoint = format!("ws://{}", listener.local_addr().unwrap());
             let peer = tokio::spawn(async move {
@@ -641,7 +643,21 @@ mod tests {
                     let frame = socket.next().await.unwrap().unwrap();
                     let wire: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
                     let result = match wire["method"].as_str().unwrap() {
-                        "Target.createBrowserContext" => json!({"browserContextId":"private"}),
+                        "Target.createBrowserContext" => {
+                            if mode == "canceled_creation" {
+                                let frame = socket.next().await.unwrap().unwrap();
+                                let next: Value =
+                                    serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                                assert_eq!(next["method"], "Browser.getVersion");
+                                socket
+                                    .send(Frame::Text(
+                                        json!({"id":next["id"],"result":{}}).to_string().into(),
+                                    ))
+                                    .await
+                                    .unwrap();
+                            }
+                            json!({"browserContextId":"private"})
+                        }
                         "Target.createTarget" => json!({"targetId":"page"}),
                         "Target.attachToTarget" => json!({"sessionId":"attached"}),
                         "Page.enable" => {
@@ -666,7 +682,9 @@ mod tests {
             let (socket, _) = connect_async(endpoint).await.unwrap();
             let (released, mut release) = oneshot::channel();
             let mut client = Client::connected(socket, ChildLifetime(Some(released)));
-            client.open_isolated_page().await.unwrap();
+            if mode != "canceled_creation" {
+                client.open_isolated_page().await.unwrap();
+            }
             // A blocking task prevents paused time from auto-advancing during socket I/O.
             let (clock_hold, clock_gate) = std::sync::mpsc::channel::<()>();
             let (started, ready) = oneshot::channel();
@@ -676,7 +694,17 @@ mod tests {
             });
             ready.await.unwrap();
             tokio::time::pause();
-            if detached {
+            if mode == "canceled_creation" {
+                let mut clone = client.clone();
+                let mut creation =
+                    Box::pin(clone.command("Target.createBrowserContext", json!({})));
+                assert!(futures_util::poll!(&mut creation).is_pending());
+                drop(creation);
+                client
+                    .command("Browser.getVersion", json!({}))
+                    .await
+                    .unwrap();
+            } else if mode == "detach" {
                 // Session commands establish the page routing used by detach events.
                 client.command("Page.enable", json!({})).await.unwrap();
             } else {
@@ -904,6 +932,10 @@ mod tests {
                         .await
                         .unwrap()
                         .unwrap();
+                    // Acknowledged cleanup must not expire the surviving browser.
+                    tokio::time::pause();
+                    tokio::time::advance(BUDGET + Duration::from_millis(1)).await;
+                    tokio::time::resume();
                     closing
                         .command("Browser.getVersion", json!({}))
                         .await

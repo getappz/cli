@@ -549,6 +549,8 @@ mod tests {
         for (turn, text) in [("older", "stale"), ("new", "early")] {
             agents.route(&mut server, "item/agentMessage/delta",
                 &json!({"threadId":"child","turnId":turn,"itemId":"reply","delta":text}), &mut emit).unwrap();
+            agents.route(&mut server, "item/completed",
+                &json!({"threadId":"child","turnId":turn,"item":{"id":"reply","type":"agentMessage","text":text,"phase":"final_answer"}}), &mut emit).unwrap();
         }
         assert!(events.is_empty(), "messages must wait for turn ownership");
         let mut emit = |event: &Event| {
@@ -559,9 +561,12 @@ mod tests {
         agents.route(&mut server, "turn/started", &started, &mut emit).unwrap();
         agents.route(&mut server, "turn/started", &started, &mut emit).unwrap();
         let messages: Vec<_> = events.iter().filter(|value| value["type"] == "message").collect();
-        assert_eq!(messages.len(), 1);
+        assert_eq!(messages.len(), 2);
         assert_eq!(messages[0]["text"], "early");
         assert_eq!(messages[0]["owners"], json!(["outer"]));
+        assert_eq!(messages[1]["text"], "early");
+        assert_eq!(messages[1]["owners"], json!(["outer"]));
+        assert_eq!(messages[1]["final"], true);
         assert!(agents.pending.is_empty());
         server.finish_lookup_fixture();
     }
@@ -901,7 +906,8 @@ impl Subagents {
             return Ok(());
         };
         let known = self.children.contains(thread);
-        if known && method == "item/agentMessage/delta"
+        if known && (method == "item/agentMessage/delta"
+            || (method == "item/completed" && params["item"]["type"] == "agentMessage"))
             && !self.active_turns.contains_key(thread)
             && params["turnId"].as_str().is_some_and(|id| !id.is_empty())
         {

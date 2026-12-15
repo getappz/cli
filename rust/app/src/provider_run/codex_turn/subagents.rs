@@ -51,6 +51,13 @@ mod tests {
             agents.idle_notification(&frame).unwrap();
         }
         agents.next_turn();
+        let mut reopened = Vec::new();
+        agents.replay_idle_metadata(&mut |event| {
+            if let Event::Subagent(value) = event { reopened.push(value.clone()); }
+            Ok(())
+        }).unwrap();
+        assert_eq!(reopened, vec![agents.selections["child"].clone()]);
+        agents.replay_idle_metadata(&mut |_| panic!("idle metadata replayed twice")).unwrap();
         assert_eq!(agents.selections["child"]["model"], "latest");
         assert_eq!(agents.selections["child"]["effort"], Value::Null);
         assert_eq!(agents.selections["child"]["tier"], "fast");
@@ -63,9 +70,20 @@ mod tests {
             if let Event::Subagent(value) = event { events.push(value.clone()); }
             Ok(())
         }).unwrap();
-        assert_eq!(events.len(), 2);
+        assert_eq!(events.len(), 1);
         assert_eq!(events[0]["type"], "turn");
-        assert_eq!(events[1], agents.selections["child"]);
+        agents.parents.insert("child".into(), "outer".into());
+        agents.idle_notification(&json!({"method":"model/rerouted","params":{"threadId":"child","toModel":"nested"}})).unwrap();
+        agents.next_turn();
+        let mut nested = Vec::new();
+        agents.replay_idle_metadata(&mut |event| {
+            if let Event::Subagent(value) = event { nested.push(value.clone()); }
+            Ok(())
+        }).unwrap();
+        assert_eq!(nested.len(), 1);
+        assert_eq!(nested[0]["owners"], json!(["outer"]));
+        assert_eq!(nested[0]["model"], "nested");
+        assert!(agents.idle());
     }
 
     #[test]
@@ -516,6 +534,23 @@ impl Subagents {
         self.active_turns.clear();
         self.lookups.clear();
         self.pending.clear();
+    }
+
+    pub(super) fn replay_idle_metadata(
+        &mut self,
+        emit: &mut dyn FnMut(&Event) -> Result<(), String>,
+    ) -> Result<(), String> {
+        for thread in std::mem::take(&mut self.idle_metadata) {
+            if let Some(selection) = self.selections.get(&thread) {
+                let mut selection = selection.clone();
+                let path = owners(&self.parents, &thread);
+                if !path.is_empty() {
+                    selection["owners"] = json!(path);
+                }
+                event(selection, emit)?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn idle_notification(&mut self, frame: &Value) -> Result<(), String> {

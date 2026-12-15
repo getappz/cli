@@ -456,6 +456,7 @@ fn run_on(
             if compact {
                 if turn_id.is_none() && !acknowledged && cancel_deadline.is_none() {
                     emit(&Event::Started(session.to_owned()))?;
+                    subagents.replay_idle_metadata(&mut emit)?;
                 }
                 acknowledged = true;
                 continue;
@@ -472,6 +473,7 @@ fn run_on(
                 turn_id = Some(id.into());
                 if cancel_deadline.is_none() {
                     emit(&Event::Started(session.to_owned()))?;
+                    subagents.replay_idle_metadata(&mut emit)?;
                 }
             }
             continue;
@@ -586,6 +588,7 @@ fn run_on(
             turn_id = Some(id.into());
             if cancel_deadline.is_none() && !acknowledged {
                 emit(&Event::Started(session.to_owned()))?;
+                subagents.replay_idle_metadata(&mut emit)?;
             }
         }
         let Some(id) = turn_id.as_deref() else {

@@ -109,6 +109,7 @@ impl Client {
             let _child = child;
             let mut sequence = 0u64;
             let mut target_session = None;
+            let mut isolated_context = None;
             let mut main_frame = None;
             let mut pending = HashMap::<u64, Request>::new();
             loop {
@@ -160,7 +161,22 @@ impl Client {
                                 if request.method == "Page.getFrameTree" && wire.get("error").is_none() {
                                     main_frame = wire["result"]["frameTree"]["frame"]["id"].as_str().map(str::to_owned);
                                 }
+                                if request.method == "Target.createBrowserContext" && wire.get("error").is_none() {
+                                    isolated_context = wire["result"]["browserContextId"].as_str().map(str::to_owned);
+                                }
                                 let _ = request.reply.send(result);
+                            }
+                            continue;
+                        }
+                        if wire["method"] == "Target.detachedFromTarget"
+                            && target_session.is_some()
+                            && wire["params"]["sessionId"].as_str() == target_session.as_deref()
+                        {
+                            if let Some(context) = isolated_context.take() {
+                                sequence += 1;
+                                let dispose = json!({"id":sequence,"method":"Target.disposeBrowserContext",
+                                    "params":{"browserContextId":context}});
+                                if socket.send(Frame::Text(dispose.to_string().into())).await.is_err() { break; }
                             }
                             continue;
                         }
@@ -519,6 +535,64 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn detached_page_disposes_only_its_context_once() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        let peer = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut disposals = 0;
+            loop {
+                let frame = socket.next().await.unwrap().unwrap();
+                let wire: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                let method = wire["method"].as_str().unwrap();
+                let result = match method {
+                    "Target.createBrowserContext" => json!({"browserContextId":"private"}),
+                    "Target.createTarget" => json!({"targetId":"page"}),
+                    "Target.attachToTarget" => json!({"sessionId":"attached"}),
+                    "Page.getFrameTree" => json!({"frameTree":{"frame":{"id":"main"}}}),
+                    "Target.disposeBrowserContext" => {
+                        assert!(wire.get("sessionId").is_none());
+                        assert_eq!(wire["params"], json!({"browserContextId":"private"}));
+                        disposals += 1;
+                        json!({})
+                    }
+                    "Runtime.evaluate" => {
+                        assert_eq!(disposals, 1, "closed page left its isolated context alive");
+                        break;
+                    }
+                    _ => panic!("unexpected command {method}"),
+                };
+                socket
+                    .send(Frame::Text(
+                        json!({"id":wire["id"],"result":result}).to_string().into(),
+                    ))
+                    .await
+                    .unwrap();
+                if method == "Page.getFrameTree" {
+                    for session in ["unrelated", "attached", "attached"] {
+                        socket.send(Frame::Text(json!({"method":"Target.detachedFromTarget","params":{"sessionId":session}}).to_string().into())).await.unwrap();
+                    }
+                    socket.send(Frame::Text(json!({"method":"Page.javascriptDialogOpening","sessionId":"attached","params":{"type":"alert","message":"barrier"}}).to_string().into())).await.unwrap();
+                }
+            }
+        });
+        let mut client = Client::test_connection(endpoint).await.unwrap();
+        client.open_isolated_page().await.unwrap();
+        client
+            .command("Page.getFrameTree", json!({}))
+            .await
+            .unwrap();
+        tokio::time::timeout(BUDGET, client.wait_for_dialog())
+            .await
+            .unwrap();
+        client.clear_dialog(client.dialog().0);
+        let _ = client.command("Runtime.evaluate", json!({})).await;
+        peer.await.unwrap();
+        client.close();
+    }
 
     #[tokio::test]
     async fn failed_page_setup_disposes_context_before_returning() {

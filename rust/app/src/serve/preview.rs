@@ -86,6 +86,7 @@ const TOOLS: &[(&str, &str)] = &[
 ];
 
 pub(crate) struct Preview {
+    profiles: Arc<super::preview_sessions::Sessions>,
     url: String,
     artifacts: PathBuf,
     attachments: PathBuf,
@@ -179,13 +180,18 @@ impl Drop for Credential {
 }
 
 impl Preview {
-    pub(crate) async fn configured(dir: &Path, origin: &str) -> Result<Option<Arc<Self>>> {
+    pub(super) async fn configured(
+        dir: &Path,
+        origin: &str,
+        profiles: Arc<super::preview_sessions::Sessions>,
+    ) -> Result<Option<Arc<Self>>> {
         let relay = relay::Relay::configured().await?;
         let obscura = obscura_client::configured_executable();
         if relay.is_none() && obscura.is_none() {
             return Ok(None);
         }
         Ok(Some(Arc::new(Self {
+            profiles,
             url: format!("{origin}/mcp"),
             artifacts: dir.join("browser-artifacts"),
             attachments: dir.join("attachments"),
@@ -247,6 +253,8 @@ impl Preview {
         if message.get("id").is_none() {
             return StatusCode::ACCEPTED.into_response();
         }
+        let profile_status = message["method"] == "tools/call"
+            && message["params"]["name"] == "preview_status";
         let mut backend = None;
         let result = match message["method"].as_str() {
             Some("initialize") => json!({
@@ -261,7 +269,12 @@ impl Preview {
                 let state = self.clone();
                 tokio::spawn(async move { state.call(&run, &message).await }).await
             } {
-                Ok(Ok((value, used))) => {
+                Ok(Ok((mut value, used))) => {
+                    if profile_status {
+                        value.as_object_mut().unwrap().extend(
+                            self.profiles.profile_status().as_object().unwrap().clone(),
+                        );
+                    }
                     backend = used;
                     json!({"structuredContent":value,"content":[{"type":"text","text":value.to_string()}]})
                 }
@@ -313,7 +326,11 @@ impl Preview {
                 let result = if tool == "preview_recording_start" {
                     if recording.is_none() {
                         *recording = Some(
-                            recording::Recording::start(control.client, &self.attachments).await?,
+                            recording::Recording::start(
+                                control.client,
+                                &self.attachments,
+                                self.profiles.recording_frame_rate(),
+                            ).await?,
                         );
                     }
                     recording.as_ref().unwrap().status(&id)
@@ -489,14 +506,25 @@ impl Preview {
 
     async fn open(self: &Arc<Self>, id: &str, args: &Value) -> Result<(Tab, Value)> {
         let args_map = args.as_object().ok_or("Supply Preview open arguments.")?;
-        if args_map
-            .keys()
-            .any(|key| !matches!(key.as_str(), "open" | "reuseExistingTab" | "url"))
-            || args
-                .get("reuseExistingTab")
-                .is_some_and(|value| value != false)
+        if args_map.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "open" | "reuseExistingTab" | "url" | "profileId"
+            )
+        }) || args
+            .get("reuseExistingTab")
+            .is_some_and(|value| value != false)
         {
             return Err("Native Preview opens new tabs only.".into());
+        }
+        let requested = args
+            .get("profileId")
+            .map(|value| value.as_str().ok_or("profileId must be a string."))
+            .transpose()?;
+        let profile = self.profiles.resolve_open_profile(requested)?;
+        // Each native tab owns a fresh browser; persistent context storage is not available yet.
+        if profile.as_deref().is_some_and(|id| id != "incognito") {
+            return Err("Persistent browser profiles are not supported by native Preview yet. Use profileId: incognito.".into());
         }
         let url = match args.get("url") {
             None => None,
@@ -513,6 +541,9 @@ impl Preview {
             None => self.relay.is_some(),
             _ => return Err("open must be a boolean.".into()),
         };
+        if shown && profile.is_some() {
+            return Err("Profile selection is not supported by visible native Preview yet. Use open:false with profileId: incognito.".into());
+        }
         match shown {
             true => {
                 let relay = self
@@ -737,7 +768,7 @@ fn schema(tool: &str) -> Value {
     let boolean = json!({"type":"boolean"});
     let (properties, required) = match tool {
         "preview_open" => (
-            json!({"url":string,"open":boolean,"reuseExistingTab":{"const":false}}),
+            json!({"url":string,"open":boolean,"profileId":string,"reuseExistingTab":{"const":false}}),
             vec![],
         ),
         "preview_status" | "preview_recording_start" | "preview_recording_stop" => {
@@ -796,6 +827,7 @@ mod tests {
 
     fn headless_state() -> Arc<Preview> {
         Arc::new(Preview {
+            profiles: Arc::default(),
             url: "http://127.0.0.1/mcp".into(),
             // Only `save:true` writes here.
             artifacts: PathBuf::new(),
@@ -806,6 +838,62 @@ mod tests {
             runs: Mutex::default(),
             runtime: tokio::runtime::Handle::current(),
         })
+    }
+
+    #[tokio::test]
+    async fn open_validates_profiles_before_launching_a_browser() {
+        let state = headless_state();
+        for (args, expected) in [
+            (
+                json!({"open":true,"profileId":"incognito"}),
+                "Profile selection is not supported by visible native Preview",
+            ),
+            (
+                json!({"open":false,"profileId":"Personal"}),
+                "No browser profile is named",
+            ),
+            (
+                json!({"open":false,"profileId":42}),
+                "profileId must be a string",
+            ),
+            (
+                json!({"open":false,"profileId":"DEFAULT"}),
+                "Persistent browser profiles are not supported",
+            ),
+        ] {
+            let error = state.open("test", &args).await.err().unwrap().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let reporter = state.profiles.reporter();
+        reporter.report(dir.path(), &json!({
+            "profiles":[{"id":"work","name":"Work","kind":"persistent"}],
+            "defaultProfileId":"work"
+        })).unwrap();
+        let error = state.open("test", &json!({"open":false})).await.err().unwrap().to_string();
+        assert!(error.contains("Persistent browser profiles are not supported"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn status_exposes_the_connected_clients_profile_catalog() {
+        let state = headless_state();
+        let credential = state.authorize();
+        let dir = tempfile::tempdir().unwrap();
+        let reporter = state.profiles.reporter();
+        reporter.report(dir.path(), &json!({
+            "profiles":[{"id":"work","name":"Work","kind":"persistent"}],
+            "defaultProfileId":"work","recordingFrameRate":60
+        })).unwrap();
+        let response = state.handle(&credential.token, Request::builder()
+            .method("POST").header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(request("preview_status", json!({})).to_string())).unwrap()
+        ).await;
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let response: Value = serde_json::from_slice(&body).unwrap();
+        let status = &response["result"]["structuredContent"];
+        assert_eq!(status["defaultProfileId"], "work");
+        assert_eq!(status["profiles"][2], json!({"id":"work","name":"Work"}));
+        assert_eq!(response["result"]["content"][0]["text"], status.to_string());
     }
 
     fn request(name: &str, arguments: Value) -> Value {
@@ -1393,6 +1481,7 @@ mod tests {
     #[tokio::test]
     async fn run_credentials_isolate_tabs_and_expire_on_drop() {
         let state = Arc::new(Preview {
+            profiles: Arc::default(),
             url: "http://127.0.0.1/mcp".into(),
             artifacts: PathBuf::new(),
             attachments: PathBuf::new(),

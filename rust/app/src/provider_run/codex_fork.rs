@@ -400,6 +400,19 @@ pub(super) struct AppServer {
 }
 
 impl AppServer {
+    #[cfg(test)]
+    pub(super) fn finish_lookup_fixture(&mut self) {
+        let id = self.next_id();
+        self.request(
+            json!({"id":id,"method":"fixture/finish"}),
+            id,
+            Instant::now() + Duration::from_secs(10),
+            &mut || true,
+        ).unwrap();
+        assert!(self.process.child_mut().wait().unwrap().success());
+        assert_eq!(self.receive().unwrap_err(), "Codex app server exited");
+    }
+
     pub(super) fn spawn(mut command: Command) -> Result<Self, String> {
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         let live = command.get_current_dir().map(crate::workspace_lease::record);
@@ -438,6 +451,18 @@ impl AppServer {
     pub(super) fn send(&mut self, message: Value) -> Result<(), String> {
         serde_json::to_writer(&mut self.input, &message).map_err(|error| error.to_string())?;
         writeln!(self.input).and_then(|_| self.input.flush()).map_err(|error| error.to_string())
+    }
+
+    pub(super) fn try_receive(&self) -> Result<Option<Value>, String> {
+        match self.receiver.try_recv() {
+            Ok(line) => {
+                let line = line?;
+                if line.iter().all(u8::is_ascii_whitespace) { return Ok(None); }
+                serde_json::from_slice(&line).map(Some).map_err(|_| CODEX_JSON_ERROR.into())
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("Codex app server exited".into()),
+        }
     }
 
     pub(super) fn receive(&self) -> Result<Option<Value>, String> {

@@ -5,6 +5,7 @@ use super::{
 use std::{collections::VecDeque, sync::Mutex};
 
 mod subagents;
+mod early_requests;
 
 const IDLE_LIMIT: usize = 8;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -20,6 +21,8 @@ struct Key {
 }
 
 mod elicitation;
+mod session_approvals;
+use session_approvals::SessionApprovals;
 
 struct PendingRequest {
     wire_id: Value,
@@ -35,6 +38,7 @@ struct Idle {
     thread_id: String,
     ordinal: i64,
     unsubscribe: u64,
+    ready_frames: VecDeque<Value>,
     // shortcut: child identity survives warm reuse only; persist it when supporting cold-session carryover.
     subagents: subagents::Subagents,
     since: Instant,
@@ -48,8 +52,11 @@ impl Idle {
         let mut acknowledged = false;
         let mut closed = false;
         while Instant::now() < deadline && active() && self.server.running() {
-            match self.server.receive() {
+            match self.ready_frames.pop_front().map(|frame| Ok(Some(frame))).unwrap_or_else(|| self.server.receive()) {
                 Ok(Some(frame)) => {
+                    if self.subagents.idle_notification(&frame).is_err() {
+                        return false;
+                    }
                     if frame["id"] == self.unsubscribe && frame["method"].is_null() {
                         match frame["result"]["status"].as_str() {
                             Some("notLoaded") => return true,
@@ -75,11 +82,30 @@ impl Idle {
 #[derive(Default)]
 pub(crate) struct Pool {
     idle: Mutex<VecDeque<Idle>>,
-    approvals: Mutex<HashMap<(Key, String), (String, std::collections::HashSet<&'static str>)>>,
+    approvals: Mutex<HashMap<(Key, String), (String, SessionApprovals)>>,
     pub(crate) managed: crate::codex_managed::Broker,
 }
 
 impl Pool {
+    pub(crate) fn poll_metadata(
+        &self,
+        mut emit: impl FnMut(&str, i64, &Event) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut idle = self.idle.lock().unwrap();
+        for entry in idle.iter_mut() {
+            // Bound each pass so a noisy process cannot monopolize the dispatcher.
+            for _ in 0..256 {
+                let Ok(Some(frame)) = entry.server.try_receive() else { break };
+                if frame["id"] == entry.unsubscribe || frame["method"] == "thread/closed" {
+                    entry.ready_frames.push_back(frame);
+                    continue;
+                }
+                entry.subagents.idle_notification(&frame)?;
+            }
+            entry.subagents.replay_idle_metadata(&mut |event| emit(&entry.thread_id, entry.ordinal, event))?;
+        }
+        Ok(())
+    }
     pub(crate) fn prune(&self) {
         // Drop expired processes outside the lock so checkout never waits on process teardown.
         let expired: Vec<_> = {
@@ -139,7 +165,7 @@ impl Pool {
             let evicted = if idle.len() >= IDLE_LIMIT { idle.pop_front() } else { None };
             idle.push_back(Idle {
                 key, server, session, thread_id: thread_id.into(), ordinal, unsubscribe, subagents,
-                since: Instant::now(), _runtime_lease: runtime_lease,
+                ready_frames: VecDeque::new(), since: Instant::now(), _runtime_lease: runtime_lease,
             });
             evicted
         };
@@ -180,7 +206,7 @@ pub(super) fn run(
         if idle.ready(&mut active) { Some((idle.server, idle.session, idle.subagents)) } else { None }
     });
     let warm = match warm {
-        Some((mut server, previous_session, mut subagents)) => match open_thread(&mut server, turn, sandbox, startup, &mut active) {
+        Some((mut server, previous_session, mut subagents)) => match open_thread(&mut server, turn, sandbox, startup, &mut active, &mut subagents) {
             Ok(session) => {
                 if session == previous_session { subagents.next_turn(); }
                 else { subagents = subagents::Subagents::default(); }
@@ -199,8 +225,9 @@ pub(super) fn run(
             }
             let mut server = AppServer::spawn(command)?;
             server.initialize(turn_client(), startup, &mut active)?;
-            let session = open_thread(&mut server, turn, sandbox, startup, &mut active)?;
-            (server, session, subagents::Subagents::default())
+            let mut subagents = subagents::Subagents::default();
+            let session = open_thread(&mut server, turn, sandbox, startup, &mut active, &mut subagents)?;
+            (server, session, subagents)
         }
     };
     let approval_key = (key.clone(), session.clone());
@@ -237,6 +264,7 @@ fn open_thread(
     sandbox: &str,
     startup: Instant,
     active: &mut impl FnMut() -> bool,
+    subagents: &mut subagents::Subagents,
 ) -> Result<String, String> {
     let config = thread_config(turn)?;
     let mut params = json!({"cwd":turn.cwd,"approvalPolicy":approval_policy(&turn.runtime_mode),"config":config,"sandbox":match sandbox {
@@ -252,12 +280,21 @@ fn open_thread(
         "thread/start"
     };
     let request_id = server.next_id();
-    let result = server.request(
-        json!({"id":request_id,"method":method,"params":params}),
-        request_id,
-        startup,
-        active,
-    )?;
+    if Instant::now() >= startup || !active() {
+        return Err(APP_SERVER_TIMED_OUT.into());
+    }
+    server.send(json!({"id":request_id,"method":method,"params":params}))?;
+    let result = loop {
+        if Instant::now() >= startup || !active() {
+            return Err(APP_SERVER_TIMED_OUT.into());
+        }
+        if let Some(frame) = server.receive()? {
+            if frame["id"] == request_id && frame["method"].is_null() {
+                break AppServer::result(frame)?;
+            }
+            subagents.idle_notification(&frame)?;
+        }
+    };
     let session = result["thread"]["id"]
         .as_str()
         .filter(|id| uuid::Uuid::parse_str(id).is_ok())
@@ -283,7 +320,7 @@ fn run_on(
     force_stopped: impl Fn() -> bool,
     mut response: impl FnMut(&str) -> Result<Option<Value>, String>,
     mut steer: impl FnMut() -> Result<Option<Steer>, String>,
-    approvals: &mut std::collections::HashSet<&'static str>,
+    approvals: &mut SessionApprovals,
     subagents: &mut subagents::Subagents,
     mut emit: impl FnMut(&Event) -> Result<(), String>,
 ) -> Result<Completed, String> {
@@ -340,11 +377,12 @@ fn run_on(
     let mut steering = None::<(u64, String)>;
     let mut next_steer = Instant::now();
     let mut requests = HashMap::<String, PendingRequest>::new();
+    let mut early_requests = early_requests::EarlyRequests::default();
     // The parent's completed turn, held while a subagent it started is still working.
     let mut finished = None::<Completed>;
     loop {
         let now = Instant::now();
-        if active() && subagents.idle() && let Some(completed) = finished.take() {
+        if active() && early_requests.is_empty() && subagents.idle() && let Some(completed) = finished.take() {
             return Ok(completed);
         }
         if !active() {
@@ -390,7 +428,7 @@ fn run_on(
                     if matches!(request.method, "legacy" | "approval")
                         && matches!(answer["decision"].as_str(), Some("acceptForSession" | "acceptAlways"))
                     {
-                        approvals.insert(request.kind);
+                        approvals.insert(&request.params, request.kind);
                     }
                     answered.push(id.clone());
                 }
@@ -399,14 +437,20 @@ fn run_on(
                 requests.remove(&id);
             }
         }
-        let mut frame = match server.receive() {
+        let replay = early_requests.take(now, |frame| {
+            cancel_deadline.is_some() || (turn_id.is_some() && subagents.approval_owner(
+                &frame["params"], matches!(frame["method"].as_str(), Some("execCommandApproval" | "applyPatchApproval"))
+            ).is_some())
+        });
+        let replayed = replay.is_some();
+        let mut frame = match replay.map(|frame| Ok(Some(frame))).unwrap_or_else(|| server.receive()) {
             Ok(Some(frame)) => frame,
             Ok(None) => continue,
             Err(_) if cancel_deadline.is_some() => return Err("Provider turn canceled".into()),
             Err(error) => return finished.take().ok_or(error),
         };
         if subagents.response(server, &frame, &mut emit)? {
-            if subagents.idle() && let Some(completed) = finished.take() {
+            if early_requests.is_empty() && subagents.idle() && let Some(completed) = finished.take() {
                 return Ok(completed);
             }
             continue;
@@ -443,6 +487,7 @@ fn run_on(
             if compact {
                 if turn_id.is_none() && !acknowledged && cancel_deadline.is_none() {
                     emit(&Event::Started(session.to_owned()))?;
+                    subagents.replay_idle_metadata(&mut emit)?;
                 }
                 acknowledged = true;
                 continue;
@@ -459,6 +504,7 @@ fn run_on(
                 turn_id = Some(id.into());
                 if cancel_deadline.is_none() {
                     emit(&Event::Started(session.to_owned()))?;
+                    subagents.replay_idle_metadata(&mut emit)?;
                 }
             }
             continue;
@@ -480,22 +526,33 @@ fn run_on(
             if requests.values().any(|request| request.wire_id == frame["id"]) {
                 continue;
             }
+            let child_owner = subagents.approval_owner(params, request.is_some_and(|(_, protocol)| protocol == "legacy"));
+            // A child's turn can precede its spawn metadata. Wait for ancestry before
+            // projecting its request; the buffered native thread alone is not an owner.
+            if request.is_some() && child_owner.is_none() && !replayed && cancel_deadline.is_none()
+                && subagents.awaiting_registration(params, request.is_some_and(|(_, protocol)| protocol == "legacy"))
+            {
+                early_requests.insert(frame, now);
+                continue;
+            }
             if let Some((kind, protocol)) = request
                 && turn_id.is_some() && cancel_deadline.is_none()
-                && if protocol == "legacy" {
+                && (child_owner.is_some() || if protocol == "legacy" {
                     params["conversationId"] == session
                 } else {
                     params["threadId"] == session
                         && ((protocol == "elicitation" && params["turnId"].is_null())
                             || params["turnId"].as_str() == turn_id.as_deref())
-                }
+                })
             {
-                if matches!(protocol, "legacy" | "approval") && approvals.contains(kind) {
+                if matches!(protocol, "legacy" | "approval") && approvals.contains(params, kind) {
                     let decision = if protocol == "legacy" { "approved_for_session" } else { "acceptForSession" };
                     server.send(json!({"id":frame["id"],"result":{"decision":decision}}))?;
                     continue;
                 }
                 let mut projection = params.clone();
+                if let Some(fields) = projection.as_object_mut() { fields.remove("approvalOwnerThreadId"); }
+                if let Some(owner) = child_owner { projection["approvalOwnerThreadId"] = owner.into(); }
                 if protocol == "elicitation" {
                     let acceptance = elicitation::result(params, "accept");
                     // Keep requests under T3's own MCP names interactive without an ownership lookup.
@@ -547,8 +604,8 @@ fn run_on(
         }
         if params["threadId"] != session {
             if cancel_deadline.is_none() {
-                subagents.notification(method, params, &mut emit)?;
-                if subagents.idle() && let Some(completed) = finished.take() {
+                subagents.route(server, method, params, &mut emit)?;
+                if early_requests.is_empty() && subagents.idle() && let Some(completed) = finished.take() {
                     return Ok(completed);
                 }
             }
@@ -562,6 +619,7 @@ fn run_on(
             turn_id = Some(id.into());
             if cancel_deadline.is_none() && !acknowledged {
                 emit(&Event::Started(session.to_owned()))?;
+                subagents.replay_idle_metadata(&mut emit)?;
             }
         }
         let Some(id) = turn_id.as_deref() else {
@@ -613,7 +671,7 @@ fn run_on(
                 prompt_cache_expires_at: None,
             };
             let completed = finished.take().unwrap_or(completed);
-            if subagents.idle() {
+            if early_requests.is_empty() && subagents.idle() {
                 return Ok(completed);
             }
             finished = Some(completed);
@@ -640,7 +698,7 @@ fn run_on(
                 if matches!(item["type"].as_str(), Some("subAgentActivity" | "collabAgentToolCall")) =>
             {
                 subagents.item(server, method == "item/completed", item, &mut emit)?;
-                if subagents.idle() && let Some(completed) = finished.take() {
+                if early_requests.is_empty() && subagents.idle() && let Some(completed) = finished.take() {
                     return Ok(completed);
                 }
             }

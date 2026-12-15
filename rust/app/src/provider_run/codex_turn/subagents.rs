@@ -7,13 +7,16 @@ use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}};
 #[derive(Default)]
 pub(super) struct Subagents {
     children: HashSet<String>,
+    parents: HashMap<String, String>,
     commands: HashMap<(String, String), Value>,
     /// Threads other than the parent with a turn in progress. A child's `turn/started` can
     /// arrive before the parent names it.
     working: HashSet<String>,
+    active_turns: HashMap<String, String>,
     /// Pending model lookups: request id to child, and whether it is the `thread/resume` retry.
     lookups: HashMap<u64, (String, bool, Instant)>,
     selections: HashMap<String, Value>,
+    idle_metadata: HashSet<String>,
     // Pending frames belong to the current parent turn, including unregistered threads.
     pending: HashMap<String, Vec<(String, Value)>>,
 }
@@ -21,6 +24,258 @@ pub(super) struct Subagents {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod compiler {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/compiler.rs"));
+    }
+
+    fn lookup_server() -> (tempfile::TempDir, AppServer) {
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join(format!("codex_lookup{}", std::env::consts::EXE_SUFFIX));
+        compiler::copy_fixture("codex_lookup", &executable);
+        let server = AppServer::spawn(std::process::Command::new(executable)).unwrap();
+        (dir, server)
+    }
+
+    #[test]
+    fn pooled_metadata_publishes_without_starting_another_turn() {
+        use super::super::{Key, Pool};
+        let (dir, server) = lookup_server();
+        let mut agents = Subagents::default();
+        agents.children.insert("child".into());
+        let pool = Pool::default();
+        let key = Key {
+            instance: "codex".into(), preview_thread_id: None, cwd: dir.path().into(),
+            executable: std::env::current_exe().unwrap(), environment: Vec::new(), launch_args: Vec::new(),
+        };
+        pool.put(key.clone(), server, "parent".into(), "app-thread", 7, agents);
+        // Drain through the fixture's unsubscribe acknowledgement, without starting a turn.
+        let mut idle = pool.take(&key).unwrap();
+        assert!(idle.ready(&mut || true));
+        pool.idle.lock().unwrap().push_back(idle);
+        assert!(pool.poll_metadata(|_, _, _| Err("writer unavailable".into())).is_err());
+        let mut events = Vec::new();
+        pool.poll_metadata(|thread, ordinal, event| {
+            assert_eq!((thread, ordinal), ("app-thread", 7));
+            if let Event::Subagent(value) = event { events.push(value.clone()); }
+            Ok(())
+        }).unwrap();
+        assert_eq!(events, vec![json!({"type":"model","thread":"child","model":"while-pooled"})]);
+        pool.poll_metadata(|_, _, _| panic!("metadata published twice")).unwrap();
+        pool.take(&key).unwrap().server.finish_lookup_fixture();
+    }
+
+    #[test]
+    fn warm_resume_retains_child_metadata_before_its_reply() {
+        let mut agents = Subagents::default();
+        agents.children.insert("child".into());
+        let (dir, mut server) = lookup_server();
+        let turn = super::super::Turn {
+            environment: Vec::new(), launch_args: Vec::new(), local_acp: None, provider: super::super::Provider::Codex,
+            executable: std::env::current_exe().unwrap(), cwd: dir.path().to_owned(), model: None, effort: None,
+            service_tier: None, runtime_mode: "full-access".into(), plan: false, prompt: "hi".into(),
+            resume: Some("11111111-1111-4111-8111-111111111111".into()),
+            fork_session: false, preview_thread_id: None, delivery_scope: None,
+            skill_state_dir: None, user_mcp_servers: Vec::new(), antigravity: None, instance: None, cursor: None,
+            resume_cursor: None, images: Vec::new(), preview: None,
+        };
+        super::super::open_thread(&mut server, &turn, "dangerFullAccess", Instant::now() + Duration::from_secs(5), &mut || true, &mut agents).unwrap();
+        server.finish_lookup_fixture();
+        agents.next_turn();
+        let mut events = Vec::new();
+        agents.replay_idle_metadata(&mut |event| {
+            if let Event::Subagent(value) = event { events.push(value.clone()); }
+            Ok(())
+        }).unwrap();
+        assert_eq!(events, vec![json!({"type":"model","thread":"child","model":"during-resume"})]);
+        assert!(agents.approval_owner(&json!({"threadId":"child","turnId":"stale"}), false).is_none());
+        agents.replay_idle_metadata(&mut |_| panic!("metadata published twice")).unwrap();
+    }
+
+    #[test]
+    fn idle_metadata_survives_reopen_without_carrying_activity() {
+        let mut agents = Subagents::default();
+        agents.children.insert("child".into());
+        agents.selections.insert("child".into(), json!({"type":"model","thread":"child","model":"old","effort":"low","tier":"fast"}));
+        for frame in [
+            json!({"method":"thread/settings/updated","params":{"threadId":"child","threadSettings":{"model":"idle","effort":null}}}),
+            json!({"method":"model/rerouted","params":{"threadId":"child","toModel":"latest"}}),
+            json!({"method":"model/rerouted","params":{"threadId":"unrelated","toModel":"foreign"}}),
+            json!({"method":"turn/started","params":{"threadId":"child","turn":{"id":"old"}}}),
+            json!({"method":"item/agentMessage/delta","params":{"threadId":"child","delta":"stale"}}),
+        ] {
+            agents.idle_notification(&frame).unwrap();
+        }
+        agents.next_turn();
+        let mut reopened = Vec::new();
+        agents.replay_idle_metadata(&mut |event| {
+            if let Event::Subagent(value) = event { reopened.push(value.clone()); }
+            Ok(())
+        }).unwrap();
+        assert_eq!(reopened, vec![agents.selections["child"].clone()]);
+        agents.replay_idle_metadata(&mut |_| panic!("idle metadata replayed twice")).unwrap();
+        assert_eq!(agents.selections["child"]["model"], "latest");
+        assert_eq!(agents.selections["child"]["effort"], Value::Null);
+        assert_eq!(agents.selections["child"]["tier"], "fast");
+        assert!(!agents.selections.contains_key("unrelated"));
+        assert!(agents.pending.is_empty());
+        assert!(agents.idle());
+        assert!(agents.approval_owner(&json!({"threadId":"child","turnId":"old"}), false).is_none());
+        let mut events = Vec::new();
+        agents.notification("turn/started", &json!({"threadId":"child","turn":{"id":"new"}}), &mut |event| {
+            if let Event::Subagent(value) = event { events.push(value.clone()); }
+            Ok(())
+        }).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["type"], "turn");
+        agents.parents.insert("child".into(), "outer".into());
+        agents.idle_notification(&json!({"method":"model/rerouted","params":{"threadId":"child","toModel":"nested"}})).unwrap();
+        agents.next_turn();
+        let mut nested = Vec::new();
+        agents.replay_idle_metadata(&mut |event| {
+            if let Event::Subagent(value) = event { nested.push(value.clone()); }
+            Ok(())
+        }).unwrap();
+        assert_eq!(nested.len(), 1);
+        assert_eq!(nested[0]["owners"], json!(["outer"]));
+        assert_eq!(nested[0]["model"], "nested");
+        assert!(agents.idle());
+    }
+
+    #[test]
+    fn preregistration_approval_waits_only_for_an_observed_native_turn() {
+        let mut agents = Subagents::default();
+        let params = json!({"threadId":"child","turnId":"turn"});
+        assert!(!agents.awaiting_registration(&params, false));
+        agents.notification("turn/started", &json!({"threadId":"child","turn":{"id":"turn"}}), &mut |_| Ok(())).unwrap();
+        assert!(agents.awaiting_registration(&params, false));
+        assert!(!agents.awaiting_registration(&json!({"threadId":"child","turnId":"stale"}), false));
+        assert!(!agents.awaiting_registration(&json!({"threadId":"other","turnId":"turn"}), false));
+        assert!(agents.awaiting_registration(&json!({"conversationId":"child"}), true));
+        let frame = json!({"id":71,"method":"item/fileChange/requestApproval","params":params});
+        let now = Instant::now();
+        let mut requests = super::super::early_requests::EarlyRequests::default();
+        requests.insert(frame.clone(), now);
+        assert!(requests.take(now, |frame| agents.approval_owner(&frame["params"], false).is_some()).is_none());
+        agents.children.insert("child".into());
+        agents.active_turns.insert("child".into(), "turn".into());
+        assert_eq!(requests.take(now, |frame| agents.approval_owner(&frame["params"], false).is_some()), Some(frame));
+        assert!(!agents.awaiting_registration(&params, false));
+        agents.next_turn();
+        assert!(!agents.awaiting_registration(&params, false));
+    }
+
+    #[test]
+    fn approvals_require_the_active_child_turn_and_use_the_outermost_owner() {
+        let mut agents = Subagents::default();
+        agents.children.extend(["child".into(), "nested".into()]);
+        agents.parents.insert("nested".into(), "child".into());
+        agents.active_turns.insert("nested".into(), "new".into());
+        assert_eq!(
+            agents
+                .approval_owner(&json!({"threadId":"nested","turnId":"new"}), false)
+                .as_deref(),
+            Some("child")
+        );
+        assert!(
+            agents
+                .approval_owner(&json!({"threadId":"nested","turnId":"old"}), false)
+                .is_none()
+        );
+        assert!(
+            agents
+                .approval_owner(&json!({"threadId":"unknown","turnId":"new"}), false)
+                .is_none()
+        );
+        assert!(
+            agents
+                .approval_owner(&json!({"threadId":"child","turnId":"new"}), false)
+                .is_none()
+        );
+        assert_eq!(
+            agents
+                .approval_owner(&json!({"conversationId":"nested"}), true)
+                .as_deref(),
+            Some("child")
+        );
+        agents.next_turn();
+        assert!(
+            agents
+                .approval_owner(&json!({"conversationId":"nested"}), true)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn late_child_completion_does_not_end_a_newer_native_turn() {
+        let mut agents = Subagents::default();
+        agents.children.insert("child".into());
+        let mut events = Vec::new();
+        let mut emit = |event: &Event| {
+            if let Event::Subagent(value) = event {
+                events.push(value.clone());
+            }
+            Ok(())
+        };
+        for (method, turn) in [
+            ("turn/started", "old"),
+            ("turn/started", "new"),
+            ("turn/completed", "old"),
+        ] {
+            agents
+                .notification(
+                    method,
+                    &json!({"threadId":"child","turn":{"id":turn,"status":"completed"}}),
+                    &mut emit,
+                )
+                .unwrap();
+        }
+        assert!(
+            !agents.idle(),
+            "an old turn must not release the active child"
+        );
+        assert_eq!(events.len(), 2);
+        agents
+            .notification(
+                "turn/completed",
+                &json!({"threadId":"child","turn":{"id":"new","status":"completed"}}),
+                &mut |_: &Event| Ok(()),
+            )
+            .unwrap();
+        assert!(agents.idle());
+    }
+
+    #[test]
+    fn nested_activity_registers_and_replays_descendants_under_their_owner() {
+        let mut agents = Subagents::default();
+        agents.children.insert("child".into());
+        let (_fixture, mut server) = lookup_server();
+        let mut events = Vec::new();
+        for (method, params) in [
+            ("item/agentMessage/delta", json!({"threadId":"grandchild","itemId":"reply","delta":"early"})),
+            ("item/started", json!({"threadId":"child","item":{"id":"nested","type":"subAgentActivity","kind":"started","agentThreadId":"grandchild","agentPath":"worker"}})),
+            ("item/completed", json!({"threadId":"child","item":{"id":"nested","type":"subAgentActivity","kind":"started","agentThreadId":"grandchild"}})),
+            ("item/completed", json!({"threadId":"grandchild","item":{"id":"deep","type":"collabAgentToolCall","tool":"spawnAgent","receiverThreadIds":["deep"],"model":"test"}})),
+            ("item/agentMessage/delta", json!({"threadId":"deep","itemId":"reply","delta":"deep reply"})),
+            ("turn/completed", json!({"threadId":"grandchild","turn":{"status":"completed"}})),
+        ] {
+            agents.route(&mut server, method, &params, &mut |event| {
+                if let Event::Subagent(value) = event { events.push(value.clone()); }
+                Ok(())
+            }).unwrap();
+        }
+        assert_eq!(events.len(), 5);
+        assert_eq!(events[0]["type"], "spawn");
+        assert_eq!(events[0]["owners"], json!(["child"]));
+        assert_eq!(events[1]["text"], "early");
+        assert_eq!(events[1]["owners"], json!(["child"]));
+        assert_eq!(events[2]["owners"], json!(["child", "grandchild"]));
+        assert_eq!(events[3]["text"], "deep reply");
+        assert_eq!(events[3]["owners"], json!(["child", "grandchild"]));
+        assert_eq!(events[4]["status"], "completed");
+        server.finish_lookup_fixture();
+        agents.next_turn();
+        assert_eq!(agents.parents["deep"], "grandchild");
+    }
 
     #[test]
     fn resumed_session_routes_known_children_without_replaying_old_frames() {
@@ -60,9 +315,7 @@ mod tests {
             }
             Ok(())
         };
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        command.arg("--help");
-        let mut server = AppServer::spawn(command).unwrap();
+        let (_fixture, mut server) = lookup_server();
         children
             .spawn(
                 &mut server,
@@ -99,6 +352,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(events.len(), 2);
+        server.finish_lookup_fixture();
     }
 
     #[test]
@@ -133,9 +387,7 @@ mod tests {
                 &mut emit,
             )
             .unwrap();
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        command.arg("--help");
-        let mut server = AppServer::spawn(command).unwrap();
+        let (_fixture, mut server) = lookup_server();
         children
             .spawn(
                 &mut server,
@@ -174,6 +426,7 @@ mod tests {
             &mut |_| Ok(()),
         ).unwrap();
         assert_eq!(children.selections["child"]["tier"], Value::Null);
+        server.finish_lookup_fixture();
     }
 
     #[test]
@@ -274,9 +527,7 @@ mod tests {
         ] {
             agents.notification(method, &params, &mut emit).unwrap();
         }
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        command.arg("--help");
-        let mut server = AppServer::spawn(command).unwrap();
+        let (_fixture, mut server) = lookup_server();
         agents.spawn(&mut server, "child", json!({"type":"spawn","thread":"child","model":"known"}), &mut emit).unwrap();
         assert_eq!(events.len(), 7);
         assert_eq!(events[0]["type"], "spawn");
@@ -286,20 +537,90 @@ mod tests {
         assert_eq!(events[6]["status"], "completed");
         assert!(agents.idle());
         agents.spawn(&mut server, "child", json!({"type":"spawn","thread":"child","model":"known"}), &mut |_| panic!("duplicate replay")).unwrap();
+        server.finish_lookup_fixture();
     }
 
 }
 
-fn event(value: Value, emit: &mut impl FnMut(&Event) -> Result<(), String>) -> Result<(), String> {
+fn event(value: Value, emit: &mut dyn FnMut(&Event) -> Result<(), String>) -> Result<(), String> {
     emit(&Event::Subagent(value))
 }
 
+fn owners(parents: &HashMap<String, String>, thread: &str) -> Vec<String> {
+    let mut path = Vec::new();
+    let mut owner = parents.get(thread);
+    while let Some(parent) = owner {
+        path.push(parent.clone());
+        owner = parents.get(parent);
+    }
+    path.reverse();
+    path
+}
+
 impl Subagents {
+    pub(super) fn awaiting_registration(&self, params: &Value, legacy: bool) -> bool {
+        let Some(thread) = params[if legacy { "conversationId" } else { "threadId" }].as_str() else { return false };
+        !self.children.contains(thread) && self.pending.get(thread).is_some_and(|frames| {
+            frames.iter().any(|(method, started)| method == "turn/started" && started["turn"]["id"].as_str().is_some_and(|id| !id.is_empty())
+                && (legacy || started["turn"]["id"] == params["turnId"]))
+        })
+    }
+
+    pub(super) fn approval_owner(&self, params: &Value, legacy: bool) -> Option<String> {
+        let thread = params[if legacy { "conversationId" } else { "threadId" }].as_str()?;
+        if !self.children.contains(thread) || !self.active_turns.contains_key(thread) {
+            return None;
+        }
+        if !legacy && params["turnId"].as_str() != self.active_turns.get(thread).map(String::as_str)
+        {
+            return None;
+        }
+        Some(
+            owners(&self.parents, thread)
+                .last()
+                .map_or(thread, String::as_str)
+                .to_owned(),
+        )
+    }
+
     pub(super) fn next_turn(&mut self) {
         self.commands.clear();
         self.working.clear();
+        self.active_turns.clear();
         self.lookups.clear();
         self.pending.clear();
+    }
+
+    pub(super) fn replay_idle_metadata(
+        &mut self,
+        emit: &mut dyn FnMut(&Event) -> Result<(), String>,
+    ) -> Result<(), String> {
+        for thread in self.idle_metadata.clone() {
+            if let Some(selection) = self.selections.get(&thread) {
+                let mut selection = selection.clone();
+                let path = owners(&self.parents, &thread);
+                if !path.is_empty() {
+                    selection["owners"] = json!(path);
+                }
+                event(selection, emit)?;
+            }
+            self.idle_metadata.remove(&thread);
+        }
+        Ok(())
+    }
+
+    pub(super) fn idle_notification(&mut self, frame: &Value) -> Result<(), String> {
+        let Some(method) = frame["method"].as_str() else { return Ok(()) };
+        let params = &frame["params"];
+        if !matches!(method, "thread/settings/updated" | "model/rerouted")
+            || !params["threadId"].as_str().is_some_and(|thread| self.children.contains(thread))
+        {
+            return Ok(());
+        }
+        // Idle frames have no new run owner. Retain metadata without replaying old activity.
+        self.notification(method, params, &mut |_| Ok(()))?;
+        self.idle_metadata.insert(params["threadId"].as_str().unwrap().to_owned());
+        Ok(())
     }
 
     pub(super) fn idle(&mut self) -> bool {
@@ -312,7 +633,7 @@ impl Subagents {
         server: &mut AppServer,
         child: &str,
         mut spawn: Value,
-        emit: &mut impl FnMut(&Event) -> Result<(), String>,
+        emit: &mut dyn FnMut(&Event) -> Result<(), String>,
     ) -> Result<(), String> {
         if !self.selections.contains_key(child)
             && let Some(model) = spawn["model"].as_str().filter(|model| !model.is_empty())
@@ -337,7 +658,7 @@ impl Subagents {
         event(spawn, emit)?;
         if let Some(pending) = self.pending.remove(child) {
             for (method, params) in pending {
-                self.notification(&method, &params, emit)?;
+                self.route(server, &method, &params, emit)?;
             }
         }
         // Multi-agent v2 does not say which model the child runs.
@@ -354,7 +675,7 @@ impl Subagents {
         &mut self,
         server: &mut AppServer,
         frame: &Value,
-        emit: &mut impl FnMut(&Event) -> Result<(), String>,
+        emit: &mut dyn FnMut(&Event) -> Result<(), String>,
     ) -> Result<bool, String> {
         if !frame["method"].is_null() {
             return Ok(false);
@@ -376,8 +697,9 @@ impl Subagents {
         if thread["id"] == child.as_str()
             && let Some(model) = model
         {
+            let owners = owners(&self.parents, &child);
             event(
-                json!({"type":"model","thread":child,"model":model.trim(),
+                json!({"type":"model","thread":child,"model":model.trim(),"owners":owners,
                 "effort":source["reasoningEffort"],"tier":source["serviceTier"]}),
                 emit,
             )?;
@@ -395,7 +717,7 @@ impl Subagents {
         server: &mut AppServer,
         completed: bool,
         item: &Value,
-        emit: &mut impl FnMut(&Event) -> Result<(), String>,
+        emit: &mut dyn FnMut(&Event) -> Result<(), String>,
     ) -> Result<(), String> {
         let Some(call) = item["id"].as_str() else {
             return Ok(());
@@ -454,12 +776,64 @@ impl Subagents {
         Ok(())
     }
 
+    pub(super) fn route(
+        &mut self,
+        server: &mut AppServer,
+        method: &str,
+        params: &Value,
+        emit: &mut dyn FnMut(&Event) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let Some(thread) = params["threadId"].as_str() else { return Ok(()) };
+        let path = owners(&self.parents, thread);
+        let item = &params["item"];
+        if self.children.contains(thread)
+            && matches!(method, "item/started" | "item/completed")
+            && matches!(item["type"].as_str(), Some("subAgentActivity" | "collabAgentToolCall"))
+        {
+            let descendants: Vec<String> = if item["type"] == "subAgentActivity" && item["kind"] == "started" {
+                item["agentThreadId"].as_str().into_iter().map(str::to_owned).collect()
+            } else if item["tool"] == "spawnAgent" && method == "item/completed" {
+                item["receiverThreadIds"].as_array().into_iter().flatten()
+                    .filter_map(Value::as_str).map(str::to_owned).collect()
+            } else { Vec::new() };
+            for child in descendants {
+                // A native thread has one owner; never introduce a cycle on a repeated spawn.
+                if child != thread && !self.children.contains(&child) && !path.contains(&child) {
+                    self.parents.entry(child).or_insert_with(|| thread.to_owned());
+                }
+            }
+            let parents = self.parents.clone();
+            return self.item(server, method == "item/completed", item, &mut |change| {
+                if let Event::Subagent(value) = change {
+                    let mut value = value.clone();
+                    if value.get("owners").is_none() {
+                        value["owners"] = json!(owners(&parents, value["thread"].as_str().unwrap_or_default()));
+                    }
+                    emit(&Event::Subagent(value))
+                } else { emit(change) }
+            });
+        }
+        if path.is_empty() {
+            return self.notification(method, params, emit);
+        }
+        let mut nested_emit = |change: &Event| {
+            if let Event::Subagent(value) = change {
+                let mut value = value.clone();
+                if value.get("owners").is_none() { value["owners"] = json!(path); }
+                emit(&Event::Subagent(value))
+            } else {
+                emit(change)
+            }
+        };
+        self.notification(method, params, &mut nested_emit)
+    }
+
     /// A notification for a thread other than the parent's.
     pub(super) fn notification(
         &mut self,
         method: &str,
         params: &Value,
-        emit: &mut impl FnMut(&Event) -> Result<(), String>,
+        emit: &mut dyn FnMut(&Event) -> Result<(), String>,
     ) -> Result<(), String> {
         let Some(thread) = params["threadId"].as_str() else {
             return Ok(());
@@ -515,12 +889,28 @@ impl Subagents {
                 }
             }
             "turn/started" => {
+                if let Some(turn) = params["turn"]["id"].as_str().filter(|id| !id.is_empty()) {
+                    self.active_turns.insert(thread.to_owned(), turn.to_owned());
+                } else {
+                    self.active_turns.remove(thread);
+                }
                 self.working.insert(thread.to_owned());
                 if known {
                     event(json!({"type":"turn","thread":thread}), emit)?;
+                    if self.idle_metadata.remove(thread)
+                        && let Some(selection) = self.selections.get(thread)
+                    {
+                        event(selection.clone(), emit)?;
+                    }
                 }
             }
             "turn/completed" => {
+                if let (Some(active), Some(completed)) = (self.active_turns.get(thread), params["turn"]["id"].as_str())
+                    && active != completed
+                {
+                    return Ok(());
+                }
+                self.active_turns.remove(thread);
                 self.working.remove(thread);
                 if known {
                     let status = match params["turn"]["status"].as_str() {

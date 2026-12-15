@@ -22,6 +22,8 @@ try {
       implementation,
       { scratch, offline: true, settings: () => ({ providerInstances: {} }) },
       async (server) => {
+        const newRepository = NodePath.join(server.home, "new-repository");
+        await NodeFSP.mkdir(newRepository);
         NodeChildProcess.execFileSync(
           "git",
           ["init", "--initial-branch=offline-subscription", server.workspace],
@@ -78,6 +80,16 @@ try {
             },
             {
               tag: "subscribeVcsBranch",
+              id: "branch-repository-created",
+              payload: { cwd: newRepository },
+              initializeRepository: true,
+              expected: [
+                [{ refName: null, isRepo: false }],
+                [{ refName: "offline-created", isRepo: true }],
+              ],
+            },
+            {
+              tag: "subscribeVcsBranch",
               payload: { cwd: server.workspace },
               expected: [
                 [{ refName: "offline-subscription", isRepo: true }],
@@ -127,9 +139,11 @@ try {
                 if (received < subscription.expected.length) {
                   NodeChildProcess.execFileSync(
                     "git",
-                    ["checkout", "-b", subscription.nextBranch ?? "offline-updated"],
+                    subscription.initializeRepository
+                      ? ["init", "--initial-branch=offline-created"]
+                      : ["checkout", "-b", subscription.nextBranch ?? "offline-updated"],
                     {
-                      cwd: server.workspace,
+                      cwd: subscription.payload.cwd,
                       env: server.env,
                       windowsHide: true,
                       stdio: "pipe",

@@ -12,6 +12,10 @@ name = "tailscale"
 path = "tailscale.rs"
 
 [[bin]]
+name = "codex_lookup"
+path = "codex_lookup.rs"
+
+[[bin]]
 name = "provider"
 path = "provider.rs"
 

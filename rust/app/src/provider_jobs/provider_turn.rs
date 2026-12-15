@@ -112,7 +112,18 @@ pub(super) fn request(
     let native_item = native_ref(native.driver, params["itemId"].as_str(), "strong");
     let native_request = native_ref(native.driver,
         params["approvalId"].as_str().or_else(|| params["itemId"].as_str()), "strong");
-    let node = json!({"id":node_id,"threadId":tid,"runId":rid,"parentNodeId":root(rid),
+    let parent = match params["approvalOwnerThreadId"].as_str() {
+        Some(child) => tx.query_row(
+            "SELECT s.subagent_id FROM orchestration_v2_projection_subagents s
+             JOIN orchestration_v2_projection_provider_threads p USING(provider_thread_id)
+             WHERE s.thread_id=?1 AND s.run_id=?2 AND s.origin='provider_native'
+               AND json_extract(p.payload_json,'$.nativeThreadRef.nativeId')=?3",
+            params![tid, rid, child],
+            |row| row.get::<_, String>(0),
+        )?,
+        None => root(rid),
+    };
+    let node = json!({"id":node_id,"threadId":tid,"runId":rid,"parentNodeId":parent,
         "rootNodeId":root(rid),"kind":item_type,"status":"waiting","countsForRun":false,
         "providerThreadId":native.thread,"providerTurnId":native.turn,"nativeItemRef":native_item,
         "runtimeRequestId":request,"checkpointScopeId":null,"startedAt":at,"completedAt":null});

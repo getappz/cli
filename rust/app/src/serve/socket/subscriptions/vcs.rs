@@ -367,40 +367,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dropping_a_watch_cancels_a_queued_status_read() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .max_blocking_threads(1)
-            .build()
-            .unwrap();
-        let (started, ready) = std::sync::mpsc::channel();
-        let (release, held) = std::sync::mpsc::channel();
-        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        runtime.block_on(async {
-            let blocker = tokio::task::spawn_blocking(move || {
-                started.send(()).unwrap();
-                held.recv().unwrap();
+    fn ending_a_subscription_cancels_a_queued_status_read() {
+        for interrupt in [true, false] {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            let (started, ready) = std::sync::mpsc::channel();
+            let (release, held) = std::sync::mpsc::channel();
+            let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            runtime.block_on(async {
+                let blocker = tokio::task::spawn_blocking(move || {
+                    started.send(()).unwrap();
+                    held.recv().unwrap();
+                });
+                ready.recv().unwrap();
+                let directory = tempfile::tempdir().unwrap();
+                let id = RpcId::Text("queued".into());
+                let mut connection = Subscriptions::new(Lifecycle::default(), false);
+                assert!(connection.start(
+                    &id,
+                    &json!({
+                        "tag":"subscribeVcsStatus",
+                        "payload":{"cwd":directory.path(),"includeRemote":false}
+                    })
+                ));
+                let observed = ran.clone();
+                connection.vcs.get_mut(&id).unwrap().reading =
+                    Some(tokio::task::spawn_blocking(move || {
+                        observed.store(true, Ordering::SeqCst);
+                        Ok((Value::Null, Value::Null))
+                    }));
+                if interrupt {
+                    assert!(connection.interrupt(&id).is_some());
+                    assert!(!connection.contains(&id));
+                    assert!(connection.interrupt(&id).is_none());
+                }
+                drop(connection);
+                release.send(()).unwrap();
+                blocker.await.unwrap();
             });
-            ready.recv().unwrap();
-            let directory = tempfile::tempdir().unwrap();
-            let mut watch = Watch::new(&json!({
-                "tag":"subscribeVcsStatus",
-                "payload":{"cwd":directory.path(),"includeRemote":false}
-            }))
-            .unwrap();
-            let observed = ran.clone();
-            watch.reading = Some(tokio::task::spawn_blocking(move || {
-                observed.store(true, Ordering::SeqCst);
-                Ok((Value::Null, Value::Null))
-            }));
-            drop(watch);
-            release.send(()).unwrap();
-            blocker.await.unwrap();
-        });
-        drop(runtime);
-        assert!(
-            !ran.load(Ordering::SeqCst),
-            "released watch must not start queued Git work"
-        );
+            drop(runtime);
+            assert!(
+                !ran.load(Ordering::SeqCst),
+                "released subscription must not start queued Git work (interrupt={interrupt})"
+            );
+        }
     }
 
     #[test]

@@ -72,6 +72,12 @@ try {
             },
             {
               tag: "subscribeVcsBranch",
+              id: "branch-non-repository",
+              payload: { cwd: scratch },
+              expected: [[{ refName: null, isRepo: false }]],
+            },
+            {
+              tag: "subscribeVcsBranch",
               payload: { cwd: server.workspace },
               expected: [
                 [{ refName: "offline-subscription", isRepo: true }],
@@ -89,7 +95,7 @@ try {
               ],
             },
           ]) {
-            if (subscription.id) {
+            if (subscription.nextBranch) {
               NodeChildProcess.execFileSync("git", ["checkout", "-b", "offline-after-cancel"], {
                 cwd: server.workspace,
                 env: server.env,

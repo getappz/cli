@@ -262,16 +262,53 @@ impl Client {
                     }
                 }
             }
-            if let Some(context) = isolated_context.take() {
-                sequence += 1;
-                let dispose = json!({"id":sequence,"method":"Target.disposeBrowserContext",
-                    "params":{"browserContextId":context}});
-                let _ = tokio::time::timeout(
-                    BUDGET,
-                    socket.send(Frame::Text(dispose.to_string().into())),
-                )
-                .await;
-            }
+            requests.close();
+            let mut creating: Vec<_> = pending
+                .iter()
+                .filter(|(_, request)| request.method == "Target.createBrowserContext")
+                .map(|(id, _)| *id)
+                .collect();
+            let mut disposing = pending
+                .iter()
+                .find(|(_, request)| request.method == "Target.disposeBrowserContext")
+                .map(|(id, _)| *id);
+            drop(pending);
+            // Keep the process guard alive through cleanup replies, under one shutdown budget.
+            let _ = tokio::time::timeout(BUDGET, async {
+                loop {
+                    if disposing.is_none() {
+                        if let Some(context) = isolated_context.take() {
+                            sequence += 1;
+                            disposing = Some(sequence);
+                            let dispose = json!({"id":sequence,"method":"Target.disposeBrowserContext",
+                                "params":{"browserContextId":context}});
+                            if socket.send(Frame::Text(dispose.to_string().into())).await.is_err() {
+                                break;
+                            }
+                        } else if creating.is_empty() {
+                            break;
+                        }
+                    }
+                    let Some(Ok(frame)) = socket.next().await else { break };
+                    let Frame::Text(text) = frame else {
+                        if socket.flush().await.is_err() { break; }
+                        continue;
+                    };
+                    let Ok(wire) = serde_json::from_str::<Value>(&text) else { continue };
+                    let Some(id) = wire["id"].as_u64() else { continue };
+                    if disposing == Some(id) {
+                        // An error is a completed attempt too; shutdown must not retry forever.
+                        disposing = None;
+                        isolated_context = None;
+                    }
+                    if creating.contains(&id) {
+                        creating.retain(|pending_id| *pending_id != id);
+                        if wire.get("error").is_none() {
+                            isolated_context = wire["result"]["browserContextId"].as_str().map(str::to_owned);
+                        }
+                    }
+                }
+            }).await;
         });
         Self {
             browser: std::sync::Arc::new(BrowserOwner { commands, shutdown }),
@@ -568,7 +605,12 @@ mod tests {
                         assert!(wire.get("sessionId").is_none());
                         assert_eq!(wire["params"], json!({"browserContextId":"private"}));
                         disposals += 1;
-                        continue;
+                        socket.send(Frame::Ping(vec![1].into())).await.unwrap();
+                        assert!(matches!(
+                            socket.next().await.unwrap().unwrap(),
+                            Frame::Pong(_)
+                        ));
+                        json!({})
                     }
                     method => panic!("unexpected command {method}"),
                 };
@@ -593,6 +635,71 @@ mod tests {
         drop(client);
         drop(clone);
         tokio::time::timeout(BUDGET, peer).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_in_flight_context_creation() {
+        for disposal_error in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+            let (created, creation) = oneshot::channel();
+            let (release, released) = oneshot::channel();
+            let peer = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let frame = socket.next().await.unwrap().unwrap();
+                let create: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                assert_eq!(create["method"], "Target.createBrowserContext");
+                created.send(()).unwrap();
+                released.await.unwrap();
+                socket
+                    .send(Frame::Text(
+                        json!({"id":create["id"],"result":{"browserContextId":"late"}})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+                let frame = socket
+                    .next()
+                    .await
+                    .expect("shutdown discarded the creation reply")
+                    .unwrap();
+                let dispose: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                assert_eq!(dispose["method"], "Target.disposeBrowserContext");
+                assert_eq!(dispose["params"], json!({"browserContextId":"late"}));
+                assert!(dispose.get("sessionId").is_none());
+                // A browser-level round trip proves the connection survives until disposal replies.
+                socket.send(Frame::Ping(vec![1].into())).await.unwrap();
+                let pong = socket.next().await.unwrap().unwrap();
+                assert!(matches!(pong, Frame::Pong(_)));
+                let reply = if disposal_error {
+                    json!({"id":dispose["id"],"error":{"message":"disposal rejected"}})
+                } else {
+                    json!({"id":dispose["id"],"result":{}})
+                };
+                socket
+                    .send(Frame::Text(reply.to_string().into()))
+                    .await
+                    .unwrap();
+                assert!(!matches!(socket.next().await, Some(Ok(Frame::Text(_)))));
+            });
+            let mut client = Client::test_connection(endpoint).await.unwrap();
+            let closing = client.clone();
+            let command = tokio::spawn(async move {
+                client
+                    .command(
+                        "Target.createBrowserContext",
+                        json!({"disposeOnDetach":true}),
+                    )
+                    .await
+            });
+            creation.await.unwrap();
+            closing.close();
+            release.send(()).unwrap();
+            tokio::time::timeout(BUDGET, peer).await.unwrap().unwrap();
+            assert!(command.await.unwrap().is_err());
+        }
     }
 
     #[tokio::test]

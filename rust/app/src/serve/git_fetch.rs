@@ -506,6 +506,19 @@ mod tests {
         let demand = Arc::downgrade(&first);
         drop(first);
         assert_eq!(demand.strong_count(), 1, "a peer still needs the fetch");
+        let mut shared = quiet_git(root.path(), &["hash-object", "--stdin"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert!(shared.try_wait().unwrap().is_none());
+        drop(shared.stdin.take());
+        let fetched = wait_for_fetch_with_demand(&mut shared, TIMEOUT, Some(&demand));
+        assert_eq!(
+            fetched,
+            Some(true),
+            "releasing one subscriber must let the peer's fetch finish"
+        );
+        assert!(shared.try_wait().unwrap().is_some());
         drop(peer);
         assert_eq!(demand.strong_count(), 0);
         let restarted = retain(root.path());

@@ -37,6 +37,33 @@ mod tests {
     }
 
     #[test]
+    fn warm_resume_retains_child_metadata_before_its_reply() {
+        let mut agents = Subagents::default();
+        agents.children.insert("child".into());
+        let (dir, mut server) = lookup_server();
+        let turn = super::super::Turn {
+            environment: Vec::new(), launch_args: Vec::new(), local_acp: None, provider: super::super::Provider::Codex,
+            executable: std::env::current_exe().unwrap(), cwd: dir.path().to_owned(), model: None, effort: None,
+            service_tier: None, runtime_mode: "full-access".into(), plan: false, prompt: "hi".into(),
+            resume: Some("11111111-1111-4111-8111-111111111111".into()),
+            fork_session: false, preview_thread_id: None, delivery_scope: None,
+            skill_state_dir: None, user_mcp_servers: Vec::new(), antigravity: None, instance: None, cursor: None,
+            resume_cursor: None, images: Vec::new(), preview: None,
+        };
+        super::super::open_thread(&mut server, &turn, "dangerFullAccess", Instant::now() + Duration::from_secs(5), &mut || true, &mut agents).unwrap();
+        server.finish_lookup_fixture();
+        agents.next_turn();
+        let mut events = Vec::new();
+        agents.replay_idle_metadata(&mut |event| {
+            if let Event::Subagent(value) = event { events.push(value.clone()); }
+            Ok(())
+        }).unwrap();
+        assert_eq!(events, vec![json!({"type":"model","thread":"child","model":"during-resume"})]);
+        assert!(agents.approval_owner(&json!({"threadId":"child","turnId":"stale"}), false).is_none());
+        agents.replay_idle_metadata(&mut |_| panic!("metadata published twice")).unwrap();
+    }
+
+    #[test]
     fn idle_metadata_survives_reopen_without_carrying_activity() {
         let mut agents = Subagents::default();
         agents.children.insert("child".into());

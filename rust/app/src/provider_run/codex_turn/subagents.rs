@@ -269,6 +269,47 @@ mod tests {
             )
             .unwrap();
         assert!(agents.idle());
+        agents.next_turn();
+        let mut after_reset = Vec::new();
+        for (method, params) in [
+            (
+                "item/agentMessage/delta",
+                json!({"threadId":"child","turnId":"next","itemId":"message","delta":"deferred"}),
+            ),
+            (
+                "turn/completed",
+                json!({"threadId":"child","turn":{"id":"old","status":"completed"}}),
+            ),
+        ] {
+            agents
+                .notification(method, &params, &mut |event| {
+                    if let Event::Subagent(value) = event {
+                        after_reset.push(value.clone());
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert!(
+            after_reset.is_empty(),
+            "reset child ownership must reject stale completion"
+        );
+        agents
+            .notification(
+                "turn/started",
+                &json!({"threadId":"child","turn":{"id":"next"}}),
+                &mut |event| {
+                    if let Event::Subagent(value) = event {
+                        after_reset.push(value.clone());
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(after_reset.len(), 2);
+        assert_eq!(after_reset[0]["type"], "turn");
+        assert_eq!(after_reset[1]["text"], "deferred");
+        assert!(!agents.idle());
     }
 
     #[test]
@@ -1056,8 +1097,8 @@ impl Subagents {
                 }
             }
             "turn/completed" => {
-                if let (Some(active), Some(completed)) = (self.active_turns.get(thread), params["turn"]["id"].as_str())
-                    && active != completed
+                if let Some(completed) = params["turn"]["id"].as_str()
+                    && self.active_turns.get(thread).map(String::as_str) != Some(completed)
                 {
                     return Ok(());
                 }

@@ -572,7 +572,7 @@ mod tests {
     }
 
     #[test]
-    fn known_child_reasoning_waits_for_its_observed_turn() {
+    fn known_child_reasoning_and_commands_wait_for_their_observed_turn() {
         let mut agents = Subagents::default();
         agents.children.insert("child".into());
         agents.parents.insert("child".into(), "outer".into());
@@ -584,6 +584,9 @@ mod tests {
         };
         for (turn, text) in [("older", "stale"), ("new", "early")] {
             for (method, params) in [
+                ("item/started", json!({"threadId":"child","turnId":turn,"item":{"id":"cmd","type":"commandExecution","command":"pwd","status":"inProgress"}})),
+                ("item/commandExecution/outputDelta", json!({"threadId":"child","turnId":turn,"itemId":"cmd","delta":text})),
+                ("item/completed", json!({"threadId":"child","turnId":turn,"item":{"id":"cmd","type":"commandExecution","command":"pwd","status":"completed","exitCode":0}})),
                 ("item/reasoning/summaryTextDelta", json!({"threadId":"child","turnId":turn,"itemId":"reason","summaryIndex":0,"delta":text})),
                 ("item/reasoning/textDelta", json!({"threadId":"child","turnId":turn,"itemId":"reason","contentIndex":0,"delta":text})),
                 ("item/completed", json!({"threadId":"child","turnId":turn,"item":{"id":"reason","type":"reasoning","summary":[text],"content":[text]}})),
@@ -591,7 +594,7 @@ mod tests {
                 agents.route(&mut server, method, &params, &mut emit).unwrap();
             }
         }
-        assert!(events.is_empty(), "reasoning must wait for turn ownership");
+        assert!(events.is_empty(), "activity must wait for turn ownership");
         let mut emit = |event: &Event| {
             if let Event::Subagent(value) = event { events.push(value.clone()); }
             Ok(())
@@ -606,6 +609,27 @@ mod tests {
         assert_eq!(reasoning[2]["summary"], json!(["early"]));
         assert_eq!(reasoning[2]["content"], json!(["early"]));
         assert!(reasoning.iter().all(|value| value["owners"] == json!(["outer"])));
+        let work: Vec<_> = events.iter().filter(|value| value["type"] == "work").collect();
+        assert_eq!(work.len(), 3);
+        assert_eq!(work[1]["work"]["aggregated_output"], "early");
+        assert_eq!(work[2]["work"]["aggregated_output"], "early");
+        assert!(work.iter().all(|value| value["owners"] == json!(["outer"])));
+        assert!(agents.commands.is_empty());
+        assert!(agents.pending.is_empty());
+        let mut emit = |event: &Event| {
+            if let Event::Subagent(value) = event { events.push(value.clone()); }
+            Ok(())
+        };
+        for (method, params) in [
+            ("item/started", json!({"threadId":"child","turnId":"new","item":{"id":"background","type":"commandExecution","command":"pwd","status":"inProgress"}})),
+            ("turn/completed", json!({"threadId":"child","turn":{"id":"new","status":"completed"}})),
+            ("item/commandExecution/outputDelta", json!({"threadId":"child","turnId":"new","itemId":"background","delta":"late"})),
+            ("item/completed", json!({"threadId":"child","turnId":"new","item":{"id":"background","type":"commandExecution","command":"pwd","status":"completed","exitCode":0}})),
+        ] {
+            agents.route(&mut server, method, &params, &mut emit).unwrap();
+        }
+        assert_eq!(events.last().unwrap()["work"]["aggregated_output"], "late");
+        assert!(agents.commands.is_empty());
         assert!(agents.pending.is_empty());
         server.finish_lookup_fixture();
     }
@@ -947,6 +971,10 @@ impl Subagents {
         let known = self.children.contains(thread);
         if known && (matches!(method, "item/agentMessage/delta"
             | "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta")
+            || ((method == "item/commandExecution/outputDelta"
+                || (matches!(method, "item/started" | "item/completed") && params["item"]["type"] == "commandExecution"))
+                && !self.commands.contains_key(&(thread.to_owned(), params["itemId"].as_str()
+                    .or_else(|| params["item"]["id"].as_str()).unwrap_or_default().to_owned())))
             || (method == "item/completed" && matches!(params["item"]["type"].as_str(), Some("agentMessage" | "reasoning"))))
             && !self.active_turns.contains_key(thread)
             && params["turnId"].as_str().is_some_and(|id| !id.is_empty())

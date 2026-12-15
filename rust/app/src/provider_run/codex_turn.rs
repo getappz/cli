@@ -5,6 +5,7 @@ use super::{
 use std::{collections::VecDeque, sync::Mutex};
 
 mod subagents;
+mod early_requests;
 
 const IDLE_LIMIT: usize = 8;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -342,11 +343,12 @@ fn run_on(
     let mut steering = None::<(u64, String)>;
     let mut next_steer = Instant::now();
     let mut requests = HashMap::<String, PendingRequest>::new();
+    let mut early_requests = early_requests::EarlyRequests::default();
     // The parent's completed turn, held while a subagent it started is still working.
     let mut finished = None::<Completed>;
     loop {
         let now = Instant::now();
-        if active() && subagents.idle() && let Some(completed) = finished.take() {
+        if active() && early_requests.is_empty() && subagents.idle() && let Some(completed) = finished.take() {
             return Ok(completed);
         }
         if !active() {
@@ -401,14 +403,20 @@ fn run_on(
                 requests.remove(&id);
             }
         }
-        let mut frame = match server.receive() {
+        let replay = early_requests.take(now, |frame| {
+            cancel_deadline.is_some() || (turn_id.is_some() && subagents.approval_owner(
+                &frame["params"], matches!(frame["method"].as_str(), Some("execCommandApproval" | "applyPatchApproval"))
+            ).is_some())
+        });
+        let replayed = replay.is_some();
+        let mut frame = match replay.map(|frame| Ok(Some(frame))).unwrap_or_else(|| server.receive()) {
             Ok(Some(frame)) => frame,
             Ok(None) => continue,
             Err(_) if cancel_deadline.is_some() => return Err("Provider turn canceled".into()),
             Err(error) => return finished.take().ok_or(error),
         };
         if subagents.response(server, &frame, &mut emit)? {
-            if subagents.idle() && let Some(completed) = finished.take() {
+            if early_requests.is_empty() && subagents.idle() && let Some(completed) = finished.take() {
                 return Ok(completed);
             }
             continue;
@@ -483,6 +491,14 @@ fn run_on(
                 continue;
             }
             let child_owner = subagents.approval_owner(params, request.is_some_and(|(_, protocol)| protocol == "legacy"));
+            // A child's turn can precede its spawn metadata. Wait for ancestry before
+            // projecting its request; the buffered native thread alone is not an owner.
+            if request.is_some() && child_owner.is_none() && !replayed && cancel_deadline.is_none()
+                && subagents.awaiting_registration(params, request.is_some_and(|(_, protocol)| protocol == "legacy"))
+            {
+                early_requests.insert(frame, now);
+                continue;
+            }
             if let Some((kind, protocol)) = request
                 && turn_id.is_some() && cancel_deadline.is_none()
                 && (child_owner.is_some() || if protocol == "legacy" {
@@ -553,7 +569,7 @@ fn run_on(
         if params["threadId"] != session {
             if cancel_deadline.is_none() {
                 subagents.route(server, method, params, &mut emit)?;
-                if subagents.idle() && let Some(completed) = finished.take() {
+                if early_requests.is_empty() && subagents.idle() && let Some(completed) = finished.take() {
                     return Ok(completed);
                 }
             }
@@ -618,7 +634,7 @@ fn run_on(
                 prompt_cache_expires_at: None,
             };
             let completed = finished.take().unwrap_or(completed);
-            if subagents.idle() {
+            if early_requests.is_empty() && subagents.idle() {
                 return Ok(completed);
             }
             finished = Some(completed);
@@ -645,7 +661,7 @@ fn run_on(
                 if matches!(item["type"].as_str(), Some("subAgentActivity" | "collabAgentToolCall")) =>
             {
                 subagents.item(server, method == "item/completed", item, &mut emit)?;
-                if subagents.idle() && let Some(completed) = finished.take() {
+                if early_requests.is_empty() && subagents.idle() && let Some(completed) = finished.take() {
                     return Ok(completed);
                 }
             }

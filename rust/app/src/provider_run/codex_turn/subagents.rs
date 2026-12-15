@@ -25,6 +25,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preregistration_approval_waits_only_for_an_observed_native_turn() {
+        let mut agents = Subagents::default();
+        let params = json!({"threadId":"child","turnId":"turn"});
+        assert!(!agents.awaiting_registration(&params, false));
+        agents.notification("turn/started", &json!({"threadId":"child","turn":{"id":"turn"}}), &mut |_| Ok(())).unwrap();
+        assert!(agents.awaiting_registration(&params, false));
+        assert!(!agents.awaiting_registration(&json!({"threadId":"child","turnId":"stale"}), false));
+        assert!(!agents.awaiting_registration(&json!({"threadId":"other","turnId":"turn"}), false));
+        assert!(agents.awaiting_registration(&json!({"conversationId":"child"}), true));
+        let frame = json!({"id":71,"method":"item/fileChange/requestApproval","params":params});
+        let now = Instant::now();
+        let mut requests = super::super::early_requests::EarlyRequests::default();
+        requests.insert(frame.clone(), now);
+        assert!(requests.take(now, |frame| agents.approval_owner(&frame["params"], false).is_some()).is_none());
+        agents.children.insert("child".into());
+        agents.active_turns.insert("child".into(), "turn".into());
+        assert_eq!(requests.take(now, |frame| agents.approval_owner(&frame["params"], false).is_some()), Some(frame));
+        assert!(!agents.awaiting_registration(&params, false));
+        agents.next_turn();
+        assert!(!agents.awaiting_registration(&params, false));
+    }
+
+    #[test]
     fn approvals_require_the_active_child_turn_and_use_the_outermost_owner() {
         let mut agents = Subagents::default();
         agents.children.extend(["child".into(), "nested".into()]);
@@ -422,6 +445,14 @@ fn owners(parents: &HashMap<String, String>, thread: &str) -> Vec<String> {
 }
 
 impl Subagents {
+    pub(super) fn awaiting_registration(&self, params: &Value, legacy: bool) -> bool {
+        let Some(thread) = params[if legacy { "conversationId" } else { "threadId" }].as_str() else { return false };
+        !self.children.contains(thread) && self.pending.get(thread).is_some_and(|frames| {
+            frames.iter().any(|(method, started)| method == "turn/started" && started["turn"]["id"].as_str().is_some_and(|id| !id.is_empty())
+                && (legacy || started["turn"]["id"] == params["turnId"]))
+        })
+    }
+
     pub(super) fn approval_owner(&self, params: &Value, legacy: bool) -> Option<String> {
         let thread = params[if legacy { "conversationId" } else { "threadId" }].as_str()?;
         if !self.children.contains(thread) || !self.active_turns.contains_key(thread) {

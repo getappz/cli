@@ -179,6 +179,9 @@ fn fetch_if_stale(common: &Path, cwd: &Path, demand: Option<&Weak<()>>) -> Optio
         .fetching
         .clone();
     let mut remotes = fetching.lock().unwrap_or_else(|error| error.into_inner());
+    if demand.is_some_and(|demand| demand.strong_count() == 0) {
+        return None;
+    }
     let before = match remotes.get(&remote) {
         Some(last) if last.until > Instant::now() => return Some(last.failures),
         last => last.map_or(0, |last| last.failures),
@@ -382,6 +385,51 @@ fn wait_for_fetch_with_demand(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn released_fetch_demand_does_not_reuse_a_cached_result() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path();
+        git(cwd, &["init", "-q", "-b", "main"]);
+        git(
+            cwd,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-qm",
+                "first",
+                "--allow-empty",
+            ],
+        );
+        git(cwd, &["remote", "add", "origin", "unused.invalid"]);
+        git(cwd, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(cwd, &["branch", "--set-upstream-to=origin/main"]);
+        let held = retain(cwd);
+        let demand = Arc::downgrade(&held);
+        repositories()
+            .get_mut(cwd)
+            .unwrap()
+            .fetching
+            .lock()
+            .unwrap()
+            .insert(
+                "origin".into(),
+                Fetched {
+                    until: Instant::now() + FRESH,
+                    failures: 3,
+                },
+            );
+        assert_eq!(fetch_if_stale(cwd, cwd, Some(&demand)), Some(3));
+        drop(held);
+        let restarted = retain(cwd);
+        assert_eq!(fetch_if_stale(cwd, cwd, Some(&demand)), None);
+        assert_eq!(fetch_if_stale(cwd, cwd, None), Some(3));
+        drop(restarted);
+        repositories().remove(cwd);
+    }
 
     #[test]
     fn final_fetch_demand_cancels_without_backoff_and_reaps_the_child() {

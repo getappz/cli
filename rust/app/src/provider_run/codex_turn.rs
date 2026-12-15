@@ -38,6 +38,7 @@ struct Idle {
     thread_id: String,
     ordinal: i64,
     unsubscribe: u64,
+    ready_frames: VecDeque<Value>,
     // shortcut: child identity survives warm reuse only; persist it when supporting cold-session carryover.
     subagents: subagents::Subagents,
     since: Instant,
@@ -51,7 +52,7 @@ impl Idle {
         let mut acknowledged = false;
         let mut closed = false;
         while Instant::now() < deadline && active() && self.server.running() {
-            match self.server.receive() {
+            match self.ready_frames.pop_front().map(|frame| Ok(Some(frame))).unwrap_or_else(|| self.server.receive()) {
                 Ok(Some(frame)) => {
                     if self.subagents.idle_notification(&frame).is_err() {
                         return false;
@@ -86,6 +87,25 @@ pub(crate) struct Pool {
 }
 
 impl Pool {
+    pub(crate) fn poll_metadata(
+        &self,
+        mut emit: impl FnMut(&str, i64, &Event) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut idle = self.idle.lock().unwrap();
+        for entry in idle.iter_mut() {
+            // Bound each pass so a noisy process cannot monopolize the dispatcher.
+            for _ in 0..256 {
+                let Ok(Some(frame)) = entry.server.try_receive() else { break };
+                if frame["id"] == entry.unsubscribe || frame["method"] == "thread/closed" {
+                    entry.ready_frames.push_back(frame);
+                    continue;
+                }
+                entry.subagents.idle_notification(&frame)?;
+            }
+            entry.subagents.replay_idle_metadata(&mut |event| emit(&entry.thread_id, entry.ordinal, event))?;
+        }
+        Ok(())
+    }
     pub(crate) fn prune(&self) {
         // Drop expired processes outside the lock so checkout never waits on process teardown.
         let expired: Vec<_> = {
@@ -145,7 +165,7 @@ impl Pool {
             let evicted = if idle.len() >= IDLE_LIMIT { idle.pop_front() } else { None };
             idle.push_back(Idle {
                 key, server, session, thread_id: thread_id.into(), ordinal, unsubscribe, subagents,
-                since: Instant::now(), _runtime_lease: runtime_lease,
+                ready_frames: VecDeque::new(), since: Instant::now(), _runtime_lease: runtime_lease,
             });
             evicted
         };

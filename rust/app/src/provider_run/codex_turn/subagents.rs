@@ -37,6 +37,34 @@ mod tests {
     }
 
     #[test]
+    fn pooled_metadata_publishes_without_starting_another_turn() {
+        use super::super::{Key, Pool};
+        let (dir, server) = lookup_server();
+        let mut agents = Subagents::default();
+        agents.children.insert("child".into());
+        let pool = Pool::default();
+        let key = Key {
+            instance: "codex".into(), preview_thread_id: None, cwd: dir.path().into(),
+            executable: std::env::current_exe().unwrap(), environment: Vec::new(), launch_args: Vec::new(),
+        };
+        pool.put(key.clone(), server, "parent".into(), "app-thread", 7, agents);
+        // Drain through the fixture's unsubscribe acknowledgement, without starting a turn.
+        let mut idle = pool.take(&key).unwrap();
+        assert!(idle.ready(&mut || true));
+        pool.idle.lock().unwrap().push_back(idle);
+        assert!(pool.poll_metadata(|_, _, _| Err("writer unavailable".into())).is_err());
+        let mut events = Vec::new();
+        pool.poll_metadata(|thread, ordinal, event| {
+            assert_eq!((thread, ordinal), ("app-thread", 7));
+            if let Event::Subagent(value) = event { events.push(value.clone()); }
+            Ok(())
+        }).unwrap();
+        assert_eq!(events, vec![json!({"type":"model","thread":"child","model":"while-pooled"})]);
+        pool.poll_metadata(|_, _, _| panic!("metadata published twice")).unwrap();
+        pool.take(&key).unwrap().server.finish_lookup_fixture();
+    }
+
+    #[test]
     fn warm_resume_retains_child_metadata_before_its_reply() {
         let mut agents = Subagents::default();
         agents.children.insert("child".into());
@@ -567,7 +595,7 @@ impl Subagents {
         &mut self,
         emit: &mut dyn FnMut(&Event) -> Result<(), String>,
     ) -> Result<(), String> {
-        for thread in std::mem::take(&mut self.idle_metadata) {
+        for thread in self.idle_metadata.clone() {
             if let Some(selection) = self.selections.get(&thread) {
                 let mut selection = selection.clone();
                 let path = owners(&self.parents, &thread);
@@ -576,6 +604,7 @@ impl Subagents {
                 }
                 event(selection, emit)?;
             }
+            self.idle_metadata.remove(&thread);
         }
         Ok(())
     }

@@ -453,6 +453,18 @@ impl AppServer {
         writeln!(self.input).and_then(|_| self.input.flush()).map_err(|error| error.to_string())
     }
 
+    pub(super) fn try_receive(&self) -> Result<Option<Value>, String> {
+        match self.receiver.try_recv() {
+            Ok(line) => {
+                let line = line?;
+                if line.iter().all(u8::is_ascii_whitespace) { return Ok(None); }
+                serde_json::from_slice(&line).map(Some).map_err(|_| CODEX_JSON_ERROR.into())
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("Codex app server exited".into()),
+        }
+    }
+
     pub(super) fn receive(&self) -> Result<Option<Value>, String> {
         match self.receiver.recv_timeout(Duration::from_millis(100)) {
             Ok(line) => {

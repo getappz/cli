@@ -5,6 +5,17 @@ fn main() {
     for line in io::stdin().lock().lines() {
         let frame: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
         let finish = frame["method"] == "fixture/finish";
+        if frame["method"] == "thread/unsubscribe" {
+            for notification in [
+                serde_json::json!({"method":"model/rerouted","params":{"threadId":"child","toModel":"while-pooled"}}),
+                serde_json::json!({"id":frame["id"],"result":{"status":"unsubscribed"}}),
+                serde_json::json!({"method":"thread/closed","params":{"threadId":frame["params"]["threadId"]}}),
+            ] {
+                writeln!(output, "{notification}").unwrap();
+            }
+            output.flush().unwrap();
+            continue;
+        }
         if frame["method"] == "thread/resume" {
             for notification in [
                 serde_json::json!({"method":"model/rerouted","params":{"threadId":"child","toModel":"during-resume"}}),

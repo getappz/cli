@@ -365,7 +365,14 @@ pub(super) fn poll(db: &Connection, rid: &str, id: &str) -> Result<Option<Value>
         .query_row(
             "SELECT q.payload_json FROM orchestration_v2_projection_runtime_requests q
          JOIN orchestration_v2_projection_nodes n USING(node_id)
-         WHERE q.runtime_request_id=?1 AND n.run_id=?2 AND q.status='resolved'",
+         JOIN orchestration_v2_projection_runs owner ON owner.run_id=n.run_id
+         JOIN orchestration_v2_projection_runs worker ON worker.run_id=?2
+         WHERE q.runtime_request_id=?1 AND q.status='resolved'
+           AND (n.run_id=?2 OR (owner.thread_id=worker.thread_id
+             AND owner.provider_thread_id=worker.provider_thread_id
+             AND json_extract(n.payload_json,'$.parentNodeId') IN
+               (SELECT subagent_id FROM orchestration_v2_projection_subagents
+                WHERE run_id=n.run_id AND origin='provider_native' AND driver='codex')))",
             params![id, rid],
             |row| row.get(0),
         )

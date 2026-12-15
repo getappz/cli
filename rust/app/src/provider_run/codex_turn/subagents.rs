@@ -37,7 +37,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "#439: continuing children need original-run ownership across root reset"]
     fn continuing_child_keeps_approval_ownership_across_root_reset() {
         let mut agents = Subagents::default();
         agents.children.insert("child".into());
@@ -163,7 +162,8 @@ mod tests {
         assert_eq!(nested.len(), 1);
         assert_eq!(nested[0]["owners"], json!(["outer"]));
         assert_eq!(nested[0]["model"], "nested");
-        assert!(agents.idle());
+        assert!(!agents.idle());
+        assert_eq!(agents.approval_owner(&json!({"threadId":"child","turnId":"new"}), false).as_deref(), Some("outer"));
     }
 
     #[test]
@@ -788,8 +788,8 @@ impl Subagents {
 
     pub(super) fn next_turn(&mut self) {
         self.commands.clear();
-        self.working.clear();
-        self.active_turns.clear();
+        self.active_turns.retain(|thread, _| self.children.contains(thread) && self.working.contains(thread));
+        self.working.retain(|thread| self.active_turns.contains_key(thread));
         self.lookups.clear();
         self.pending.clear();
     }

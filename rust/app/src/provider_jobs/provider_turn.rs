@@ -106,6 +106,27 @@ pub(super) fn request(
     tx: &Transaction, tid: &str, rid: &str, native: &Native, request: &str,
     kind: &str, params: &Value, at: &str,
 ) -> Result<()> {
+    let owner: Option<(String, String)> = match params["approvalOwnerThreadId"].as_str() {
+        Some(child) => Some(tx.query_row(
+            "SELECT s.run_id,json_extract(n.payload_json,'$.providerTurnId')
+             FROM orchestration_v2_projection_subagents s
+             JOIN orchestration_v2_projection_provider_threads p USING(provider_thread_id)
+             JOIN orchestration_v2_projection_nodes n ON n.node_id=s.subagent_id
+             JOIN orchestration_v2_projection_runs r ON r.run_id=s.run_id
+             WHERE s.thread_id=?1 AND s.origin='provider_native' AND s.driver=?2
+               AND r.provider_thread_id=?3
+               AND json_extract(p.payload_json,'$.nativeThreadRef.nativeId')=?4",
+            params![tid, native.driver, native.thread, child],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?),
+        None => None,
+    };
+    let rid = owner.as_ref().map_or(rid, |(run, _)| run.as_str());
+    let native = &Native {
+        thread: native.thread.clone(),
+        turn: owner.as_ref().map_or_else(|| native.turn.clone(), |(_, turn)| turn.clone()),
+        driver: native.driver,
+    };
     let node_id = format!("node:runtime-request:{request}");
     let item_id = format!("item:runtime-request:{request}");
     let item_type = if kind == "user_input" { "user_input_request" } else { "approval_request" };

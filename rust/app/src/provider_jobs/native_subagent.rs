@@ -621,13 +621,11 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "N1: adapter must carry original run/native context through request persistence and response routing"]
     fn continuing_child_approval_cannot_use_the_new_root_run() {
         continuing_child_approval(false);
     }
 
     #[test]
-    #[ignore = "N1: response routing must retain the original owner while a new root worker is active"]
     fn continuing_child_response_reaches_the_new_root_worker() {
         continuing_child_approval(true);
     }
@@ -694,7 +692,7 @@ mod tests {
         let current =
             provider_turn::start(&tx, "current", Provider::Codex, "codex", "parent", &at).unwrap();
         if response_only {
-            // Bypass the known persistence gap to expose the independent response-routing gap.
+            // A response stored under the original run must reach the reused session's worker.
             provider_turn::request(
                 &tx,
                 "thread",
@@ -716,9 +714,13 @@ mod tests {
                 Some(answer),
                 "the current worker must receive the continuing child's original-run response"
             );
+            tx.execute("UPDATE orchestration_v2_projection_runs SET provider_thread_id='other-session' WHERE run_id='current'", []).unwrap();
+            assert!(interactive::poll(&tx, "current", "continuing").unwrap().is_none());
+            tx.execute("UPDATE orchestration_v2_projection_runs SET provider_thread_id=?1,thread_id='other-thread' WHERE run_id='current'", [&original.thread]).unwrap();
+            assert!(interactive::poll(&tx, "current", "continuing").unwrap().is_none());
             return;
         }
-        // The adapter currently supplies only the child ID; the worker supplies its current run.
+        // Resolve the adapter's child ID within the worker's app thread and native session.
         let result = provider_turn::request(
             &tx,
             "thread",
@@ -738,6 +740,11 @@ mod tests {
             [], |row| row.get(0),
         ).unwrap();
         assert_eq!(run, "original");
+        let turn: String = tx.query_row(
+            "SELECT provider_turn_id FROM orchestration_v2_projection_runtime_requests WHERE runtime_request_id='continuing'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(turn, original.turn);
     }
 
     #[test]

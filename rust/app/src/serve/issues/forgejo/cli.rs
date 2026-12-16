@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -328,26 +328,33 @@ struct Ran {
 }
 
 fn gt_logins(cwd: &Path) -> Result<Vec<Login>, Failure> {
-    let status = run(
+    gt_logins_with_cancel(cwd, &|| false)
+}
+
+fn gt_logins_with_cancel(cwd: &Path, cancelled: &dyn Fn() -> bool) -> Result<Vec<Login>, Failure> {
+    let status = run_with_cancel(
         "gt",
         cwd,
         &["auth", "status", "--json", "host,user,active"],
         None,
+        cancelled,
     )?;
     if status.code != Some(0) {
         // With --json gt exits 0 even signed out. One that also rejects `version` is another
         // program of that name, such as Graphite's CLI.
-        return Err(if run("gt", cwd, &["version"], None)?.code == Some(0) {
-            failure(
-                "failed",
-                "`gt auth status` failed. Run it on the T3 Code server to see what gt reports.",
-            )
-        } else {
-            failure(
-                "missing-tool",
-                "The `gt` on this server's PATH is not the Gitea CLI. Install Forgejo CLI (`fj` 0.6 or later) or Gitea CLI (`gt` 2.0 or later) and retry.",
-            )
-        });
+        return Err(
+            if run_with_cancel("gt", cwd, &["version"], None, cancelled)?.code == Some(0) {
+                failure(
+                    "failed",
+                    "`gt auth status` failed. Run it on the T3 Code server to see what gt reports.",
+                )
+            } else {
+                failure(
+                    "missing-tool",
+                    "The `gt` on this server's PATH is not the Gitea CLI. Install Forgejo CLI (`fj` 0.6 or later) or Gitea CLI (`gt` 2.0 or later) and retry.",
+                )
+            },
+        );
     }
     Ok(parse_gt_logins(&status.stdout))
 }
@@ -443,10 +450,21 @@ pub(crate) fn server_of(cwd: &Path, remote_url: &str) -> Result<Option<String>, 
 
 /// `fj whoami` renews an expired OAuth token, so it runs before the stored one is used; the
 /// check is remembered briefly, one at a time.
-fn authenticate(login: &Login) -> Result<String, Failure> {
+fn authenticate(login: &Login, cancelled: &dyn Fn() -> bool) -> Result<String, Failure> {
     static CHECKED: LazyLock<Mutex<HashMap<String, (String, Instant)>>> =
         LazyLock::new(Mutex::default);
-    let mut checked = CHECKED.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut checked = loop {
+        if cancelled() {
+            return Err(failure("failed", "git command canceled"));
+        }
+        match CHECKED.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::Poisoned(error)) => break error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+        }
+    };
     let token = read_keys()?.remove(&login.name);
     if let (Some(token), Some((seen, at))) = (&token, checked.get(&login.url))
         && seen == token
@@ -456,7 +474,13 @@ fn authenticate(login: &Login) -> Result<String, Failure> {
     }
     // fj reads the cwd repository even with --host and fails on an unborn branch.
     let home = std::env::home_dir().unwrap_or_else(std::env::temp_dir);
-    let ran = run("fj", &home, &["--host", &login.url, "whoami"], None)?;
+    let ran = run_with_cancel(
+        "fj",
+        &home,
+        &["--host", &login.url, "whoami"],
+        None,
+        cancelled,
+    )?;
     if ran.code != Some(0) {
         return Err(failure("failed", "Forgejo CLI command failed."));
     }
@@ -479,13 +503,15 @@ struct Server {
     repository: String,
 }
 
-fn resolve(cwd: &Path, host: &str, scope: &str, host_only: bool) -> Result<Server, Failure> {
-    let listing = Command::new("git")
-        .args(["remote", "-v"])
-        .current_dir(cwd)
-        .output()
-        .map_err(|_| failure("failed", "Could not resolve the Forgejo repository remote."))?;
-    let remote_url = remote_of(&String::from_utf8_lossy(&listing.stdout), host);
+fn resolve(
+    cwd: &Path,
+    host: &str,
+    scope: &str,
+    host_only: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Server, Failure> {
+    let listing = run_with_cancel("git", cwd, &["remote", "-v"], None, cancelled)?;
+    let remote_url = remote_of(&listing.stdout, host);
     let mut remote = remote_url
         .as_deref()
         .and_then(parse_remote)
@@ -499,8 +525,16 @@ fn resolve(cwd: &Path, host: &str, scope: &str, host_only: bool) -> Result<Serve
     let keys = read_keys();
     let fj = match keys {
         Ok(keys) => fj_logins(&keys, remote_url.as_deref()),
-        Err(_) if fj_absent(cwd) => Vec::new(),
-        Err(unreadable) => return Err(unreadable),
+        Err(_) if matches!(run_with_cancel("fj", cwd, &["version"], None, cancelled), Err(gone) if gone.reason == "missing-tool") => {
+            Vec::new()
+        }
+        Err(unreadable) => {
+            return Err(if cancelled() {
+                failure("failed", "git command canceled")
+            } else {
+                unreadable
+            });
+        }
     };
     let mut login = match_login(&fj, &remote, host_only);
     if login.is_none()
@@ -508,7 +542,7 @@ fn resolve(cwd: &Path, host: &str, scope: &str, host_only: bool) -> Result<Serve
             .iter()
             .any(|one| match_login(std::slice::from_ref(one), &remote, host_only).is_some())
     {
-        match run("fj", cwd, &["version"], None) {
+        match run_with_cancel("fj", cwd, &["version"], None, cancelled) {
             Ok(_) => {
                 return Err(failure(
                     "unauthenticated",
@@ -521,14 +555,14 @@ fn resolve(cwd: &Path, host: &str, scope: &str, host_only: bool) -> Result<Serve
     }
     let mut token = None;
     if let Some(found) = &login {
-        match authenticate(found) {
+        match authenticate(found, cancelled) {
             Ok(found) => token = Some(found),
             Err(error) if error.reason == "missing-tool" => login = None,
             Err(error) => return Err(error),
         }
     }
     if login.is_none() {
-        login = match_login(&gt_logins(cwd)?, &remote, host_only);
+        login = match_login(&gt_logins_with_cancel(cwd, cancelled)?, &remote, host_only);
     }
     let login = login.ok_or_else(|| failure("unauthenticated", NO_LOGIN))?;
     let base = login.url.trim_end_matches('/').to_owned();
@@ -673,6 +707,15 @@ fn request_fj(
                 "Forgejo returned an oversized or invalid response.",
             )
         })?;
+    fj_answer(status, text, link, total)
+}
+
+fn fj_answer(
+    status: u16,
+    text: String,
+    link: Option<String>,
+    total: Option<String>,
+) -> Result<Value, Failure> {
     if !(200..300).contains(&status) {
         let detail = match (status, text.is_empty()) {
             (404, _) => "Forgejo repository or pull request was not found.".to_owned(),
@@ -684,6 +727,113 @@ fn request_fj(
         return Err(refusal(status, detail));
     }
     Ok(answer(text, link.as_deref(), total.as_deref()))
+}
+
+fn read_fj(
+    base: &str,
+    token: &str,
+    path: &str,
+    body: Option<&str>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Value, Failure> {
+    let invalid = || failure("failed", "Invalid Forgejo API path.");
+    let api = Url::parse(&format!("{base}/api/v1/")).map_err(|_| invalid())?;
+    let mut url = api_url(&api, path, &api).ok_or_else(invalid)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| failure("failed", "Forgejo API request failed."))?;
+    let result = runtime.block_on(async {
+        let read = async {
+            let client = reqwest::Client::builder()
+                .tls_backend_preconfigured(
+                    rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+                        rustls::crypto::ring::default_provider(),
+                    ))
+                    .with_safe_default_protocol_versions()
+                    .map_err(|_| invalid())?
+                    .with_root_certificates(rustls::RootCertStore::from_iter(
+                        webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+                    ))
+                    .with_no_client_auth(),
+                )
+                .timeout(TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|_| failure("failed", "Forgejo API request failed."))?;
+            for hop in 0..=5 {
+                let mut request = client
+                    .get(url.clone())
+                    .header("Authorization", format!("token {token}"));
+                if let Some(body) = body {
+                    request = request
+                        .header("Content-Type", "application/json")
+                        .body(body.to_owned());
+                }
+                let mut response = request
+                    .send()
+                    .await
+                    .map_err(|_| failure("failed", "Forgejo API request failed."))?;
+                let status = response.status().as_u16();
+                if hop < 5 && matches!(status, 301 | 302 | 307 | 308) {
+                    if let Some(next) = response
+                        .headers()
+                        .get("location")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| api_url(&api, v, &url))
+                    {
+                        url = next;
+                        continue;
+                    }
+                }
+                let header = |name: &str| {
+                    response
+                        .headers()
+                        .get(name)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned)
+                };
+                let link = header("link");
+                let total = header("x-total-count");
+                let oversized = || {
+                    failure(
+                        "failed",
+                        "Forgejo returned an oversized or invalid response.",
+                    )
+                };
+                if response.content_length().is_some_and(|n| n > BODY_LIMIT) {
+                    return Err(oversized());
+                }
+                let mut bytes = Vec::new();
+                while let Some(chunk) = response.chunk().await.map_err(|_| oversized())? {
+                    if chunk.len() > BODY_LIMIT as usize - bytes.len() {
+                        return Err(oversized());
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                return fj_answer(
+                    status,
+                    String::from_utf8(bytes).map_err(|_| oversized())?,
+                    link,
+                    total,
+                );
+            }
+            unreachable!()
+        };
+        tokio::pin!(read);
+        loop {
+            if cancelled() {
+                return Err(failure("failed", "git command canceled"));
+            }
+            tokio::select! {
+                result = &mut read => return result,
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+        }
+    });
+    // shortcut: OS DNS work can outlive cancellation; use async DNS if resolver teardown must be awaited.
+    runtime.shutdown_timeout(Duration::from_millis(100));
+    result
 }
 
 /// What `gt api --include` printed: the response head on stderr, the body on stdout.
@@ -750,10 +900,22 @@ pub(super) fn send_with_cancel(
 ) -> Result<Value, Failure> {
     let method = options["method"].as_str().unwrap_or("GET");
     let body = (!options["body"].is_null()).then(|| options["body"].to_string());
-    let server = resolve(cwd, host, scope, path == "user" && method == "GET")?;
+    let never = || false;
+    let cancelled = if method == "GET" { cancelled } else { &never };
+    let server = resolve(
+        cwd,
+        host,
+        scope,
+        path == "user" && method == "GET",
+        cancelled,
+    )?;
     let path = rerouted(path, scope, &server.repository);
     if let Some(token) = &server.token {
-        return request_fj(&server.base, token, &path, method, body.as_deref());
+        return if method == "GET" {
+            read_fj(&server.base, token, &path, body.as_deref(), cancelled)
+        } else {
+            request_fj(&server.base, token, &path, method, body.as_deref())
+        };
     }
     let url = format!("{}/api/v1/{path}", server.base);
     let mut args = vec!["api", "--include", "--host", &server.base];
@@ -765,13 +927,12 @@ pub(super) fn send_with_cancel(
         args.extend(["--input", "-"]);
     }
     args.push(&url);
-    let never = || false;
     gt_answer(&run_with_cancel(
         "gt",
         cwd,
         &args,
         body.as_deref(),
-        if method == "GET" { cancelled } else { &never },
+        cancelled,
     )?)
 }
 

@@ -113,7 +113,7 @@ fn fj_follows_a_redirect_only_below_the_api_base() {
     let ok =
         "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Total-Count: 2\r\nConnection: close\r\n\r\n[]";
     let (base, served) = server(vec![moved("/api/v1/repos/a/c"), ok.into()]);
-    let answer = request_fj(&base, "t", "repos/a/b", "GET", None).unwrap();
+    let answer = read_fj(&base, "t", "repos/a/b", None, &|| false).unwrap();
     assert_eq!(answer["total"], 2);
     assert_eq!(
         served.join().unwrap(),
@@ -124,8 +124,31 @@ fn fj_follows_a_redirect_only_below_the_api_base() {
     );
 
     let (base, served) = server(vec![moved("http://elsewhere.test/api/v1/repos/a/b")]);
-    let refused = request_fj(&base, "t", "repos/a/b", "GET", None).unwrap_err();
+    let refused = read_fj(&base, "t", "repos/a/b", None, &|| false).unwrap_err();
     assert_eq!(refused.reason, "failed");
+    served.join().unwrap();
+
+    let (base, served) = server(vec![format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        BODY_LIMIT + 1
+    )]);
+    assert_eq!(
+        read_fj(&base, "t", "repos/a/b", None, &|| false)
+            .unwrap_err()
+            .detail,
+        "Forgejo returned an oversized or invalid response."
+    );
+    served.join().unwrap();
+
+    let (base, served) = server(vec![
+        "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+    ]);
+    assert_eq!(
+        read_fj(&base, "t", "repos/a/b", None, &|| false)
+            .unwrap_err()
+            .reason,
+        "rate-limited"
+    );
     served.join().unwrap();
 }
 

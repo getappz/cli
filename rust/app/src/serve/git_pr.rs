@@ -1191,7 +1191,17 @@ mod tests {
             )
             .unwrap();
         }
-        for mode in ["fj", "gt", "gt-survivor", "gt-cancel", "gt-mutation"] {
+        for mode in [
+            "fj",
+            "gt",
+            "gt-survivor",
+            "gt-cancel",
+            "gt-mutation",
+            "fj-auth-cancel",
+            "gt-auth-cancel",
+            "fj-http-cancel",
+            "fj-http-survivor",
+        ] {
             let home = tempfile::tempdir().unwrap();
             std::fs::write(
                 dir.path().join("fixture-target"),
@@ -1236,10 +1246,14 @@ mod tests {
         let Ok(mode) = std::env::var("T3_A2_FORGEJO_FIXTURE") else {
             return;
         };
-        let cancel_final = mode == "gt-cancel";
+        let cancel_final = mode.ends_with("-cancel");
+        let credential = mode.contains("-auth-");
+        let http_held = mode.starts_with("fj-http-");
         let mutation = mode == "gt-mutation";
-        let held = mode.starts_with("gt-") && !mutation;
-        let mode = if held || mutation {
+        let held = credential || (mode.starts_with("gt-") && !mutation);
+        let mode = if mode.starts_with("fj-") {
+            "fj"
+        } else if held || mutation {
             "gt"
         } else {
             mode.as_str()
@@ -1266,6 +1280,9 @@ mod tests {
             super::super::forge_probe::provider_info(&folder, &remote).unwrap()["kind"],
             "forgejo"
         );
+        if credential {
+            std::fs::write(folder.join("hold-auth"), b"expected").unwrap();
+        }
         if mutation {
             std::fs::write(folder.join("mutation"), b"expected").unwrap();
             let api = super::super::issues::forgejo::api_with_cancel(
@@ -1363,7 +1380,7 @@ mod tests {
                 matches!(closed, Ok(0))
                     || closed
                         .is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionReset),
-                "gt child retained its socket"
+                "Forgejo child retained its socket"
             );
             let entry = CACHE.lock().unwrap().entries.remove(&key).unwrap();
             assert_eq!(result.unwrap(), cancel_final);
@@ -1416,6 +1433,49 @@ mod tests {
                     .to_ascii_lowercase()
                     .contains("authorization: token offline-fixture\r\n")
             );
+            if http_held {
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[",
+                    )
+                    .unwrap();
+                drop(first);
+                assert!(CACHE.lock().unwrap().entries[&key].loading.is_some());
+                assert!(matches!(
+                    done_rx.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                ));
+                let result = if cancel_final {
+                    drop(survivor);
+                    let result = done_rx.recv_timeout(Duration::from_secs(5));
+                    if result.is_err() {
+                        let _ = socket.write_all(b"]");
+                    }
+                    result
+                } else {
+                    socket.write_all(b"]").unwrap();
+                    let result = done_rx.recv_timeout(Duration::from_secs(5));
+                    drop(survivor);
+                    result
+                };
+                worker.join().unwrap();
+                let mut eof = [0];
+                let closed = socket.read(&mut eof);
+                assert!(
+                    matches!(closed, Ok(0))
+                        || closed.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset)
+                );
+                let entry = CACHE.lock().unwrap().entries.remove(&key).unwrap();
+                assert_eq!(result.unwrap(), cancel_final);
+                assert!(entry.loading.is_none());
+                assert_eq!(entry.failures, if cancel_final { 2 } else { 0 });
+                if cancel_final {
+                    assert_eq!(entry.expires, previous_expires);
+                    assert_eq!(entry.found.pr, json!({"number":37}));
+                    assert_eq!(entry.found.head_sha.as_deref(), Some("remembered"));
+                }
+                return;
+            }
             socket
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]")
                 .unwrap();

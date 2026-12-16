@@ -14,6 +14,22 @@ fn main() {
     if stage.starts_with("forgejo-") {
         let base = std::fs::read_to_string(folder.join("forgejo-base")).unwrap();
         let remote = format!("{base}/fixture/repository.git");
+        let hold_auth = folder.join("hold-auth").exists()
+            && (args == ["--host", &base, "whoami"]
+                || args == ["auth", "status", "--json", "host,user,active"]);
+        if hold_auth {
+            let mut socket = std::net::TcpStream::connect(
+                std::fs::read_to_string(folder.join("child-address")).unwrap(),
+            )
+            .unwrap();
+            socket.write_all(b"started").unwrap();
+            let mut release = [0];
+            socket.read_exact(&mut release).unwrap();
+            assert_eq!(&release, b"p");
+            socket.write_all(b"alive").unwrap();
+            socket.read_exact(&mut release).unwrap();
+            std::process::exit(1);
+        }
         if args == ["remote", "-v"] {
             println!("origin {remote} (fetch)");
         } else if args == ["remote", "get-url", "origin"] {

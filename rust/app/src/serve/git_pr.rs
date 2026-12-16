@@ -5,7 +5,7 @@ mod forges;
 mod hosted;
 
 use super::git_vcs::{git_cmd, remote_url};
-use super::pull_requests::{github_graphql, github_rest, github_token_with_cancel};
+use super::pull_requests::{github_graphql, github_read, github_token_with_cancel};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use std::{
@@ -1134,13 +1134,20 @@ fn find_github(
                 .append_pair("per_page", &PAGE.to_string())
                 .finish();
             let path = format!("/repos/{owner}/{name}/pulls?{query}");
-            let body = github_rest("GET", host, &token, &path, None).map_err(detail)?;
+            let body = github_read(host, &token, Some(&path), None, cancelled).map_err(detail)?;
             let entries = body.as_array().ok_or("GitHub returned an invalid list.")?;
             return Ok(entries.iter().map(from_rest).collect());
         }
         let states = open.then(|| vec!["OPEN"]);
         let variables = json!({"owner":owner,"name":name,"head":head.branch,"states":states});
-        let data = github_graphql(host, &token, QUERY, variables).map_err(detail)?;
+        let data = github_read(
+            host,
+            &token,
+            None,
+            Some(json!({"query": QUERY, "variables": variables})),
+            cancelled,
+        )
+        .map_err(detail)?;
         let nodes = data["repository"]["pullRequests"]["nodes"].as_array();
         Ok(nodes.ok_or("The repository could not be read.")?.clone())
     };
@@ -1347,6 +1354,119 @@ mod tests {
             assert!(entry.loading.is_none());
             if cancel_final {
                 assert!(entry.expires <= Instant::now());
+            }
+        }
+    }
+
+    #[test]
+    fn started_http_read_obeys_shared_demand() {
+        use std::io::{Read, Write};
+        for body_started in [false, true] {
+            for cancel_final in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let folder = std::fs::canonicalize(dir.path()).unwrap();
+                let key = format!("{}\0http\0\0", folder.display());
+                let first = retain(&folder);
+                let survivor = retain(&folder);
+                let owner = Arc::new(());
+                let mut entry = empty_entry();
+                entry.loading = Some(owner.clone());
+                CACHE.lock().unwrap().entries.insert(key.clone(), entry);
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let url = format!("http://{}/read", listener.local_addr().unwrap());
+                let worker_key = key.clone();
+                let (done_tx, done_rx) = std::sync::mpsc::channel();
+                let worker = std::thread::spawn(move || {
+                    let result = super::super::pull_requests::read_http::request(
+                        &url,
+                        "fixture",
+                        None,
+                        &|| !owns_load(&worker_key, &owner),
+                    );
+                    let canceled = result.as_ref().is_err_and(|e| e == "git command canceled");
+                    complete(&worker_key, &owner, 0, result.map(|_| Found::default()));
+                    done_tx.send(canceled).unwrap();
+                });
+                listener.set_nonblocking(true).unwrap();
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let mut socket = runtime.block_on(async {
+                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                    tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .0
+                        .into_std()
+                        .unwrap()
+                });
+                socket.set_nonblocking(false).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    socket.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                assert!(
+                    String::from_utf8(request)
+                        .unwrap()
+                        .starts_with("GET /read HTTP/1.1")
+                );
+                if body_started {
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{",
+                        )
+                        .unwrap();
+                }
+                drop(first);
+                assert!(CACHE.lock().unwrap().entries[&key].loading.is_some());
+                assert!(matches!(
+                    done_rx.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                ));
+                let answer = if cancel_final {
+                    drop(survivor);
+                    let answer = done_rx.recv_timeout(Duration::from_secs(5));
+                    if answer.is_err() {
+                        let _ = socket.shutdown(std::net::Shutdown::Both);
+                    }
+                    answer
+                } else {
+                    socket
+                        .write_all(if body_started {
+                            b"}"
+                        } else {
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                        })
+                        .unwrap();
+                    let answer = done_rx.recv_timeout(Duration::from_secs(5));
+                    drop(survivor);
+                    answer
+                };
+                worker.join().unwrap();
+                let mut byte = [0];
+                let eof = socket.read(&mut byte);
+                assert!(
+                    matches!(eof, Ok(0))
+                        || eof.is_err_and(|e| matches!(
+                            e.kind(),
+                            std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                        ))
+                );
+                let entry = CACHE.lock().unwrap().entries.remove(&key).unwrap();
+                assert_eq!(answer.unwrap(), cancel_final);
+                assert_eq!(entry.failures, 0);
+                assert!(entry.loading.is_none());
+                if cancel_final {
+                    assert!(entry.expires <= Instant::now());
+                }
             }
         }
     }

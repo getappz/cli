@@ -9,6 +9,7 @@ use std::{
 };
 
 mod breakdown;
+pub(super) mod read_http;
 pub(crate) mod create;
 pub(crate) mod snapshots;
 pub(crate) mod stack;
@@ -381,6 +382,50 @@ pub(super) fn rest_endpoint(host: &str, path: &str) -> String {
     } else {
         format!("https://{host}/api/v3{path}")
     }
+}
+
+pub(super) fn github_read(
+    host: &str,
+    token: &str,
+    path: Option<&str>,
+    body: Option<Value>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Value, Value> {
+    let url = path.map_or_else(|| graphql_endpoint(host), |path| rest_endpoint(host, path));
+    let (status, text) = read_http::request(&url, token, body.map(|v| v.to_string()), cancelled)
+        .map_err(|e| operation_error("read", &e))?;
+    if status == 401 && path.is_none() {
+        return Err(unavailable_error(
+            "cli-unauthenticated",
+            Some("github"),
+            Some(&format!("GitHub rejected the credential for {host}.")),
+        ));
+    }
+    if !(200..300).contains(&status) {
+        return Err(operation_error(
+            "read",
+            &format!("GitHub HTTP {status}: {text}"),
+        ));
+    }
+    let data: Value = serde_json::from_str(&text)
+        .map_err(|e| operation_error("read", &format!("Invalid JSON: {e}")))?;
+    if path.is_some() {
+        return Ok(data);
+    }
+    if let Some(errors) = data["errors"]
+        .as_array()
+        .filter(|errors| !errors.is_empty() && data["data"].is_null())
+    {
+        return Err(operation_error(
+            "graphql",
+            &errors
+                .iter()
+                .filter_map(|e| e["message"].as_str())
+                .collect::<Vec<_>>()
+                .join("; "),
+        ));
+    }
+    Ok(data["data"].clone())
 }
 
 pub(super) fn github_graphql(host: &str, token: &str, query: &str, variables: Value) -> Result<Value, Value> {

@@ -13,11 +13,13 @@ pub(super) struct Subagents {
     /// arrive before the parent names it.
     working: HashSet<String>,
     active_turns: HashMap<String, String>,
+    retired_turns: HashSet<(String, String)>,
+    command_turns: HashMap<(String, String), String>,
     /// Pending model lookups: request id to child, and whether it is the `thread/resume` retry.
     lookups: HashMap<u64, (String, bool, Instant)>,
     selections: HashMap<String, Value>,
     idle_metadata: HashSet<String>,
-    // Pending frames belong to the current parent turn, including unregistered threads.
+    // Frames wait for their native turn, which can outlive the parent turn.
     pending: HashMap<String, Vec<(String, Value)>>,
 }
 
@@ -197,6 +199,123 @@ mod tests {
             Some("child"),
             "root reset must retain the continuing child's original owner",
         );
+    }
+
+    #[test]
+    fn retired_turns_cannot_reclaim_children_or_discard_future_frames() {
+        let mut agents = Subagents::default();
+        agents.children.extend(["child".into(), "sibling".into()]);
+        let (_dir, mut server) = lookup_server();
+        let mut events = Vec::new();
+        let mut emit = |event: &Event| {
+            if let Event::Subagent(value) = event {
+                events.push(value.clone());
+            }
+            Ok(())
+        };
+        agents
+            .route(
+                &mut server,
+                "turn/started",
+                &json!({"threadId":"sibling","turn":{"id":"peer"}}),
+                &mut emit,
+            )
+            .unwrap();
+        for (current, next) in [("one", "two"), ("two", "three")] {
+            if current == "two" {
+                assert!(agents.route(&mut server, "turn/started",
+                    &json!({"threadId":"child","turn":{"id":current}}),
+                    &mut |_| Err("writer unavailable".into())).is_err());
+            }
+            agents
+                .route(
+                    &mut server,
+                    "turn/started",
+                    &json!({"threadId":"child","turn":{"id":current}}),
+                    &mut emit,
+                )
+                .unwrap();
+            agents
+                .route(
+                    &mut server,
+                    "item/agentMessage/delta",
+                    &json!({"threadId":"child","turnId":next,"itemId":"reply","delta":next}),
+                    &mut emit,
+                )
+                .unwrap();
+            agents.route(&mut server, "item/completed", &json!({"threadId":"child","turnId":next,
+                "item":{"id":format!("spawn-{next}"),"type":"collabAgentToolCall","tool":"spawnAgent",
+                    "receiverThreadIds":[format!("nested-{next}")],"model":"offline"}}), &mut emit).unwrap();
+            agents
+                .route(
+                    &mut server,
+                    "turn/completed",
+                    &json!({"threadId":"child","turn":{"id":current,"status":"completed"}}),
+                    &mut emit,
+                )
+                .unwrap();
+            assert!(
+                !agents.awaiting_registration(&json!({"threadId":"child","turnId":current}), false),
+                "retired request must not wait for another start"
+            );
+            agents
+                .route(
+                    &mut server,
+                    "turn/started",
+                    &json!({"threadId":"child","turn":{"id":current}}),
+                    &mut emit,
+                )
+                .unwrap();
+            assert!(
+                agents
+                    .approval_owner(&json!({"threadId":"child","turnId":current}), false)
+                    .is_none(),
+                "retired start reclaimed ownership"
+            );
+            assert!(
+                agents.awaiting_registration(&json!({"threadId":"child","turnId":next}), false)
+            );
+        }
+        agents
+            .route(
+                &mut server,
+                "turn/started",
+                &json!({"threadId":"child","turn":{"id":"three"}}),
+                &mut emit,
+            )
+            .unwrap();
+        assert_eq!(
+            agents
+                .approval_owner(&json!({"threadId":"child","turnId":"three"}), false)
+                .as_deref(),
+            Some("child")
+        );
+        assert!(
+            agents
+                .approval_owner(&json!({"threadId":"parent","turnId":"three"}), false)
+                .is_none()
+        );
+        assert!(
+            agents
+                .approval_owner(&json!({"threadId":"sibling","turnId":"three"}), false)
+                .is_none()
+        );
+        assert_eq!(
+            agents
+                .approval_owner(&json!({"threadId":"sibling","turnId":"peer"}), false)
+                .as_deref(),
+            Some("sibling")
+        );
+        for turn in ["two", "three"] {
+            assert_eq!(agents.parents.get(&format!("nested-{turn}")).map(String::as_str), Some("child"));
+        }
+        let messages: Vec<_> = events
+            .iter()
+            .filter(|event| event["type"] == "message")
+            .map(|event| event["text"].clone())
+            .collect();
+        assert_eq!(messages, vec![json!("two"), json!("three")]);
+        server.finish_lookup_fixture();
     }
 
     #[test]
@@ -455,6 +574,8 @@ mod tests {
         let mut agents = Subagents::default();
         agents.children.extend(["child".into(), "nested".into()]);
         agents.parents.insert("nested".into(), "child".into());
+        agents.notification("turn/started", &json!({"threadId":"nested","turn":{"id":"stale"}}), &mut |_| Ok(())).unwrap();
+        agents.notification("turn/completed", &json!({"threadId":"nested","turn":{"id":"stale","status":"completed"}}), &mut |_| Ok(())).unwrap();
         let frame = json!({"id":"wire-early","method":"item/fileChange/requestApproval",
             "params":{"threadId":"nested","turnId":"next","itemId":"file"}});
         let params = &frame["params"];
@@ -866,6 +987,8 @@ mod tests {
         let mut agents = Subagents::default();
         agents.children.insert("child".into());
         agents.parents.insert("child".into(), "outer".into());
+        agents.notification("turn/started", &json!({"threadId":"child","turn":{"id":"older"}}), &mut |_| Ok(())).unwrap();
+        agents.notification("turn/completed", &json!({"threadId":"child","turn":{"id":"older","status":"completed"}}), &mut |_| Ok(())).unwrap();
         let (_fixture, mut server) = lookup_server();
         let mut events = Vec::new();
         let mut emit = |event: &Event| {
@@ -879,6 +1002,7 @@ mod tests {
                 &json!({"threadId":"child","turnId":turn,"item":{"id":"reply","type":"agentMessage","text":text,"phase":"final_answer"}}), &mut emit).unwrap();
         }
         assert!(events.is_empty(), "messages must wait for turn ownership");
+        assert!(!agents.idle(), "pending child frames must retain their process");
         let mut emit = |event: &Event| {
             if let Event::Subagent(value) = event { events.push(value.clone()); }
             Ok(())
@@ -902,6 +1026,8 @@ mod tests {
         let mut agents = Subagents::default();
         agents.children.insert("child".into());
         agents.parents.insert("child".into(), "outer".into());
+        agents.notification("turn/started", &json!({"threadId":"child","turn":{"id":"older"}}), &mut |_| Ok(())).unwrap();
+        agents.notification("turn/completed", &json!({"threadId":"child","turn":{"id":"older","status":"completed"}}), &mut |_| Ok(())).unwrap();
         let (_fixture, mut server) = lookup_server();
         let mut events = Vec::new();
         let mut emit = |event: &Event| {
@@ -1040,8 +1166,9 @@ impl Subagents {
 
     pub(super) fn awaiting_registration(&self, params: &Value, legacy: bool) -> bool {
         let Some(thread) = params[if legacy { "conversationId" } else { "threadId" }].as_str() else { return false };
+        if self.retired_request(params) { return false; }
         if self.children.contains(thread) {
-            return !legacy && !self.active_turns.contains_key(thread)
+            return !legacy && self.active_turns.get(thread).map(String::as_str) != params["turnId"].as_str()
                 && params["turnId"].as_str().is_some_and(|id| !id.is_empty());
         }
         self.pending.get(thread).is_some_and(|frames| {
@@ -1072,7 +1199,64 @@ impl Subagents {
         self.active_turns.retain(|thread, _| self.children.contains(thread) && self.working.contains(thread));
         self.working.retain(|thread| self.active_turns.contains_key(thread));
         self.lookups.clear();
-        self.pending.clear();
+        self.pending.retain(|thread, _| self.children.contains(thread));
+    }
+
+    pub(super) fn retired_request(&self, params: &Value) -> bool {
+        match (params["threadId"].as_str(), params["turnId"].as_str()) {
+            (Some(thread), Some(turn)) => self
+                .retired_turns
+                .contains(&(thread.to_owned(), turn.to_owned())),
+            _ => false,
+        }
+    }
+
+    fn frame_ready(&mut self, method: &str, params: &Value) -> bool {
+        let Some(thread) = params["threadId"].as_str() else {
+            return true;
+        };
+        let turn = if matches!(method, "turn/started" | "turn/completed") {
+            params["turn"]["id"].as_str()
+        } else {
+            params["turnId"].as_str()
+        };
+        let Some(turn) = turn.filter(|turn| !turn.is_empty()) else {
+            return true;
+        };
+        let key = (thread.to_owned(), turn.to_owned());
+        let command = (
+            thread.to_owned(),
+            params["itemId"]
+                .as_str()
+                .or_else(|| params["item"]["id"].as_str())
+                .unwrap_or_default()
+                .to_owned(),
+        );
+        // Settled commands retain their native owner until their final item arrives.
+        if (method == "item/commandExecution/outputDelta"
+            || (method == "item/completed" && params["item"]["type"] == "commandExecution"))
+            && self
+                .command_turns
+                .get(&command)
+                .is_some_and(|owner| owner == turn)
+        {
+            return true;
+        }
+        if self.retired_turns.contains(&key) {
+            return false;
+        }
+        if self.children.contains(thread)
+            && method != "turn/started"
+            && (method.starts_with("item/") || method == "turn/completed")
+            && self.active_turns.get(thread).map(String::as_str) != Some(turn)
+        {
+            self.pending
+                .entry(thread.to_owned())
+                .or_default()
+                .push((method.to_owned(), params.clone()));
+            return false;
+        }
+        true
     }
 
     pub(super) fn replay_idle_metadata(
@@ -1110,6 +1294,7 @@ impl Subagents {
     pub(super) fn idle(&mut self) -> bool {
         self.lookups.retain(|_, (_, _, deadline)| Instant::now() < *deadline);
         self.lookups.is_empty() && self.working.is_disjoint(&self.children)
+            && self.pending.keys().all(|thread| !self.children.contains(thread))
     }
 
     fn spawn(
@@ -1268,6 +1453,8 @@ impl Subagents {
         emit: &mut dyn FnMut(&Event) -> Result<(), String>,
     ) -> Result<(), String> {
         let Some(thread) = params["threadId"].as_str() else { return Ok(()) };
+        if !self.frame_ready(method, params) { return Ok(()); }
+        let pending = if method == "turn/started" { self.pending.remove(thread) } else { None };
         let path = owners(&self.parents, thread);
         let item = &params["item"];
         if self.children.contains(thread)
@@ -1297,19 +1484,29 @@ impl Subagents {
                 } else { emit(change) }
             });
         }
-        if path.is_empty() {
-            return self.notification(method, params, emit);
-        }
         let mut nested_emit = |change: &Event| {
             if let Event::Subagent(value) = change {
                 let mut value = value.clone();
-                if value.get("owners").is_none() { value["owners"] = json!(path); }
+                if !path.is_empty() && value.get("owners").is_none() { value["owners"] = json!(path); }
                 emit(&Event::Subagent(value))
             } else {
                 emit(change)
             }
         };
-        self.notification(method, params, &mut nested_emit)
+        if let Err(error) = self.notification(method, params, &mut nested_emit) {
+            self.pending.entry(thread.to_owned()).or_default().extend(pending.into_iter().flatten());
+            return Err(error);
+        }
+        let mut pending = pending.into_iter().flatten();
+        while let Some((method, params)) = pending.next() {
+            if let Err(error) = self.route(server, &method, &params, emit) {
+                let frames = self.pending.entry(thread.to_owned()).or_default();
+                frames.push((method, params));
+                frames.extend(pending);
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     /// A notification for a thread other than the parent's.
@@ -1322,29 +1519,8 @@ impl Subagents {
         let Some(thread) = params["threadId"].as_str() else {
             return Ok(());
         };
+        if !self.frame_ready(method, params) { return Ok(()); }
         let known = self.children.contains(thread);
-        if known
-            && (matches!(method, "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta")
-                || (method == "item/completed" && params["item"]["type"] == "reasoning"))
-            && let Some(turn) = params["turnId"].as_str()
-            && self.active_turns.get(thread).is_some_and(|active| active != turn)
-        {
-            return Ok(());
-        }
-        if known && (matches!(method, "item/agentMessage/delta"
-            | "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta")
-            || ((method == "item/commandExecution/outputDelta"
-                || (matches!(method, "item/started" | "item/completed") && params["item"]["type"] == "commandExecution"))
-                && !self.commands.contains_key(&(thread.to_owned(), params["itemId"].as_str()
-                    .or_else(|| params["item"]["id"].as_str()).unwrap_or_default().to_owned())))
-            || (method == "item/completed" && matches!(params["item"]["type"].as_str(), Some("agentMessage" | "reasoning"))))
-            && !self.active_turns.contains_key(thread)
-            && params["turnId"].as_str().is_some_and(|id| !id.is_empty())
-        {
-            self.pending.entry(thread.to_owned()).or_default()
-                .push((method.to_owned(), params.clone()));
-            return Ok(());
-        }
         // Codex can publish child items before the parent's spawn item names the child.
         if !known && matches!(method,
             "turn/started" | "turn/completed" | "item/started" | "item/completed"
@@ -1396,7 +1572,10 @@ impl Subagents {
             }
             "turn/started" => {
                 if let Some(turn) = params["turn"]["id"].as_str().filter(|id| !id.is_empty()) {
-                    self.active_turns.insert(thread.to_owned(), turn.to_owned());
+                    if let Some(previous) = self.active_turns.insert(thread.to_owned(), turn.to_owned())
+                        && previous != turn {
+                        self.retired_turns.insert((thread.to_owned(), previous));
+                    }
                 } else {
                     self.active_turns.remove(thread);
                 }
@@ -1405,9 +1584,7 @@ impl Subagents {
                     event(json!({"type":"turn","thread":thread,"turn":params["turn"]["id"]}), emit)?;
                     if let Some(pending) = self.pending.remove(thread) {
                         for (method, params) in pending {
-                            if params["turnId"].as_str() == self.active_turns.get(thread).map(String::as_str) {
-                                self.notification(&method, &params, emit)?;
-                            }
+                            self.notification(&method, &params, emit)?;
                         }
                     }
                     if self.idle_metadata.remove(thread)
@@ -1423,7 +1600,9 @@ impl Subagents {
                 {
                     return Ok(());
                 }
-                self.active_turns.remove(thread);
+                if let Some(turn) = self.active_turns.remove(thread) {
+                    self.retired_turns.insert((thread.to_owned(), turn));
+                }
                 self.working.remove(thread);
                 if known {
                     let status = match params["turn"]["status"].as_str() {
@@ -1463,11 +1642,15 @@ impl Subagents {
                     if let Some(id) = work["id"].as_str() {
                         let key = (thread.to_owned(), id.to_owned());
                         if method == "item/completed" {
+                            self.command_turns.remove(&key);
                             if let Some(previous) = self.commands.remove(&key)
                                 && work["aggregated_output"].is_null() {
                                 work["aggregated_output"] = previous["aggregated_output"].clone();
                             }
                         } else if work["type"] == "command_execution" {
+                            if let Some(turn) = params["turnId"].as_str() {
+                                self.command_turns.insert(key.clone(), turn.to_owned());
+                            }
                             self.commands.insert(key, work.clone());
                         }
                         event(json!({"type":"work","thread":thread,"work":work}), emit)?;

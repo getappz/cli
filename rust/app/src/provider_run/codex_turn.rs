@@ -545,7 +545,7 @@ fn run_on(
             }
         }
         let replay = early_requests.take(now, |frame| {
-            cancel_deadline.is_some() || (turn_id.is_some() && subagents.approval_owner(
+            cancel_deadline.is_some() || subagents.retired_request(&frame["params"]) || (turn_id.is_some() && subagents.approval_owner(
                 &frame["params"], matches!(frame["method"].as_str(), Some("execCommandApproval" | "applyPatchApproval"))
             ).is_some())
         });

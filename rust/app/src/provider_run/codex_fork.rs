@@ -401,6 +401,16 @@ pub(super) struct AppServer {
 
 impl AppServer {
     #[cfg(test)]
+    pub(super) fn receive_fixture_frame(&self) -> Value {
+        let line = self
+            .receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("fixture must send a frame")
+            .expect("read fixture frame");
+        serde_json::from_slice(&line).expect("decode fixture frame")
+    }
+
+    #[cfg(test)]
     pub(super) fn finish_lookup_fixture(&mut self) {
         let id = self.next_id();
         self.request(

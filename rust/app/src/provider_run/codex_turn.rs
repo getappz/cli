@@ -97,6 +97,10 @@ impl Idle {
         Ok(())
     }
 
+    fn is_unsubscribe_response(&self, frame: &Value) -> bool {
+        frame["id"] == self.unsubscribe && frame["method"].is_null()
+    }
+
     fn ready(&mut self, active: &mut impl FnMut() -> bool) -> bool {
         if self.unloaded { return true; }
         let deadline = Instant::now() + Duration::from_millis(250);
@@ -108,15 +112,14 @@ impl Idle {
                     if self.subagents.idle_notification(&frame).is_err() {
                         return false;
                     }
-                    if frame["id"] != self.unsubscribe && !matches!(frame["method"].as_str(), Some("thread/closed" | "model/rerouted" | "thread/settings/updated")) {
-                        self.deferred_frames.push_back(frame.clone());
-                    }
-                    if frame["id"] == self.unsubscribe && frame["method"].is_null() {
+                    if self.is_unsubscribe_response(&frame) {
                         match frame["result"]["status"].as_str() {
                             Some("notLoaded") => { self.unloaded = true; return true; }
                             Some("unsubscribed") => acknowledged = true,
                             _ => return false,
                         }
+                    } else if !matches!(frame["method"].as_str(), Some("thread/closed" | "model/rerouted" | "thread/settings/updated")) {
+                        self.deferred_frames.push_back(frame.clone());
                     }
                     if frame["method"] == "thread/closed" && frame["params"]["threadId"] == self.session {
                         closed = true;
@@ -173,7 +176,7 @@ impl Pool {
                     Ok(None) => break,
                     Err(error) => { entry.fail(error); break; }
                 };
-                if frame["id"] == entry.unsubscribe || frame["method"] == "thread/closed" {
+                if entry.is_unsubscribe_response(&frame) || frame["method"] == "thread/closed" {
                     entry.ready_frames.push_back(frame);
                     continue;
                 }

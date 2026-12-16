@@ -4,6 +4,7 @@ fn main() {
     let mut output = io::stdout().lock();
     let mut delivered = false;
     let mut rejected = Vec::new();
+    let mut unsubscribe_id = None;
     let mut _lifetime = None;
     for line in io::stdin().lock().lines() {
         let frame: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
@@ -27,7 +28,10 @@ fn main() {
             output.flush().unwrap();
             continue;
         }
-        if frame["id"] == "idle-approval" && frame["method"].is_null() {
+        if let Some(id) = unsubscribe_id
+            && frame["id"] == id
+            && frame["method"].is_null()
+        {
             assert_eq!(frame["result"]["decision"], "accept");
             delivered = true;
             continue;
@@ -43,6 +47,7 @@ fn main() {
             continue;
         }
         if frame["method"] == "thread/unsubscribe" {
+            unsubscribe_id = Some(frame["id"].as_u64().unwrap());
             for notification in [
                 serde_json::json!({"method":"model/rerouted","params":{"threadId":"child","toModel":"while-pooled"}}),
                 serde_json::json!({"id":frame["id"],"result":{"status":"unsubscribed"}}),

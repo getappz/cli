@@ -38,6 +38,27 @@ mod tests {
         (dir, server)
     }
 
+    fn drain_idle_fixture(server: &mut AppServer, frames: Value) -> Vec<Value> {
+        server
+            .send(json!({"method":"fixture/idle","params":{"frames":frames}}))
+            .unwrap();
+        let mut drained = Vec::new();
+        loop {
+            let frame = server.receive_fixture_frame();
+            if frame["method"] == "fixture/drained" {
+                return drained;
+            }
+            drained.push(frame);
+        }
+    }
+
+    fn ready_idle_fixture(idle: &mut super::super::Idle) {
+        // The marker follows the unsubscribe reply and thread/closed on the fixture's stdout.
+        idle.ready_frames
+            .extend(drain_idle_fixture(&mut idle.server, json!([])));
+        assert!(idle.ready(&mut || true));
+    }
+
     #[test]
     fn exited_pool_settles_children_and_requests_before_releasing_only_its_process() {
         use super::super::{Key, PendingRequest, Pool};
@@ -66,7 +87,7 @@ mod tests {
         {
             let mut idle = pool.idle.lock().unwrap();
             let entry = &mut idle[0];
-            assert!(entry.ready(&mut || true));
+            ready_idle_fixture(entry);
             entry.requests.insert(
                 "pending".into(),
                 PendingRequest {
@@ -93,7 +114,7 @@ mod tests {
                 ("full-access".into(), Default::default()),
             );
         }
-        assert!(pool.idle.lock().unwrap()[1].ready(&mut || true));
+        ready_idle_fixture(&mut pool.idle.lock().unwrap()[1]);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         {
             let mut idle = pool.idle.lock().unwrap();
@@ -333,23 +354,17 @@ mod tests {
         pool.put(key.clone(), server, "parent".into(), "original-app-thread", 7, agents);
         assert!(pool.take(&key).is_none(), "native children retain their originating process owner");
         let mut idle = pool.idle.lock().unwrap().pop_front().unwrap();
-        assert!(idle.ready(&mut || true));
+        ready_idle_fixture(&mut idle);
+        let unsubscribe = idle.unsubscribe;
         // A peer barrier makes every frame available before the bounded dispatcher pass.
-        idle.server.send(json!({"method":"fixture/idle","params":{"frames":[
+        idle.deferred_frames.extend(drain_idle_fixture(&mut idle.server, json!([
             {"method":"turn/started","params":{"threadId":"child","turn":{"id":"child-turn"}}},
             {"method":"item/agentMessage/delta","params":{"threadId":"child","turnId":"child-turn","itemId":"reply","delta":"idle reply"}},
             {"id":"rejected-parent","method":"item/commandExecution/requestApproval","params":{"threadId":"parent","turnId":"child-turn"}},
             {"id":"rejected-sibling","method":"item/commandExecution/requestApproval","params":{"threadId":"sibling","turnId":"child-turn"}},
             {"id":"rejected-stale","method":"item/commandExecution/requestApproval","params":{"threadId":"child","turnId":"stale"}},
-            {"id":"idle-approval","method":"item/commandExecution/requestApproval","params":{"threadId":"child","turnId":"child-turn","itemId":"command","command":"echo offline"}}
-        ]}})).unwrap();
-        let mut frames = Vec::new();
-        loop {
-            let frame = idle.server.receive().unwrap().unwrap();
-            if frame["method"] == "fixture/drained" { break; }
-            frames.push(frame);
-        }
-        idle.deferred_frames.extend(frames);
+            {"id":unsubscribe,"method":"item/commandExecution/requestApproval","params":{"threadId":"child","turnId":"child-turn","itemId":"command","command":"echo offline"}}
+        ])));
         pool.idle.lock().unwrap().push_back(idle);
         let mut events = Vec::new();
         assert!(pool.poll_idle(|_, _, _| Err("writer unavailable".into()), |_, _, _| Ok(None)).is_err());
@@ -364,7 +379,7 @@ mod tests {
                 Some(id.clone())
             }
             _ => None,
-        }).expect("idle child approval was discarded");
+        }).expect("idle child approval sharing the unsubscribe reply ID was discarded");
         assert!(events.iter().any(|event| matches!(event, Event::Subagent(value) if value["type"] == "message" && value["thread"] == "child")));
         {
             let idle = pool.idle.lock().unwrap();
@@ -404,7 +419,7 @@ mod tests {
             Instant::now() + Duration::from_secs(10), &mut || true).unwrap();
         assert_eq!(verified, json!({"delivered":true,"rejected":["rejected-parent","rejected-sibling","rejected-stale"]}));
         idle.server.send(json!({"method":"fixture/complete"})).unwrap();
-        let completed = idle.server.receive().unwrap().unwrap();
+        let completed = idle.server.receive_fixture_frame();
         idle.deferred_frames.push_back(completed);
         pool.idle.lock().unwrap().push_back(idle);
         pool.poll_idle(|thread, ordinal, event| {
@@ -421,7 +436,7 @@ mod tests {
         {
             let mut idle = pool.idle.lock().unwrap();
             idle[0].since = Instant::now() - super::super::IDLE_TIMEOUT;
-            assert!(idle[1].ready(&mut || true));
+            ready_idle_fixture(&mut idle[1]);
         }
         pool.prune();
         let idle = pool.idle.lock().unwrap();
@@ -452,7 +467,7 @@ mod tests {
         pool.put(key.clone(), server, "parent".into(), "app-thread", 7, agents);
         // Drain through the fixture's unsubscribe acknowledgement, without starting a turn.
         let mut idle = pool.idle.lock().unwrap().pop_front().unwrap();
-        assert!(idle.ready(&mut || true));
+        ready_idle_fixture(&mut idle);
         pool.idle.lock().unwrap().push_back(idle);
         assert!(pool.poll_idle(|_, _, _| Err("writer unavailable".into()), |_, _, _| Ok(None)).is_err());
         let mut events = Vec::new();

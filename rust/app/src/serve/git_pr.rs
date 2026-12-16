@@ -784,12 +784,21 @@ fn checkout_with_cancel<'a>(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<Checkout<'a>>, String> {
     let remotes = fetch_remotes_with_cancel(cwd, cancelled)?;
-    let resolved = output(
+    let read = super::git_vcs::git_run_cancelled(
         cwd,
         &["config", "--get-regexp", r"^remote\..*\.gh-resolved$"],
+        None,
+        None,
+        Duration::from_secs(60),
+        cancelled,
     );
+    let resolved = match read {
+        Ok((0, out, _)) => out,
+        _ if cancelled() => return Err("git command canceled".into()),
+        _ => String::new(),
+    };
     Ok(
-        base_repository(&remotes, resolved.as_deref().unwrap_or("")).map(|target| Checkout {
+        base_repository(&remotes, resolved.trim()).map(|target| Checkout {
             cwd,
             remotes,
             target: Some(target),
@@ -1079,9 +1088,15 @@ mod tests {
         if std::env::var_os("T3_A2_LOOKUP_FIXTURE").is_none() {
             return;
         }
-        for cancel_final in [false, true] {
+        for (stage, cancel_final) in [
+            ("remote", false),
+            ("remote", true),
+            ("config", false),
+            ("config", true),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let folder = std::fs::canonicalize(dir.path()).unwrap();
+            std::fs::write(folder.join("blocked-stage"), stage).unwrap();
             let key = format!("{}\0child\0\0", folder.display());
             let first = retain(&folder);
             let survivor = retain(&folder);

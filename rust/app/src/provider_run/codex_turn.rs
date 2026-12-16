@@ -230,7 +230,11 @@ impl Pool {
         }
         let evicted = {
             let mut idle = self.idle.lock().unwrap();
-            let evicted = if idle.len() >= IDLE_LIMIT { idle.pop_front() } else { None };
+            // The cache limit must not terminate child work or an unanswered request.
+            let evicted = if idle.len() >= IDLE_LIMIT {
+                idle.iter_mut().position(|entry| entry.subagents.idle() && entry.requests.is_empty() && entry.events.is_empty() && entry.deferred_frames.is_empty())
+                    .and_then(|index| idle.remove(index))
+            } else { None };
             idle.push_back(Idle {
                 key, server, session, thread_id: thread_id.into(), ordinal, unsubscribe, unloaded: false, subagents,
                 ready_frames: VecDeque::new(), deferred_frames: VecDeque::new(), events: VecDeque::new(), requests: HashMap::new(), since: Instant::now(), _runtime_lease: runtime_lease,

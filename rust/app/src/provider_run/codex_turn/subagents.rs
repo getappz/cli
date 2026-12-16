@@ -116,6 +116,20 @@ mod tests {
             assert!(agents.approval_owner(&json!({"threadId":"child","turnId":"stale"}), false).is_none());
         }
         assert!(pool.take(&key).is_none(), "pending response must retain its process");
+        // Every cached peer is busy: capacity pressure must preserve their owners too.
+        for index in 0..super::super::IDLE_LIMIT {
+            let (_dir, server) = lookup_server();
+            let mut peer = Subagents::default();
+            peer.children.insert("peer-child".into());
+            peer.notification("turn/started", &json!({"threadId":"peer-child","turn":{"id":"peer-turn"}}), &mut |_| Ok(())).unwrap();
+            pool.put(key.clone(), server, "peer-parent".into(), "peer-app-thread", index as i64, peer);
+        }
+        {
+            let mut idle = pool.idle.lock().unwrap();
+            assert_eq!(idle.len(), super::super::IDLE_LIMIT + 1, "capacity evicted pending child work");
+            assert_eq!(idle[0].thread_id, "original-app-thread");
+            while idle.len() > 1 { idle.pop_back().unwrap().server.finish_lookup_fixture(); }
+        }
         pool.idle.lock().unwrap()[0].since = Instant::now() - super::super::IDLE_TIMEOUT;
         pool.prune();
         assert_eq!(pool.idle.lock().unwrap().len(), 1, "lease expiry killed a pending child response");
@@ -152,10 +166,18 @@ mod tests {
             assert!(idle[1].ready(&mut || true));
         }
         pool.prune();
-        let mut idle = pool.idle.lock().unwrap();
+        let idle = pool.idle.lock().unwrap();
         assert_eq!(idle.len(), 1, "settled child lease must expire independently");
         assert_eq!(idle[0].thread_id, "other-app-thread");
-        idle.pop_front().unwrap().server.finish_lookup_fixture();
+        drop(idle);
+        for index in 0..super::super::IDLE_LIMIT {
+            let (_dir, server) = lookup_server();
+            pool.put(key.clone(), server, "settled-parent".into(), "settled-peer", index as i64, Subagents::default());
+        }
+        let mut idle = pool.idle.lock().unwrap();
+        assert_eq!(idle.len(), super::super::IDLE_LIMIT, "settled cache must remain bounded");
+        assert!(idle.iter().all(|entry| entry.thread_id == "settled-peer"));
+        while let Some(mut entry) = idle.pop_front() { entry.server.finish_lookup_fixture(); }
     }
 
     #[test]

@@ -76,13 +76,18 @@ impl Drop for BrowserOwner {
     }
 }
 
-// One isolated page owns this context; shared-context pages need target-scoped close first.
 pub(crate) struct IsolatedContext {
     browser: Client,
     lease: std::sync::Arc<ContextOwner>,
 }
 
 impl IsolatedContext {
+    pub(crate) async fn new_page(&self) -> Result<Client> {
+        let mut page = self.browser.browser_client();
+        page.attach_page(self.lease.clone(), true).await?;
+        Ok(page)
+    }
+
     pub(crate) async fn into_page(mut self) -> Result<Client> {
         let result = self.browser.attach_isolated_page(self.lease.clone()).await;
         if result.is_err() {
@@ -113,16 +118,41 @@ impl Drop for ContextOwner {
 struct Response {
     value: Value,
     context: Option<std::sync::Arc<ContextOwner>>,
+    target: Option<std::sync::Arc<TargetOwner>>,
 }
 
 struct PageOwner {
     closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    _context: std::sync::Arc<ContextOwner>,
+    _context: Option<std::sync::Arc<ContextOwner>>,
+    target_lease: Option<std::sync::Arc<TargetOwner>>,
     _target: String,
     session: String,
 }
 
+struct TargetOwner {
+    id: String,
+    closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    context: std::sync::Mutex<Option<std::sync::Arc<ContextOwner>>>,
+    releases: mpsc::UnboundedSender<String>,
+}
+
+impl TargetOwner {
+    fn close(&self) {
+        if !self.closed.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            let _ = self.releases.send(self.id.clone());
+            self.context.lock().unwrap().take();
+        }
+    }
+}
+
+impl Drop for TargetOwner {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 struct Request {
+    target_context: Option<std::sync::Arc<ContextOwner>>,
     closed: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     method: String,
     params: Value,
@@ -143,6 +173,7 @@ impl Client {
         let (dialog, _) = watch::channel((0, Value::Null));
         let state = dialog.clone();
         let (shutdown, mut closing) = watch::channel(false);
+        let (target_releases, mut targets_released) = mpsc::unbounded_channel::<String>();
         let (lease_releases, mut released) = mpsc::unbounded_channel::<String>();
         tokio::spawn(async move {
             let _child = child;
@@ -151,6 +182,8 @@ impl Client {
             let mut contexts = std::collections::HashSet::<String>::new();
             let mut disposals = HashMap::new();
             let mut targets = HashMap::<String, String>::new();
+            let mut target_leases = HashMap::<String, std::sync::Weak<TargetOwner>>::new();
+            let mut session_targets = HashMap::<String, String>::new();
             let mut session_contexts = HashMap::<String, String>::new();
             let mut main_frames = HashMap::new();
             let mut pending = HashMap::<u64, Request>::new();
@@ -167,10 +200,26 @@ impl Client {
                         let now = tokio::time::Instant::now();
                         disposals.retain(|_, deadline| *deadline > now);
                     }
+                    Some(target) = targets_released.recv() => {
+                        target_leases.remove(&target);
+                        targets.remove(&target);
+                        session_targets.retain(|session, owner| {
+                            if owner != &target { return true; }
+                            sessions.remove(&Some(session.clone()));
+                            main_frames.remove(&Some(session.clone()));
+                            session_contexts.remove(session);
+                            pending.retain(|_, request| request.session.as_ref() != Some(session));
+                            false
+                        });
+                        sequence += 1;
+                        let close = json!({"id":sequence,"method":"Target.closeTarget","params":{"targetId":target}});
+                        if socket.send(Frame::Text(close.to_string().into())).await.is_err() { break; }
+                    }
                     Some(context) = released.recv() => {
                         targets.retain(|_, owner| owner != &context);
                         session_contexts.retain(|session, owner| {
                             if owner != &context { return true; }
+                            session_targets.remove(session);
                             sessions.remove(&Some(session.clone()));
                             main_frames.remove(&Some(session.clone()));
                             false
@@ -190,7 +239,7 @@ impl Client {
                             let _ = request.reply.send(Err("The Obscura page closed.".into()));
                             continue;
                         }
-                        pending.retain(|_, request| !request.reply.is_closed() || matches!(request.method.as_str(), "Target.createBrowserContext" | "Target.disposeBrowserContext"));
+                        pending.retain(|_, request| !request.reply.is_closed() || request.target_context.is_some() || matches!(request.method.as_str(), "Target.createBrowserContext" | "Target.disposeBrowserContext"));
                         let state = &request.dialog;
                         let resolving = matches!(request.method.as_str(), "Page.handleJavaScriptDialog" | "Fetch.continueWithAuth");
                         if resolving && (state.borrow().1.is_null()
@@ -240,7 +289,7 @@ impl Client {
                             if let Some(request) = pending.remove(&id) {
                                 let result = match wire["error"]["message"].as_str() {
                                     Some(message) => Err(message.to_owned().into()),
-                                    None => Ok(Response { value: wire["result"].clone(), context: None }),
+                                    None => Ok(Response { value: wire["result"].clone(), context: None, target: None }),
                                 };
                                 if request.method == "Page.getFrameTree" && wire.get("error").is_none() {
                                     main_frames.insert(request.session.clone(), wire["result"]["frameTree"]["frame"]["id"].as_str().map(str::to_owned));
@@ -259,7 +308,12 @@ impl Client {
                                                 }
                                             }
                                         }
-                                        "Target.createTarget" if !request.reply.is_closed() => {
+                                        "Target.createTarget" => {
+                                            if let (Some(target), Some(context), Ok(response)) = (wire["result"]["targetId"].as_str().filter(|id| !id.is_empty()), request.target_context.clone(), &mut result) {
+                                                let lease = std::sync::Arc::new(TargetOwner { id: target.to_owned(), closed: Default::default(), context: std::sync::Mutex::new(Some(context)), releases: target_releases.clone() });
+                                                target_leases.insert(target.to_owned(), std::sync::Arc::downgrade(&lease));
+                                                response.target = Some(lease);
+                                            }
                                             if let (Some(target), Some(context)) = (wire["result"]["targetId"].as_str(), request.params["browserContextId"].as_str()) {
                                                 targets.insert(target.to_owned(), context.to_owned());
                                             }
@@ -267,6 +321,7 @@ impl Client {
                                         "Target.attachToTarget" if !request.reply.is_closed() => {
                                             if let Some(session) = wire["result"]["sessionId"].as_str() {
                                                 sessions.insert(Some(session.to_owned()), request.dialog.clone());
+                                                if let Some(target) = request.params["targetId"].as_str() { session_targets.insert(session.to_owned(), target.to_owned()); }
                                                 if let Some(context) = request.params["targetId"].as_str().and_then(|target| targets.get(target)) {
                                                     session_contexts.insert(session.to_owned(), context.clone());
                                                 }
@@ -282,6 +337,10 @@ impl Client {
                         if wire["method"] == "Target.detachedFromTarget"
                             && wire["params"]["sessionId"].as_str().is_some_and(|session| sessions.contains_key(&Some(session.to_owned())))
                         {
+                            if let Some(lease) = wire["params"]["sessionId"].as_str().and_then(|session| session_targets.get(session)).and_then(|target| target_leases.get(target)).and_then(std::sync::Weak::upgrade) {
+                                lease.close();
+                                continue;
+                            }
                             if let Some(context) = wire["params"]["sessionId"].as_str().and_then(|session| session_contexts.get(session).cloned()) {
                                 let _ = lease_releases.send(context);
                             }
@@ -523,14 +582,24 @@ impl Client {
     }
 
     async fn attach_isolated_page(&mut self, context: std::sync::Arc<ContextOwner>) -> Result<()> {
+        self.attach_page(context, false).await
+    }
+
+    async fn attach_page(
+        &mut self,
+        context: std::sync::Arc<ContextOwner>,
+        scoped: bool,
+    ) -> Result<()> {
         self.dialog = watch::channel((0, Value::Null)).0;
         let target = self
-            .command(
+            .request_with_context(
                 "Target.createTarget",
                 json!({"url":"about:blank","browserContextId":context.id}),
+                scoped.then(|| context.clone()),
             )
             .await?;
-        let target = target["targetId"]
+        let target_lease = target.target;
+        let target = target.value["targetId"]
             .as_str()
             .filter(|id| !id.is_empty())
             .ok_or("Missing Obscura target")?;
@@ -541,8 +610,12 @@ impl Client {
             )
             .await?;
         self.page = Some(std::sync::Arc::new(PageOwner {
-            closed: Default::default(),
-            _context: context,
+            closed: target_lease
+                .as_ref()
+                .map(|target| target.closed.clone())
+                .unwrap_or_default(),
+            _context: (!scoped).then_some(context),
+            target_lease,
             _target: target.to_owned(),
             session: session["sessionId"]
                 .as_str()
@@ -557,7 +630,16 @@ impl Client {
         Ok(self.request(method, params).await?.value)
     }
 
-    async fn request(&mut self, method: &str, mut params: Value) -> Result<Response> {
+    async fn request(&mut self, method: &str, params: Value) -> Result<Response> {
+        self.request_with_context(method, params, None).await
+    }
+
+    async fn request_with_context(
+        &mut self,
+        method: &str,
+        mut params: Value,
+        target_context: Option<std::sync::Arc<ContextOwner>>,
+    ) -> Result<Response> {
         if self
             .page
             .as_ref()
@@ -576,6 +658,7 @@ impl Client {
         self.browser
             .commands
             .send(Request {
+                target_context,
                 closed: self.page.as_ref().map(|page| page.closed.clone()),
                 method: method.to_owned(),
                 params,
@@ -604,8 +687,12 @@ impl Client {
 
     pub(crate) fn close(&self) {
         if let Some(page) = &self.page {
-            if !page.closed.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                let _ = page._context.releases.send(page._context.id.clone());
+            if let Some(target) = &page.target_lease {
+                target.close();
+            } else if !page.closed.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                if let Some(context) = &page._context {
+                    let _ = context.releases.send(context.id.clone());
+                }
             }
         } else {
             let _ = self.browser.shutdown.send(true);
@@ -1572,6 +1659,162 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn reusable_context_closes_only_its_target_and_releases_last_page() {
+        for mode in [
+            "close",
+            "detach",
+            "drop",
+            "cancel",
+            "late_creation",
+            "failed_setup",
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+            let (started, ready) = oneshot::channel();
+            let peer = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let mut started = Some(started);
+                let mut targets = 0;
+                let mut late = None;
+                let mut closed = std::collections::HashSet::new();
+                let mut disposed = false;
+                while let Some(Ok(Frame::Text(text))) = socket.next().await {
+                    let wire: Value = serde_json::from_str(&text).unwrap();
+                    let result = match wire["method"].as_str().unwrap() {
+                        "Target.createBrowserContext" => json!({"browserContextId":"shared"}),
+                        "Target.createTarget" => {
+                            targets += 1;
+                            assert_eq!(wire["params"]["browserContextId"], "shared");
+                            if mode == "late_creation" && targets == 2 {
+                                late = Some(json!({"id":wire["id"],"result":{"targetId":"p2"}}));
+                                started.take().unwrap().send(()).unwrap();
+                                continue;
+                            }
+                            json!({"targetId":format!("p{targets}")})
+                        }
+                        "Target.attachToTarget" => {
+                            if mode == "failed_setup" && wire["params"]["targetId"] == "p2" {
+                                socket
+                                    .send(Frame::Text(
+                                        json!({"id":wire["id"],"error":{"message":"setup failed"}})
+                                            .to_string()
+                                            .into(),
+                                    ))
+                                    .await
+                                    .unwrap();
+                                continue;
+                            }
+                            if mode == "cancel" && wire["params"]["targetId"] == "p2" {
+                                started.take().unwrap().send(()).unwrap();
+                                continue;
+                            }
+                            json!({"sessionId":wire["params"]["targetId"]})
+                        }
+                        "Target.closeTarget" => {
+                            assert!(wire.get("sessionId").is_none());
+                            assert!(
+                                closed.insert(
+                                    wire["params"]["targetId"].as_str().unwrap().to_owned()
+                                ),
+                                "duplicate target close"
+                            );
+                            json!({"success":true})
+                        }
+                        "Target.disposeBrowserContext" => {
+                            assert_eq!(
+                                closed.len(),
+                                2,
+                                "context disposed while a peer target survived"
+                            );
+                            assert!(!disposed);
+                            disposed = true;
+                            json!({})
+                        }
+                        "Page.getFrameTree" => {
+                            socket.send(Frame::Text(json!({"method":"Target.detachedFromTarget","params":{"sessionId":"p2"}}).to_string().into())).await.unwrap();
+                            json!({})
+                        }
+                        "Runtime.evaluate" => {
+                            assert_eq!(wire["sessionId"], "p1");
+                            assert!(!disposed, "closing peer disposed the shared context");
+                            assert_eq!(closed.len(), 1);
+                            json!({"alive":true})
+                        }
+                        "Browser.getVersion" => {
+                            if let Some(reply) = late.take() {
+                                socket
+                                    .send(Frame::Text(reply.to_string().into()))
+                                    .await
+                                    .unwrap();
+                            }
+                            json!({"disposed":disposed})
+                        }
+                        method => panic!("unexpected {method}"),
+                    };
+                    socket
+                        .send(Frame::Text(
+                            json!({"id":wire["id"],"result":result}).to_string().into(),
+                        ))
+                        .await
+                        .unwrap();
+                }
+                assert!(disposed, "last page did not release context");
+            });
+            let mut browser = Client::test_connection(endpoint).await.unwrap();
+            let context = std::sync::Arc::new(browser.create_isolated_context().await.unwrap());
+            let mut first = context.new_page().await.unwrap();
+            if mode == "cancel" || mode == "late_creation" {
+                let context = context.clone();
+                let setup = tokio::spawn(async move { context.new_page().await });
+                ready.await.unwrap();
+                setup.abort();
+                assert!(setup.await.err().unwrap().is_cancelled());
+                browser
+                    .command("Browser.getVersion", json!({}))
+                    .await
+                    .unwrap();
+            } else if mode == "failed_setup" {
+                assert!(context.new_page().await.is_err());
+            } else {
+                let mut second = context.new_page().await.unwrap();
+                if mode == "detach" {
+                    assert!(
+                        second
+                            .command("Page.getFrameTree", json!({}))
+                            .await
+                            .is_err()
+                    );
+                } else if mode == "close" {
+                    second.close();
+                    second.close();
+                    assert!(second.command("Runtime.evaluate", json!({})).await.is_err());
+                }
+                drop(second);
+            }
+            drop(context);
+            assert_eq!(
+                first.command("Runtime.evaluate", json!({})).await.unwrap()["alive"],
+                true
+            );
+            let mut clone = first.clone();
+            first.close();
+            assert!(clone.command("Runtime.evaluate", json!({})).await.is_err());
+            assert_eq!(
+                browser
+                    .command("Browser.getVersion", json!({}))
+                    .await
+                    .unwrap()["disposed"],
+                true
+            );
+            drop(clone);
+            drop(first);
+            drop(browser);
+            tokio::time::timeout(BUDGET, peer).await.unwrap().unwrap();
+        }
+    }
+
     struct ChildLifetime(Option<oneshot::Sender<()>>);
 
     impl Drop for ChildLifetime {
@@ -1687,7 +1930,7 @@ mod tests {
                 valid.then_some("attached")
             );
             if let Some(page) = &client.page {
-                assert_eq!(page._context.id, "private");
+                assert_eq!(page._context.as_ref().unwrap().id, "private");
                 assert_eq!(page._target, "page");
                 let clone = client.clone();
                 assert!(std::sync::Arc::ptr_eq(page, clone.page.as_ref().unwrap()));

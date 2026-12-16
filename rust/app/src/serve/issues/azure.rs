@@ -1,7 +1,7 @@
 //! Azure DevOps work items over `az`, as `packages/source-control-azure-devops`'s
 //! `AzureDevOpsIssueTracker` reads and writes them. Work items belong to a project, so a scope is
 //! `organization/project`. Listing is a WIQL query paged by a `(date, id)` cursor.
-use super::gitlab::{Api as Shared, encode, spawn};
+use super::gitlab::{Api as Shared, encode, spawn_with_cancel};
 use super::linear::{Api as Call, Failure};
 use percent_encoding::percent_decode_str;
 use regex::Regex;
@@ -143,6 +143,13 @@ fn az() -> Command {
 
 /// One `az` call from `{args, body?, stdin?}`. Answers with its stdout.
 pub(crate) fn api(cwd: &Path) -> impl Fn(&str, Value) -> Result<Value, Failure> + Sync + use<> {
+    api_with_cancel(cwd, &|| false)
+}
+
+pub(crate) fn api_with_cancel<'a>(
+    cwd: &Path,
+    cancelled: &'a (dyn Fn() -> bool + Sync),
+) -> impl Fn(&str, Value) -> Result<Value, Failure> + Sync + use<'a> {
     let cwd = cwd.to_path_buf();
     move |_, request| {
         let failed = || refused("Azure DevOps CLI command failed.");
@@ -172,7 +179,7 @@ pub(crate) fn api(cwd: &Path) -> impl Fn(&str, Value) -> Result<Value, Failure> 
             file = Some(path);
         }
         command.args(["--only-show-errors", "--output", "json"]);
-        let output = spawn(command, request["stdin"].as_str(), TIMEOUT).map_err(|missing| {
+        let output = spawn_with_cancel(command, request["stdin"].as_str(), TIMEOUT, cancelled).map_err(|missing| {
             if missing {
                 failure(
                     "missing-tool",

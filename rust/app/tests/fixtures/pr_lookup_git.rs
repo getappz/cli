@@ -3,20 +3,28 @@ use std::io::{Read, Write};
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let stage = std::fs::read_to_string("blocked-stage").unwrap();
-    if stage == "gitlab-list" {
+    if matches!(stage.as_str(), "gitlab-list" | "azure-list") {
+        let remote = if stage == "azure-list" {
+            "https://dev.azure.com/fixture/project/_git/repository"
+        } else {
+            "https://gitlab.com/fixture/repository.git"
+        };
         if args == ["remote", "-v"] {
-            println!("origin https://gitlab.com/fixture/repository.git (fetch)");
+            println!("origin {remote} (fetch)");
             return;
         }
         if args == ["remote", "get-url", "origin"] {
-            println!("https://gitlab.com/fixture/repository.git");
+            println!("{remote}");
             return;
         }
         if args == ["config", "--get", "branch.child.remote"] {
             println!("origin");
             return;
         }
-        if args.first().is_some_and(|arg| arg == "mr") {
+        if args
+            .first()
+            .is_some_and(|arg| arg == "mr" || arg == "repos")
+        {
             let mut socket =
                 std::net::TcpStream::connect(std::fs::read_to_string("child-address").unwrap())
                     .unwrap();

@@ -116,7 +116,7 @@ pub(in crate::serve) fn spawn(
     spawn_with_cancel(command, input, timeout, &|| false)
 }
 
-fn spawn_with_cancel(
+pub(in crate::serve) fn spawn_with_cancel(
     mut command: Command,
     input: Option<&str>,
     timeout: Duration,

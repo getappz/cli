@@ -1014,7 +1014,7 @@ fn find_with_cancel(
             })?
         }
         None if forge == "azure-devops" => {
-            let run = azure_cli(cwd);
+            let run = azure_cli(cwd, cancelled);
             pick(&head, PAGE, |open| {
                 forges::azure(&run, url, &head.branch, open)
             })?
@@ -1083,12 +1083,20 @@ fn gitlab_cli<'a>(
     move |args| crate::serve::issues::gitlab::cli(cwd, &args, elsewhere, cancelled)
 }
 
-fn azure_cli(cwd: &Path) -> impl Fn(Vec<String>) -> Result<String, String> + use<> {
-    let api = crate::serve::issues::azure::api(cwd);
+fn azure_cli<'a>(
+    cwd: &Path,
+    cancelled: &'a (dyn Fn() -> bool + Sync),
+) -> impl Fn(Vec<String>) -> Result<String, String> + use<'a> {
+    let api = crate::serve::issues::azure::api_with_cancel(cwd, cancelled);
     move |args| {
-        api("az", json!({ "args": args }))
+        let result = api("az", json!({ "args": args }))
             .map(|out| out.as_str().unwrap_or_default().to_owned())
-            .map_err(|failure| failure.detail)
+            .map_err(|failure| failure.detail);
+        if cancelled() {
+            Err("git command canceled".into())
+        } else {
+            result
+        }
     }
 }
 
@@ -1159,6 +1167,12 @@ mod tests {
                 .join(format!("glab{}", std::env::consts::EXE_SUFFIX)),
         )
         .unwrap();
+        std::fs::copy(
+            &exe,
+            dir.path()
+                .join(format!("az{}", std::env::consts::EXE_SUFFIX)),
+        )
+        .unwrap();
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--ignored",
@@ -1186,6 +1200,8 @@ mod tests {
             return;
         }
         for (stage, cancel_final) in [
+            ("azure-list", false),
+            ("azure-list", true),
             ("gitlab-list", false),
             ("gitlab-list", true),
             ("remote", false),

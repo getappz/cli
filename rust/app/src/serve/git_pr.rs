@@ -574,20 +574,23 @@ impl Checkout<'_> {
     }
 
     /// The one remote a branch without an upstream was evidently pushed to.
-    fn published_remote(&self, branch: &str) -> Option<String> {
-        let commit =
-            |reference: &str| output(self.cwd, &["rev-parse", "--verify", "--quiet", reference]);
-        let local = commit(&format!("refs/heads/{branch}"))?;
-        let pushed: Vec<(&str, String)> = self
-            .remotes
-            .iter()
-            .filter_map(|(name, _)| {
-                Some((
-                    name.as_str(),
-                    commit(&format!("refs/remotes/{name}/{branch}"))?,
-                ))
-            })
-            .collect();
+    fn published_remote(
+        &self,
+        branch: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<String>, String> {
+        let commit = |reference: &str| {
+            self.output_with_cancel(&["rev-parse", "--verify", "--quiet", reference], cancelled)
+        };
+        let Some(local) = commit(&format!("refs/heads/{branch}"))? else {
+            return Ok(None);
+        };
+        let mut pushed = Vec::new();
+        for (name, _) in &self.remotes {
+            if let Some(oid) = commit(&format!("refs/remotes/{name}/{branch}"))? {
+                pushed.push((name.as_str(), oid));
+            }
+        }
         let exact: Vec<&str> = pushed
             .iter()
             .filter(|(_, oid)| *oid == local)
@@ -596,20 +599,28 @@ impl Checkout<'_> {
         let found = if exact.is_empty() {
             let mut behind = Vec::new();
             for (name, oid) in &pushed {
-                match git_cmd(self.cwd, &["merge-base", "--is-ancestor", oid, &local]) {
+                match super::git_vcs::git_run_cancelled(
+                    self.cwd,
+                    &["merge-base", "--is-ancestor", oid, &local],
+                    None,
+                    None,
+                    Duration::from_secs(60),
+                    cancelled,
+                ) {
                     Ok((0, _, _)) => behind.push(*name),
                     Ok((1, _, _)) => {}
-                    _ => return None,
+                    _ if cancelled() => return Err("git command canceled".into()),
+                    _ => return Ok(None),
                 }
             }
             behind
         } else {
             exact
         };
-        match found[..] {
+        Ok(match found[..] {
             [name] => Some(name.to_owned()),
             _ => None,
-        }
+        })
     }
 
     /// The head to look up, or `None` when the branch cannot have a pull request of its own.
@@ -621,7 +632,7 @@ impl Checkout<'_> {
         let branch = lookup.branch.as_str();
         let head = self.head_with_cancel(branch, lookup.upstream.as_deref(), None, cancelled)?;
         if (lookup.upstream.is_none() || head.remote.is_none())
-            && let Some(remote) = self.published_remote(branch)
+            && let Some(remote) = self.published_remote(branch, cancelled)?
             && head.remote.as_deref() != Some(remote.as_str())
         {
             return self
@@ -1188,6 +1199,12 @@ mod tests {
             ("unpublished-merge", true),
             ("unpublished-refs", false),
             ("unpublished-refs", true),
+            ("published-local", false),
+            ("published-local", true),
+            ("published-remote", false),
+            ("published-remote", true),
+            ("published-ancestor", false),
+            ("published-ancestor", true),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let folder = std::fs::canonicalize(dir.path()).unwrap();
@@ -1212,7 +1229,9 @@ mod tests {
                     &folder,
                     &Lookup {
                         branch: "child".into(),
-                        upstream: (!stage.starts_with("unpublished-")).then(|| {
+                        upstream: (!stage.starts_with("unpublished-")
+                            && !stage.starts_with("published-"))
+                        .then(|| {
                             if matches!(stage, "base" | "legacy-base" | "head-url" | "tracking") {
                                 "origin/other"
                             } else {

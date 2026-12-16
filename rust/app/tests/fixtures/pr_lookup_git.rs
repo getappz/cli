@@ -3,6 +3,55 @@ use std::io::{Read, Write};
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let stage = std::fs::read_to_string("blocked-stage").unwrap();
+    if stage.starts_with("published-") {
+        if args == ["remote", "-v"] {
+            println!("origin https://github.com/fixture/repository.git (fetch)");
+            return;
+        }
+        if args == ["config", "--get-regexp", r"^remote\..*\.gh-resolved$"] {
+            println!("remote.origin.gh-resolved base");
+            return;
+        }
+        if args == ["remote", "get-url", "origin"] {
+            println!("https://github.com/fixture/repository.git");
+            return;
+        }
+        if args == ["for-each-ref", "--count=1", "refs/remotes"] {
+            println!("refs/remotes/origin/other");
+            return;
+        }
+        if args == ["rev-parse", "--verify", "--quiet", "refs/heads/child"] {
+            if stage != "published-local" {
+                println!("local");
+                return;
+            }
+        } else if args
+            == [
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "refs/remotes/origin/child",
+            ]
+        {
+            if stage != "published-remote" {
+                println!("remote");
+                return;
+            }
+        } else if args != ["merge-base", "--is-ancestor", "remote", "local"] {
+            std::process::exit(1);
+        }
+        let mut socket =
+            std::net::TcpStream::connect(std::fs::read_to_string("child-address").unwrap())
+                .unwrap();
+        socket.write_all(b"started").unwrap();
+        let mut release = [0];
+        socket.read_exact(&mut release).unwrap();
+        assert_eq!(&release, b"p");
+        socket.write_all(b"alive").unwrap();
+        socket.read_exact(&mut release).unwrap();
+        // No published branch is found after the controlled probe completes.
+        std::process::exit(1);
+    }
     if stage.starts_with("unpublished-") {
         if args == ["config", "--get", "branch.child.remote"] {
             let marker = std::path::Path::new("head-read");

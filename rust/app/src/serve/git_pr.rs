@@ -1199,6 +1199,7 @@ mod tests {
             "gt-mutation",
             "cafe-auth-cancel",
             "cafe-auth-survivor",
+            "cafe-http",
             "fj-auth-cancel",
             "gt-auth-cancel",
             "fj-http-cancel",
@@ -1216,6 +1217,9 @@ mod tests {
                 if let Some(value) = std::env::var_os(name) {
                     command.env(name, value);
                 }
+            }
+            if mode == "cafe-http" {
+                command.env("CAFE_TOKEN", "fixture-token");
             }
             let result = command
                 .args([
@@ -1296,6 +1300,10 @@ mod tests {
             super::super::forge_probe::provider_info(&folder, &remote).unwrap()["kind"],
             if mode == "cafe" { "gitcafe" } else { "forgejo" }
         );
+        if mode == "cafe" && !credential {
+            gitcafe_http_fixture(&folder, listener);
+            return;
+        }
         if credential {
             std::fs::write(folder.join("hold-auth"), b"expected").unwrap();
         }
@@ -1511,6 +1519,106 @@ mod tests {
         let entry = CACHE.lock().unwrap().entries.remove(&key).unwrap();
         assert_eq!(entry.failures, 0);
         assert_eq!(folder.join("gt-api").exists(), mode == "gt");
+    }
+
+    fn gitcafe_http_fixture(folder: &Path, listener: std::net::TcpListener) {
+        use crate::serve::issues::gitcafe::FIXTURE_AGENT;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use std::io::{Read, Write};
+        let certificate =
+            CertificateDer::from(include_bytes!("../../tests/fixtures/gitcafe-cert.der").to_vec());
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(certificate.clone()).unwrap();
+        let tls = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let address = listener.local_addr().unwrap();
+        let agent = ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout(Duration::from_secs(5))
+            .resolver(move |host: &str| {
+                assert_eq!(host, "git.cafe:443");
+                Ok(vec![address])
+            })
+            .tls_config(Arc::new(tls))
+            .build();
+        assert!(FIXTURE_AGENT.set(agent).is_ok());
+        let server = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![certificate],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                        include_bytes!("../../tests/fixtures/gitcafe-key.der").to_vec(),
+                    )),
+                )
+                .unwrap(),
+        );
+        let folder = folder.to_path_buf();
+        let worker = std::thread::spawn(move || {
+            find_with_cancel(
+                &folder,
+                &Lookup {
+                    branch: "child".into(),
+                    upstream: Some("origin/child".into()),
+                    default: None,
+                },
+                &|| false,
+            )
+        });
+        // An empty historical list finishes the actual lookup without a second open-only read.
+        for open in [false] {
+            listener.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "canonical GitCafe request not received"
+                        );
+                        std::thread::yield_now();
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            socket
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut socket = rustls::StreamOwned::new(
+                rustls::ServerConnection::new(server.clone()).unwrap(),
+                socket,
+            );
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                socket.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            assert_eq!(socket.conn.server_name(), Some("git.cafe"));
+            let request = String::from_utf8(request).unwrap();
+            assert!(
+                request.starts_with("GET /api/repos/fixture/repository/pulls?"),
+                "{request}"
+            );
+            assert_eq!(request.contains("state=open"), open);
+            let headers = request.to_ascii_lowercase();
+            assert!(headers.contains("\r\nhost: git.cafe\r\n"));
+            assert!(headers.contains("\r\nauthorization: bearer fixture-token\r\n"));
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"items\":[]}").unwrap();
+            socket.flush().unwrap();
+        }
+        assert!(worker.join().unwrap().unwrap().pr.is_null());
     }
 
     #[test]

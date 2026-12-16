@@ -20,6 +20,11 @@ const BODY_LIMIT: u64 = 8_000_000;
 const TIMEOUT: Duration = Duration::from_secs(30);
 const TOKEN_TTL: Duration = Duration::from_secs(300);
 
+// Only the isolated lookup test installs an agent; production has no routing or trust override.
+#[cfg(test)]
+pub(in crate::serve) static FIXTURE_AGENT: std::sync::OnceLock<ureq::Agent> =
+    std::sync::OnceLock::new();
+
 pub(crate) fn capabilities() -> Value {
     json!({"create":false,"edit":false,"comment":false,"labels":false,"assignees":false,
         "reactions":false,"templates":false,"linkedPullRequests":false,"events":false,
@@ -174,6 +179,8 @@ pub(in crate::serve) fn exchange(
         .redirects(0)
         .timeout(TIMEOUT)
         .build();
+    #[cfg(test)]
+    let agent = FIXTURE_AGENT.get().cloned().unwrap_or(agent);
     let mut url = Url::parse(&format!("{origin}{prefix}{path}")).ok()?;
     let send = |url: &Url| {
         let request = agent

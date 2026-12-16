@@ -151,6 +151,7 @@ mod tests {
         }).unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["type"], "turn");
+        assert_eq!(events[0]["turn"], "new");
         agents.parents.insert("child".into(), "outer".into());
         agents.idle_notification(&json!({"method":"model/rerouted","params":{"threadId":"child","toModel":"nested"}})).unwrap();
         agents.next_turn();
@@ -1121,7 +1122,7 @@ impl Subagents {
                 }
                 self.working.insert(thread.to_owned());
                 if known {
-                    event(json!({"type":"turn","thread":thread}), emit)?;
+                    event(json!({"type":"turn","thread":thread,"turn":params["turn"]["id"]}), emit)?;
                     if let Some(pending) = self.pending.remove(thread) {
                         for (method, params) in pending {
                             if params["turnId"].as_str() == self.active_turns.get(thread).map(String::as_str) {
@@ -1151,7 +1152,7 @@ impl Subagents {
                         _ => "failed",
                     };
                     event(
-                        json!({"type":"status","thread":thread,"status":status}),
+                        json!({"type":"status","thread":thread,"turn":params["turn"]["id"],"status":status}),
                         emit,
                     )?;
                 }

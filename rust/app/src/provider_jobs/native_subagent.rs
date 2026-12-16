@@ -40,7 +40,7 @@ fn save_task(tx: &Transaction, task: &Value, at: &str) -> Result<()> {
 fn save_node(tx: &Transaction, node: &Value, at: &str) -> Result<()> {
     tx.execute(
         "INSERT INTO orchestration_v2_projection_nodes(node_id,thread_id,run_id,root_node_id,kind,status,started_at,completed_at,payload_json)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(node_id) DO UPDATE SET status=excluded.status,
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(node_id) DO UPDATE SET status=excluded.status,started_at=excluded.started_at,
            completed_at=excluded.completed_at,payload_json=excluded.payload_json",
         params![node["id"].as_str(), node["threadId"].as_str(), node["runId"].as_str(), node["rootNodeId"].as_str(),
             node["kind"].as_str(), node["status"].as_str(), node["startedAt"].as_str(), node["completedAt"].as_str(),
@@ -80,6 +80,37 @@ fn next_ordinal(tx: &Transaction, thread: &str) -> Result<i64> {
         [thread], |row| row.get(0))?)
 }
 
+pub(super) fn context(tx: &Transaction, task: &Value) -> Result<(String, Option<String>)> {
+    let current: Option<(String, String)> = tx.query_row(
+        "SELECT node_id,provider_turn_id FROM orchestration_v2_projection_provider_turns WHERE provider_thread_id=?1 ORDER BY ordinal DESC LIMIT 1",
+        [task["providerThreadId"].as_str()], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    Ok(match current {
+        Some((root, turn)) => (root, Some(turn)),
+        None => (format!("{}:thread-root", task["id"].as_str().unwrap_or_default()), None),
+    })
+}
+
+fn start_turn(tx: &Transaction, task: &Value, native: &str, at: &str) -> Result<bool> {
+    let thread = task["providerThreadId"].as_str().unwrap_or_default();
+    let child = task["childThreadId"].as_str().unwrap_or_default();
+    let turn = format!("{thread}:native-turn:{native}");
+    if record(tx, "SELECT payload_json FROM orchestration_v2_projection_provider_turns WHERE provider_turn_id=?1", &turn)?.is_some() {
+        return Ok(false);
+    }
+    let ordinal: i64 = tx.query_row("SELECT coalesce(max(ordinal),0)+1 FROM orchestration_v2_projection_provider_turns WHERE provider_thread_id=?1", [thread], |r| r.get(0))?;
+    let root = if ordinal == 1 { format!("{}:thread-root", task["id"].as_str().unwrap_or_default()) } else { format!("node:{turn}") };
+    let payload = json!({"id":turn,"providerThreadId":thread,"nodeId":root,"runAttemptId":null,
+        "nativeTurnRef":{"driver":"codex","nativeId":native,"strength":"strong"},"ordinal":ordinal,
+        "status":"running","startedAt":at,"completedAt":null});
+    tx.execute("INSERT INTO orchestration_v2_projection_provider_turns(provider_turn_id,thread_id,provider_thread_id,node_id,run_attempt_id,ordinal,status,started_at,completed_at,payload_json) VALUES (?1,?2,?3,?4,NULL,?5,'running',?6,NULL,?7)",
+        params![turn, child, thread, root, ordinal, at, payload.to_string()])?;
+    projection::event(tx, child, None, "provider-turn.updated", &payload, at)?;
+    save_node(tx, &json!({"id":root,"threadId":child,"runId":null,"parentNodeId":null,"rootNodeId":root,
+        "kind":"root_turn","status":"running","countsForRun":false,"providerThreadId":thread,"providerTurnId":turn,
+        "nativeItemRef":null,"runtimeRequestId":null,"checkpointScopeId":null,"startedAt":at,"completedAt":null}), at)?;
+    Ok(true)
+}
+
 /// A message in the child thread, which has no run of its own.
 fn message(
     tx: &Transaction,
@@ -91,11 +122,11 @@ fn message(
     at: &str,
 ) -> Result<()> {
     let child = task["childThreadId"].as_str().unwrap_or_default();
-    let task_id = task["id"].as_str().unwrap_or_default();
+    let (node, turn) = context(tx, task)?;
+    let task_id = turn.as_deref().unwrap_or_else(|| task["id"].as_str().unwrap_or_default());
     let mid = format!("message:{task_id}:native-item:{native_item}");
     let item_id = format!("turn-item:{task_id}:native-item:{native_item}");
     let user = role == "user";
-    let node = format!("{}:thread-root", task["id"].as_str().unwrap_or_default());
     let previous = record(tx, "SELECT payload_json FROM orchestration_v2_projection_messages WHERE message_id=?1", &mid)?;
     if streaming && previous.as_ref().is_some_and(|message| message["streaming"] == false) {
         return Ok(());
@@ -131,7 +162,7 @@ fn message(
         None => next_ordinal(tx, child)?,
     };
     let mut item = json!({"id":item_id,"threadId":child,"runId":null,"nodeId":node,
-        "providerThreadId":task["providerThreadId"],"providerTurnId":null,"nativeItemRef":
+        "providerThreadId":task["providerThreadId"],"providerTurnId":turn,"nativeItemRef":
         {"driver":"codex","nativeId":native_item,"strength":"strong"},"parentItemId":null,"ordinal":ordinal,
         "type":if user { "user_message" } else { "assistant_message" },"status":if streaming { "running" } else { "completed" },"title":null,
         "startedAt":started,"completedAt":if streaming { Value::Null } else { json!(at) },"updatedAt":at,"messageId":mid,"text":text});
@@ -149,15 +180,41 @@ fn message(
 
 /// Writes the task's status to its timeline item, parent node, child root and provider thread.
 fn save_state(tx: &Transaction, task: &Value, at: &str) -> Result<()> {
+    let (child_root, turn) = context(tx, task)?;
     if !active(&task["status"]) {
         let open: Vec<String> = tx.prepare(
             "SELECT json_extract(payload_json,'$.nativeItemRef.nativeId') FROM orchestration_v2_projection_turn_items
-             WHERE thread_id=?1 AND type='assistant_message' AND status='running'")?
-            .query_map([task["childThreadId"].as_str()], |row| row.get(0))?
+             WHERE thread_id=?1 AND node_id=?2 AND type='assistant_message' AND status='running'")?
+            .query_map(params![task["childThreadId"].as_str(), child_root], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         for native_item in open {
             message(tx, task, &native_item, "assistant", "", false, at)?;
         }
+    }
+    if let Some(turn) = turn {
+        if !active(&task["status"]) {
+            let open: Vec<String> = tx.prepare("SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id=?1 AND json_extract(payload_json,'$.providerTurnId')=?2 AND status IN ('pending','running','waiting')")?
+                .query_map(params![task["childThreadId"].as_str(), turn], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            for raw in open {
+                let mut item: Value = serde_json::from_str(&raw)?;
+                item["status"] = task["status"].clone();
+                item["completedAt"] = task["completedAt"].clone();
+                item["updatedAt"] = at.into();
+                if item.get("streaming").is_some() { item["streaming"] = false.into(); }
+                if let Some(mut node) = record(tx, "SELECT payload_json FROM orchestration_v2_projection_nodes WHERE node_id=?1", item["nodeId"].as_str().unwrap_or_default())? {
+                    node["status"] = task["status"].clone();
+                    node["completedAt"] = task["completedAt"].clone();
+                    save_node(tx, &node, at)?;
+                }
+                save_item(tx, &item, at)?;
+            }
+        }
+        let mut payload = record(tx, "SELECT payload_json FROM orchestration_v2_projection_provider_turns WHERE provider_turn_id=?1", &turn)?.unwrap();
+        payload["status"] = task["status"].clone();
+        payload["completedAt"] = task["completedAt"].clone();
+        tx.execute("UPDATE orchestration_v2_projection_provider_turns SET status=?2,completed_at=?3,payload_json=?4 WHERE provider_turn_id=?1",
+            params![turn, task["status"].as_str(), task["completedAt"].as_str(), payload.to_string()])?;
+        projection::event(tx, task["childThreadId"].as_str().unwrap_or_default(), None, "provider-turn.updated", &payload, at)?;
     }
     save_task(tx, task, at)?;
     let id = task["id"].as_str().unwrap_or_default();
@@ -166,7 +223,7 @@ fn save_state(tx: &Transaction, task: &Value, at: &str) -> Result<()> {
     } else {
         task["status"].clone()
     };
-    for node_id in [id.to_owned(), format!("{id}:thread-root")] {
+    for node_id in [id.to_owned(), child_root] {
         if let Some(mut node) = record(
             tx,
             "SELECT payload_json FROM orchestration_v2_projection_nodes WHERE node_id=?1",
@@ -254,7 +311,7 @@ fn spawn(
     let owner = owner_thread(&tid, change);
     if owner != tid {
         let root: String = tx.query_row(
-            "SELECT node_id FROM orchestration_v2_projection_nodes WHERE thread_id=?1 AND kind='root_turn'",
+            "SELECT node_id FROM orchestration_v2_projection_nodes WHERE thread_id=?1 AND kind='root_turn' ORDER BY rowid DESC LIMIT 1",
             [&owner], |row| row.get(0))?;
         run["rootNodeId"] = root.into();
     }
@@ -463,8 +520,10 @@ pub(super) fn apply(
             task["updatedAt"] = at.into();
             save_task(tx, &task, at)
         }
-        // Only a new turn may reopen a finished child.
-        Some("turn") if !active(&task["status"]) => {
+        Some("turn") => {
+            if let Some(turn) = change["turn"].as_str().filter(|t| !t.is_empty()) {
+                if !start_turn(tx, &task, turn, at)? { return Ok(()); }
+            }
             task["status"] = "running".into();
             task["result"] = Value::Null;
             task["completedAt"] = Value::Null;
@@ -479,6 +538,10 @@ pub(super) fn apply(
             save_state(tx, &task, at)
         }
         Some("status") => {
+            if let Some(native) = change["turn"].as_str() {
+                let expected = format!("{}:native-turn:{native}", task["providerThreadId"].as_str().unwrap_or_default());
+                if context(tx, &task)?.1.as_deref() != Some(expected.as_str()) { return Ok(()); }
+            }
             let settled = !active(&task["status"]);
             let next = &change["status"];
             if settled && active(next) {
@@ -509,13 +572,13 @@ pub(super) fn apply(
             let status = if streaming { "running" } else { "completed" };
             let completed = if streaming { Value::Null } else { json!(at) };
             let child = task["childThreadId"].as_str().unwrap_or_default();
-            let root = format!("{}:thread-root", task["id"].as_str().unwrap_or_default());
+            let (root, turn) = context(tx, &task)?;
             if !streaming {
                 let pending = tx.prepare(
                     "SELECT payload_json FROM orchestration_v2_projection_turn_items
                      WHERE thread_id=?1 AND type='reasoning' AND json_extract(payload_json,'$.nativeItemRef.nativeId')=?2
-                     AND json_extract(payload_json,'$.streaming')=1")?
-                    .query_map(params![child, native_item], |row| row.get::<_, String>(0))?
+                     AND json_extract(payload_json,'$.providerTurnId') IS ?3 AND json_extract(payload_json,'$.streaming')=1")?
+                    .query_map(params![child, native_item, turn], |row| row.get::<_, String>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 for raw in pending {
                     let mut item: Value = serde_json::from_str(&raw)?;
@@ -537,7 +600,7 @@ pub(super) fn apply(
                 for (index, part) in change[stream].as_array().into_iter().flatten().enumerate() {
                     let Some(text) = part.as_str().filter(|text| !text.is_empty()) else { continue };
                     let index = change["index"].as_u64().unwrap_or(index as u64);
-                    let id = format!("{}:reasoning:{native_item}:{stream}:{index}", task["id"].as_str().unwrap_or_default());
+                    let id = format!("{}:reasoning:{native_item}:{stream}:{index}", turn.as_deref().unwrap_or_else(|| task["id"].as_str().unwrap_or_default()));
                     let item_id = format!("turn-item:{id}");
                     let previous = record(tx,
                         "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE turn_item_id=?1", &item_id)?;
@@ -557,10 +620,10 @@ pub(super) fn apply(
                     let native_ref = json!({"driver":"codex","nativeId":native_item,"strength":"strong"});
                     save_node(tx, &json!({"id":id,"threadId":child,"runId":null,"parentNodeId":root,
                         "rootNodeId":root,"kind":"reasoning","status":status,"countsForRun":false,
-                        "providerThreadId":task["providerThreadId"],"providerTurnId":null,"nativeItemRef":native_ref,
+                        "providerThreadId":task["providerThreadId"],"providerTurnId":turn,"nativeItemRef":native_ref,
                         "runtimeRequestId":null,"checkpointScopeId":null,"startedAt":started,"completedAt":completed}), at)?;
                     save_item(tx, &json!({"id":item_id,"threadId":child,"runId":null,"nodeId":id,
-                        "providerThreadId":task["providerThreadId"],"providerTurnId":null,"nativeItemRef":native_ref,
+                        "providerThreadId":task["providerThreadId"],"providerTurnId":turn,"nativeItemRef":native_ref,
                         "parentItemId":null,"ordinal":ordinal,"type":"reasoning","status":status,"title":null,
                         "startedAt":started,"completedAt":completed,"updatedAt":at,"text":text,"streaming":streaming}), at)?;
                 }
@@ -577,7 +640,8 @@ pub(super) fn apply(
             if change["final"] == false || change["streaming"] == true {
                 return Ok(());
             }
-            let mid = format!("message:{}:native-item:{native_item}", task["id"].as_str().unwrap_or_default());
+            let (_, turn) = context(tx, &task)?;
+            let mid = format!("message:{}:native-item:{native_item}", turn.as_deref().unwrap_or_else(|| task["id"].as_str().unwrap_or_default()));
             if let Some(message) = record(tx, "SELECT payload_json FROM orchestration_v2_projection_messages WHERE message_id=?1", &mid)? {
                 task["result"] = message["text"].clone();
             }
@@ -619,6 +683,102 @@ pub(super) fn end(tx: &Transaction, rid: &str, outcome: &str, at: &str) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consecutive_child_turns_keep_projection_ownership() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        crate::migrations::startup::standalone(&dir.join("statev2.sqlite"), |_| Ok(())).unwrap();
+        let _workers = prepare(dir, None).unwrap();
+        let mut db = open(dir).unwrap();
+        let tx = db.transaction().unwrap();
+        let selected = json!({"instanceId":"codex","model":"gpt-5","options":[{"id":"reasoningEffort","value":"high"}]});
+        let at = now();
+        projection::create_thread(
+            &tx,
+            "thread",
+            "project",
+            "Thread",
+            &selected,
+            "codex",
+            "approval-required",
+            "default",
+            "web",
+            None,
+            None,
+            None,
+            None,
+            &at,
+        )
+        .unwrap();
+        projection::create_run(
+            &tx, "thread", "run", "message", &selected, "codex", "running", false, None, &at,
+        )
+        .unwrap();
+        let native =
+            provider_turn::start(&tx, "run", Provider::Codex, "codex", "parent", &at).unwrap();
+        let apply = |change: Value| apply(&tx, "run", &native, &change, &at).unwrap();
+        for child in ["one", "two"] {
+            apply(json!({"type":"spawn","thread":child,"item":child,"toolCall":child}));
+        }
+        let snapshot = |table: &str, thread: &str| -> Vec<String> {
+            tx.prepare(&format!("SELECT payload_json FROM orchestration_v2_projection_{table} WHERE thread_id=?1 ORDER BY payload_json"))
+                .unwrap().query_map([thread], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+        };
+        let parent = snapshot("provider_turns", "thread");
+        let sibling = snapshot("nodes", "thread:subagent:thread:two");
+        let child = "thread:subagent:thread:one";
+        let mut roots = Vec::new();
+        let mut first_items = Vec::new();
+        for (index, turn) in ["first", "second"].into_iter().enumerate() {
+            apply(json!({"type":"turn","thread":"one","turn":turn}));
+            if index == 1 {
+                let running = snapshot("provider_turns", child);
+                apply(json!({"type":"status","thread":"one","turn":"first","status":"failed"}));
+                assert_eq!(snapshot("provider_turns", child), running);
+            }
+            apply(json!({"type":"work","thread":"one","work":{"id":"reused","type":"command_execution","command":"echo ok","status":"in_progress"}}));
+            apply(json!({"type":"reasoning","thread":"one","item":"reused","summary":["thinking"],"streaming":true}));
+            apply(json!({"type":"message","thread":"one","item":"reused","text":turn,"streaming":true}));
+            apply(json!({"type":"status","thread":"one","status":"completed"}));
+            let turns = snapshot("provider_turns", child);
+            assert_eq!(turns.len(), index + 1);
+            let projected: Value = turns.iter().map(|s| serde_json::from_str::<Value>(s).unwrap())
+                .find(|v| v["nativeTurnRef"]["nativeId"] == turn).unwrap();
+            assert!(projected["runAttemptId"].is_null());
+            assert_eq!(projected["status"], "completed");
+            assert_eq!(projected["ordinal"], index + 1);
+            let root = projected["nodeId"].as_str().unwrap().to_owned();
+            assert!(!roots.contains(&root));
+            roots.push(root.clone());
+            let node = record(&tx, "SELECT payload_json FROM orchestration_v2_projection_nodes WHERE node_id=?1", &root).unwrap().unwrap();
+            assert_eq!(node["status"], "completed");
+            assert_eq!(node["providerTurnId"], projected["id"]);
+            let items: Vec<Value> = snapshot("turn_items", child).iter().map(|s| serde_json::from_str(s).unwrap()).filter(|v: &Value| v["providerTurnId"] == projected["id"]).collect();
+            assert_eq!(items.len(), 3);
+            assert!(items.iter().all(|v| v["status"] == "completed" && v["runId"].is_null()));
+            let reply = items.iter().find(|v| v["type"] == "assistant_message").unwrap();
+            assert_eq!(reply["text"], turn);
+            assert_eq!(reply["nodeId"], root);
+            assert_eq!(reply["streaming"], false);
+            for item in &items {
+                let node = record(&tx, "SELECT payload_json FROM orchestration_v2_projection_nodes WHERE node_id=?1", item["nodeId"].as_str().unwrap()).unwrap().unwrap();
+                assert_eq!(node["rootNodeId"], root);
+                assert_eq!(node["providerTurnId"], projected["id"]);
+            }
+            if index == 0 {
+                first_items = items.clone();
+            } else {
+                let all: Vec<Value> = snapshot("turn_items", child).iter().map(|s| serde_json::from_str(s).unwrap()).collect();
+                assert!(first_items.iter().all(|item| all.contains(item)));
+            }
+            let finished = snapshot("provider_turns", child);
+            apply(json!({"type":"turn","thread":"one","turn":turn}));
+            assert_eq!(snapshot("provider_turns", child), finished);
+        }
+        assert_eq!(snapshot("provider_turns", "thread"), parent);
+        assert_eq!(snapshot("nodes", "thread:subagent:thread:two"), sibling);
+    }
 
     #[test]
     fn continuing_child_approval_cannot_use_the_new_root_run() {

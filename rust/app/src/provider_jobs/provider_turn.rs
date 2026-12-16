@@ -230,7 +230,7 @@ pub(super) fn item(tx: &Transaction, rid: &str, native: &Native, item: &Value, a
 }
 
 pub(super) fn child_item(tx: &Transaction, task: &Value, item: &Value, at: &str) -> Result<()> {
-    let native = Native { thread: task["providerThreadId"].as_str().unwrap_or_default().into(), turn: String::new(), driver: "codex" };
+    let native = Native { thread: task["providerThreadId"].as_str().unwrap_or_default().into(), turn: super::native_subagent::context(tx, task)?.1.unwrap_or_default(), driver: "codex" };
     project_item(tx, task["id"].as_str().unwrap_or_default(), &native, item, Some(task), at)
 }
 
@@ -317,14 +317,15 @@ fn project_item(tx: &Transaction, rid: &str, native: &Native, item: &Value, chil
         Some(task) => task["childThreadId"].as_str().unwrap_or_default().into(),
         None => tx.query_row("SELECT thread_id FROM orchestration_v2_projection_runs WHERE run_id=?1", [rid], |r| r.get(0))?,
     };
-    let root = if child.is_some() { format!("{rid}:thread-root") } else { root(rid) };
+    let root = match child { Some(task) => super::native_subagent::context(tx, task)?.0, None => root(rid) };
     let run = child.is_none().then_some(rid);
-    let turn = child.is_none().then_some(native.turn.as_str());
+    let turn = (!native.turn.is_empty()).then_some(native.turn.as_str());
     let ended = (!matches!(status, "pending" | "running" | "waiting")).then_some(at);
     // A node has no pending state of its own.
     let node_status = if status == "pending" { "running" } else { status };
     for (native_item, kind, node_kind, fields) in entries {
-        let key = format!("{rid}:{native_item}");
+        let owner = if child.is_some() && !native.turn.is_empty() { native.turn.as_str() } else { rid };
+        let key = format!("{owner}:{native_item}");
         let node = format!("node:provider:{}:native-item:{key}", native.driver);
         let item_id = format!("turn-item:provider:{}:native-item:{key}", native.driver);
         let item_ref = native_ref(native.driver, Some(&native_item), "strong");

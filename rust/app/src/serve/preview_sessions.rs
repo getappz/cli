@@ -87,24 +87,35 @@ impl Sessions {
         if profile == "incognito" {
             return Ok(Value::Null);
         }
-        self.with_profile_storage(profile, || remove_profile_storage(dir, profile))
+        self.clear_profile_storage(profile, || remove_profile_storage(dir, profile))
     }
 
-    fn with_profile_storage<T>(&self, profile: &str, operation: impl FnOnce() -> T) -> T {
+    fn clear_profile_storage(&self, profile: &str, operation: impl FnOnce() -> Reply) -> Reply {
         let owner = self.profile_storage_owner(profile);
-        let _lease = owner.lock().unwrap();
-        operation()
+        owner.clear(operation)
     }
 
-    fn profile_storage_owner(&self, profile: &str) -> Arc<Mutex<()>> {
+    fn profile_storage_owner(&self, profile: &str) -> Arc<ProfileStorage> {
         let mut owners = self.storage_owners.lock().unwrap();
         owners.retain(|_, owner| owner.strong_count() > 0);
         if let Some(owner) = owners.get(profile).and_then(Weak::upgrade) {
             return owner;
         }
-        let owner = Arc::new(Mutex::new(()));
+        let owner = Arc::new(ProfileStorage::default());
         owners.insert(profile.to_owned(), Arc::downgrade(&owner));
         owner
+    }
+}
+
+#[derive(Default)]
+struct ProfileStorage {
+    result: Mutex<Option<Reply>>,
+}
+
+impl ProfileStorage {
+    fn clear(&self, operation: impl FnOnce() -> Reply) -> Reply {
+        let mut result = self.result.lock().unwrap();
+        result.get_or_insert_with(operation).clone()
     }
 }
 
@@ -150,7 +161,7 @@ pub(super) struct Sessions {
     epoch: String,
     state: Mutex<State>,
     profiles: Mutex<profiles::Profiles>,
-    storage_owners: Mutex<HashMap<String, Weak<Mutex<()>>>>,
+    storage_owners: Mutex<HashMap<String, Weak<ProfileStorage>>>,
 }
 
 #[derive(Default)]
@@ -626,16 +637,22 @@ mod tests {
     fn profile_storage_operations_share_an_owner_without_blocking_other_profiles() {
         let sessions = Sessions::default();
         let owner = sessions.profile_storage_owner("work/team");
-        sessions.with_profile_storage("work/team", || {
-            assert!(
-                owner.try_lock().is_err(),
-                "same profile storage was not exclusively owned"
-            );
-            sessions.with_profile_storage("other", || {
-                assert!(owner.try_lock().is_err());
-            });
-        });
-        assert!(owner.try_lock().is_ok());
+        sessions
+            .clear_profile_storage("work/team", || {
+                assert!(
+                    owner.result.try_lock().is_err(),
+                    "same profile storage was not exclusively owned"
+                );
+                sessions
+                    .clear_profile_storage("other", || {
+                        assert!(owner.result.try_lock().is_err());
+                        Ok(Value::Null)
+                    })
+                    .unwrap();
+                Ok(Value::Null)
+            })
+            .unwrap();
+        assert!(owner.result.try_lock().is_ok());
         let retained = sessions.profile_storage_owner("work/team");
         assert!(Arc::ptr_eq(&owner, &retained));
         drop(owner);
@@ -648,6 +665,29 @@ mod tests {
                 .unwrap()
                 .contains_key("work/team")
         );
+    }
+
+    #[test]
+    fn overlapping_profile_clears_share_results_until_final_release() {
+        let sessions = Sessions::default();
+        for result in [Ok(Value::Null), Err(json!({"cause":"locked"}))] {
+            let first = sessions.profile_storage_owner("work/team");
+            let survivor = sessions.profile_storage_owner("work/team");
+            assert_eq!(first.clear(|| result.clone()), result);
+            drop(first);
+            assert_eq!(
+                survivor.clear(|| panic!("overlapping clear repeated deletion")),
+                result
+            );
+            sessions
+                .clear_profile_storage("other", || Ok(Value::Null))
+                .unwrap();
+            drop(survivor);
+            assert_eq!(
+                sessions.clear_profile_storage("work/team", || Ok(json!("fresh"))),
+                Ok(json!("fresh"))
+            );
+        }
     }
 
     #[test]

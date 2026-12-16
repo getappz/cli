@@ -116,10 +116,16 @@ mod tests {
             assert!(agents.approval_owner(&json!({"threadId":"child","turnId":"stale"}), false).is_none());
         }
         assert!(pool.take(&key).is_none(), "pending response must retain its process");
+        pool.idle.lock().unwrap()[0].since = Instant::now() - super::super::IDLE_TIMEOUT;
+        pool.prune();
+        assert_eq!(pool.idle.lock().unwrap().len(), 1, "lease expiry killed a pending child response");
         pool.poll_idle(|_, _, _| Ok(()), |thread, ordinal, id| {
             assert_eq!((thread, ordinal, id), ("original-app-thread", 7, request.as_str()));
             Ok(Some(json!({"decision":"accept"})))
         }).unwrap();
+        pool.idle.lock().unwrap()[0].since = Instant::now() - super::super::IDLE_TIMEOUT;
+        pool.prune();
+        assert_eq!(pool.idle.lock().unwrap().len(), 1, "lease expiry killed a working child");
         let mut idle = pool.idle.lock().unwrap().pop_front().unwrap();
         let id = idle.server.next_id();
         let verified = idle.server.request(json!({"id":id,"method":"fixture/verify"}), id,
@@ -138,7 +144,18 @@ mod tests {
         assert!(events.iter().any(|event| matches!(event, Event::Subagent(value) if value["type"] == "status" && value["thread"] == "child" && value["status"] == "completed")));
         assert_eq!(events.iter().filter(|event| matches!(event, Event::Request { .. })).count(), 1);
         assert!(pool.take(&key).is_none(), "completed children still retain their originating owner");
-        pool.idle.lock().unwrap().pop_front().unwrap().server.finish_lookup_fixture();
+        let (_survivor_dir, survivor) = lookup_server();
+        pool.put(key.clone(), survivor, "other-parent".into(), "other-app-thread", 8, Subagents::default());
+        {
+            let mut idle = pool.idle.lock().unwrap();
+            idle[0].since = Instant::now() - super::super::IDLE_TIMEOUT;
+            assert!(idle[1].ready(&mut || true));
+        }
+        pool.prune();
+        let mut idle = pool.idle.lock().unwrap();
+        assert_eq!(idle.len(), 1, "settled child lease must expire independently");
+        assert_eq!(idle[0].thread_id, "other-app-thread");
+        idle.pop_front().unwrap().server.finish_lookup_fixture();
     }
 
     #[test]

@@ -172,6 +172,11 @@ impl Pool {
         // Drop expired processes outside the lock so checkout never waits on process teardown.
         let expired: VecDeque<_> = {
             let mut idle = self.idle.lock().unwrap();
+            for entry in idle.iter_mut() {
+                if !entry.subagents.idle() || !entry.requests.is_empty() || !entry.events.is_empty() || !entry.deferred_frames.is_empty() {
+                    entry.since = Instant::now();
+                }
+            }
             let (expired, kept) = std::mem::take(&mut *idle).into_iter().partition(|entry| entry.since.elapsed() >= IDLE_TIMEOUT);
             *idle = kept;
             expired

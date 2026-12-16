@@ -215,7 +215,6 @@ pub(crate) fn prepare(
                 while !stop.load(Ordering::Acquire) {
                     if Instant::now() >= check_rebases_at {
                         let _ = check_rebases(&dir);
-                        codex.prune();
                         if let Err(error) = codex.poll_idle(|tid, ordinal, event| {
                             let projection_thread = tid.to_owned();
                             let (tid, event) = (tid.to_owned(), event.clone());
@@ -250,6 +249,7 @@ pub(crate) fn prepare(
                         }) {
                             eprintln!("Could not service idle Codex activity: {error}");
                         }
+                        codex.prune();
                         compactions.dispatch_due(&dir);
                         if let Err(error) = super::delegation::sweep_changed(&dir, &mut swept_tasks) {
                             eprintln!("Could not settle delegated tasks: {error}");

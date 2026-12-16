@@ -1014,7 +1014,8 @@ fn find_with_cancel(
             })?
         }
         None if forge == "azure-devops" => {
-            let run = azure_cli(cwd, cancelled);
+            let run =
+                |args: Vec<String>| super::issues::azure::list_pull_requests(cwd, &args, cancelled);
             pick(&head, PAGE, |open| {
                 forges::azure(&run, url, &head.branch, open)
             })?
@@ -1089,23 +1090,6 @@ fn gitlab_cli<'a>(
         .filter_map(split_remote)
         .any(|(host, _, _)| host.split(':').next() != Some(default.as_str()));
     move |args| crate::serve::issues::gitlab::cli(cwd, &args, elsewhere, cancelled)
-}
-
-fn azure_cli<'a>(
-    cwd: &Path,
-    cancelled: &'a (dyn Fn() -> bool + Sync),
-) -> impl Fn(Vec<String>) -> Result<String, String> + use<'a> {
-    let api = crate::serve::issues::azure::api_with_cancel(cwd, cancelled);
-    move |args| {
-        let result = api("az", json!({ "args": args }))
-            .map(|out| out.as_str().unwrap_or_default().to_owned())
-            .map_err(|failure| failure.detail);
-        if cancelled() {
-            Err("git command canceled".into())
-        } else {
-            result
-        }
-    }
 }
 
 fn find_github(
@@ -2049,7 +2033,14 @@ mod tests {
             return;
         }
         hosted_http_lookup_fixture();
-        gitlab_output_drain_fixture();
+        output_drain_fixture(
+            "gitlab-output",
+            "GitLab CLI is not authenticated. Run `glab auth login` and retry.",
+        );
+        output_drain_fixture(
+            "azure-output",
+            "Azure DevOps CLI is not authenticated. Run `az devops login` and retry.",
+        );
         for (stage, cancel_final) in [
             ("origin-token", true),
             ("origin-token", false),
@@ -2187,7 +2178,7 @@ mod tests {
         }
     }
 
-    fn gitlab_output_drain_fixture() {
+    fn output_drain_fixture(stage: &str, auth_failure: &str) {
         use std::io::{Read, Write};
         use std::sync::mpsc;
 
@@ -2216,7 +2207,7 @@ mod tests {
         let listener = runtime
             .block_on(async { tokio::net::TcpListener::bind("127.0.0.1:0").await })
             .unwrap();
-        std::fs::write(folder.join("blocked-stage"), "gitlab-output").unwrap();
+        std::fs::write(folder.join("blocked-stage"), stage).unwrap();
         std::fs::write(
             folder.join("child-address"),
             listener.local_addr().unwrap().to_string(),
@@ -2261,7 +2252,7 @@ mod tests {
             assert_eq!(
                 released,
                 Ok(true),
-                "GitLab read kept draining inherited output"
+                "{stage} read kept draining inherited output"
             );
             let closed = socket.read(&mut [0]);
             assert!(
@@ -2278,10 +2269,7 @@ mod tests {
             assert_eq!(entry.found.pr, json!({"number":37}));
         }
         std::fs::write(folder.join("retry"), "denied").unwrap();
-        assert_eq!(
-            find(&folder, &lookup).err().as_deref(),
-            Some("GitLab CLI is not authenticated. Run `glab auth login` and retry.")
-        );
+        assert_eq!(find(&folder, &lookup).err().as_deref(), Some(auth_failure));
         std::fs::write(folder.join("retry"), "success").unwrap();
         assert!(load(&folder, &lookup, &key).pr.is_null());
         assert_eq!(CACHE.lock().unwrap().entries[&key].failures, 0);

@@ -183,9 +183,10 @@ fn main() {
     }
     if matches!(
         stage.as_str(),
-        "gitlab-list" | "gitlab-output" | "azure-list"
+        "gitlab-list" | "gitlab-output" | "azure-list" | "azure-output"
     ) {
-        let remote = if stage == "azure-list" {
+        let azure = stage.starts_with("azure-");
+        let remote = if azure {
             "https://dev.azure.com/fixture/project/_git/repository"
         } else {
             "https://gitlab.com/fixture/repository.git"
@@ -202,10 +203,26 @@ fn main() {
             println!("origin");
             return;
         }
-        if stage == "gitlab-output" && args.first().is_some_and(|arg| arg == "mr") {
+        let listing = if azure { "repos" } else { "mr" };
+        if stage.ends_with("-output") && args.first().is_some_and(|arg| arg == listing) {
+            if azure {
+                assert_eq!(&args[..3], ["repos", "pr", "list"]);
+                assert!(args.iter().any(|arg| arg == "--source-branch=child"));
+                assert_eq!(
+                    &args[args.len() - 3..],
+                    ["--only-show-errors", "--output", "json"]
+                );
+            }
             match std::fs::read_to_string(folder.join("retry")).as_deref() {
                 Ok("denied") => {
-                    eprintln!("authentication failed");
+                    eprintln!(
+                        "{}",
+                        if azure {
+                            "please run az login"
+                        } else {
+                            "authentication failed"
+                        }
+                    );
                     std::process::exit(1);
                 }
                 Ok(_) => {}

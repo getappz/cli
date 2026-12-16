@@ -172,7 +172,11 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Ve
     })
 }
 
-fn spawn_lookup(mut command: Command, cancelled: &dyn Fn() -> bool) -> Result<Output, bool> {
+pub(in crate::serve) fn spawn_read_with_cancel(
+    mut command: Command,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Output, bool> {
     if cancelled() {
         return Err(false);
     }
@@ -183,7 +187,7 @@ fn spawn_lookup(mut command: Command, cancelled: &dyn Fn() -> bool) -> Result<Ou
     let mut tree = Tree::new(&mut command).map_err(|_| true)?;
     let child = tree.child_mut();
     let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let status = loop {
         if cancelled() {
             drop(tree);
@@ -191,7 +195,7 @@ fn spawn_lookup(mut command: Command, cancelled: &dyn Fn() -> bool) -> Result<Ou
             let _ = err.join();
             return Err(false);
         }
-        // A helper can still hold the pipes after glab exits.
+        // A helper can still hold the pipes after the CLI exits.
         if let Some(status) = tree.try_wait().map_err(|_| false)?
             && out.is_finished()
             && err.is_finished()
@@ -252,7 +256,8 @@ pub(crate) fn cli(
             command.env(name, "");
         }
     }
-    let result = read_output(spawn_lookup(command, cancelled)).map_err(|failure| failure.detail);
+    let result = read_output(spawn_read_with_cancel(command, TIMEOUT, cancelled))
+        .map_err(|failure| failure.detail);
     if cancelled() {
         Err("git command canceled".into())
     } else {

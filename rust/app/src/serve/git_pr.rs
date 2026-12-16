@@ -726,10 +726,6 @@ fn from_rest(entry: &Value) -> Value {
     })
 }
 
-fn fetch_remotes(cwd: &Path) -> Vec<(String, String)> {
-    fetch_remotes_with_cancel(cwd, &|| false).unwrap_or_default()
-}
-
 fn fetch_remotes_with_cancel(
     cwd: &Path,
     cancelled: &dyn Fn() -> bool,
@@ -780,17 +776,25 @@ fn selected(remotes: &[(String, String)]) -> Option<(String, &str)> {
 
 /// The checkout's remotes and the GitHub repository its pull requests go to.
 fn checkout(cwd: &Path) -> Option<Checkout<'_>> {
-    let remotes = fetch_remotes(cwd);
+    checkout_with_cancel(cwd, &|| false).ok().flatten()
+}
+
+fn checkout_with_cancel<'a>(
+    cwd: &'a Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<Checkout<'a>>, String> {
+    let remotes = fetch_remotes_with_cancel(cwd, cancelled)?;
     let resolved = output(
         cwd,
         &["config", "--get-regexp", r"^remote\..*\.gh-resolved$"],
     );
-    let target = base_repository(&remotes, resolved.as_deref().unwrap_or(""))?;
-    Some(Checkout {
-        cwd,
-        remotes,
-        target: Some(target),
-    })
+    Ok(
+        base_repository(&remotes, resolved.as_deref().unwrap_or("")).map(|target| Checkout {
+            cwd,
+            remotes,
+            target: Some(target),
+        }),
+    )
 }
 
 /// The head a new pull request would come from, and the repository it would be opened in.
@@ -877,7 +881,7 @@ fn find_with_cancel(
         return Ok(Found::default());
     };
     let checkout = match forge.as_str() {
-        "github" => checkout(cwd),
+        "github" => checkout_with_cancel(cwd, cancelled)?,
         "gitlab" | "azure-devops" => Some(Checkout {
             cwd,
             remotes: remotes.clone(),
@@ -1033,21 +1037,48 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "subprocess fixture for started_loader_child_obeys_shared_demand"]
-    fn loader_child_fixture() {
-        use std::io::{Read, Write};
-        let Ok(address) = std::env::var("T3_A2_CHILD_ADDRESS") else {
-            return;
-        };
-        let mut socket = std::net::TcpStream::connect(address).unwrap();
-        socket.write_all(b"started").unwrap();
-        let mut release = [0];
-        socket.read_exact(&mut release).unwrap();
+    fn started_lookup_git_child_obeys_shared_demand() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pr_lookup_git.rs");
+        let exe = dir
+            .path()
+            .join(format!("git{}", std::env::consts::EXE_SUFFIX));
+        assert!(
+            std::process::Command::new("rustc")
+                .args(["--edition", "2024"])
+                .arg(source)
+                .arg("-o")
+                .arg(&exe)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "serve::git_pr::tests::lookup_git_child_fixture",
+                "--nocapture",
+            ])
+            .env("PATH", dir.path())
+            .env("T3_A2_LOOKUP_FIXTURE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
     }
 
     #[test]
-    fn started_loader_child_obeys_shared_demand() {
+    #[ignore = "process-isolated fixture for started_lookup_git_child_obeys_shared_demand"]
+    fn lookup_git_child_fixture() {
         use std::io::{Read, Write};
+        if std::env::var_os("T3_A2_LOOKUP_FIXTURE").is_none() {
+            return;
+        }
         for cancel_final in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let folder = std::fs::canonicalize(dir.path()).unwrap();
@@ -1059,26 +1090,21 @@ mod tests {
             entry.loading = Some(owner.clone());
             CACHE.lock().unwrap().entries.insert(key.clone(), entry);
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-            command
-                .args([
-                    "--ignored",
-                    "--exact",
-                    "serve::git_pr::tests::loader_child_fixture",
-                ])
-                .env(
-                    "T3_A2_CHILD_ADDRESS",
-                    listener.local_addr().unwrap().to_string(),
-                )
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped());
+            std::fs::write(
+                folder.join("child-address"),
+                listener.local_addr().unwrap().to_string(),
+            )
+            .unwrap();
             let worker_key = key.clone();
             let (done_tx, done_rx) = std::sync::mpsc::channel();
             let worker = std::thread::spawn(move || {
-                let read = super::super::git_vcs::command_output(
-                    &mut command,
-                    Duration::from_secs(30),
+                let read = find_with_cancel(
+                    &folder,
+                    &Lookup {
+                        branch: "child".into(),
+                        upstream: Some("origin/child".into()),
+                        default: None,
+                    },
                     &|| !owns_load(&worker_key, &owner),
                 );
                 let canceled = read
@@ -1091,8 +1117,15 @@ mod tests {
             let mut started = [0; 7];
             socket.read_exact(&mut started).unwrap();
             assert_eq!(&started, b"started");
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
             drop(first);
             assert!(CACHE.lock().unwrap().entries[&key].loading.is_some());
+            socket.write_all(b"p").unwrap();
+            let mut alive = [0; 5];
+            socket.read_exact(&mut alive).unwrap();
+            assert_eq!(&alive, b"alive");
             assert!(matches!(
                 done_rx.try_recv(),
                 Err(std::sync::mpsc::TryRecvError::Empty)
@@ -1112,6 +1145,14 @@ mod tests {
                 result
             };
             worker.join().unwrap();
+            let mut eof = [0];
+            let closed = socket.read(&mut eof);
+            assert!(
+                matches!(closed, Ok(0))
+                    || closed
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionReset),
+                "Git child retained its socket"
+            );
             let mut cache = CACHE.lock().unwrap();
             let entry = cache.entries.remove(&key).unwrap();
             assert_eq!(result.unwrap(), cancel_final, "started child cancellation");

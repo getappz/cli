@@ -43,6 +43,7 @@ struct Idle {
     deferred_frames: VecDeque<Value>,
     events: VecDeque<Event>,
     requests: HashMap<String, PendingRequest>,
+    failed: bool,
     // shortcut: child identity survives warm reuse only; persist it when supporting cold-session carryover.
     subagents: subagents::Subagents,
     since: Instant,
@@ -51,6 +52,18 @@ struct Idle {
 }
 
 impl Idle {
+    fn fail(&mut self, error: String) {
+        if self.failed {
+            return;
+        }
+        self.failed = true;
+        self.events.extend(self.subagents.process_exited(&error));
+        self.events
+            .push_back(Event::Subagent(json!({"type":"process-exited",
+            "requests":self.requests.keys().collect::<Vec<_>>()})));
+        self.requests.clear();
+    }
+
     fn service(&mut self, frame: Value, emit: &mut dyn FnMut(&Event) -> Result<(), String>) -> Result<(), String> {
         if self.subagents.response(&mut self.server, &frame, &mut |event| emit(event))? { return Ok(()); }
         let method = frame["method"].as_str().unwrap_or_default();
@@ -140,17 +153,26 @@ impl Pool {
                 emit(&entry.thread_id, entry.ordinal, event)?;
                 entry.events.pop_front();
             }
+            if entry.failed { continue; }
             let mut answered = Vec::new();
             for (id, request) in &entry.requests {
                 if let Some(answer) = response(&entry.thread_id, entry.ordinal, id)? {
-                    entry.server.send(json!({"id":request.wire_id,"result":request.result(&answer)}))?;
+                    if let Err(error) = entry.server.send(json!({"id":request.wire_id,"result":request.result(&answer)})) {
+                        entry.fail(error);
+                        break;
+                    }
                     answered.push(id.clone());
                 }
             }
             for id in answered { entry.requests.remove(&id); }
             // Bound each pass so a noisy process cannot monopolize the dispatcher.
             for _ in 0..256 {
-                let Ok(Some(frame)) = entry.deferred_frames.pop_front().map(|frame| Ok(Some(frame))).unwrap_or_else(|| entry.server.try_receive()) else { break };
+                if entry.failed { break; }
+                let frame = match entry.deferred_frames.pop_front().map(|frame| Ok(Some(frame))).unwrap_or_else(|| entry.server.try_receive()) {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => break,
+                    Err(error) => { entry.fail(error); break; }
+                };
                 if frame["id"] == entry.unsubscribe || frame["method"] == "thread/closed" {
                     entry.ready_frames.push_back(frame);
                     continue;
@@ -158,14 +180,22 @@ impl Pool {
                 let mut events = VecDeque::new();
                 let result = entry.service(frame, &mut |event| { events.push_back(event.clone()); Ok(()) });
                 entry.events.extend(events);
-                result?;
+                if let Err(error) = result { entry.fail(error); }
                 while let Some(event) = entry.events.front() {
                     emit(&entry.thread_id, entry.ordinal, event)?;
                     entry.events.pop_front();
                 }
             }
             entry.subagents.replay_idle_metadata(&mut |event| emit(&entry.thread_id, entry.ordinal, event))?;
+            while let Some(event) = entry.events.front() {
+                emit(&entry.thread_id, entry.ordinal, event)?;
+                entry.events.pop_front();
+            }
         }
+        let (released, kept): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut *idle).into_iter().partition(|entry| entry.failed);
+        *idle = kept;
+        drop(idle);
+        drop(released);
         Ok(())
     }
     pub(crate) fn prune(&self) {
@@ -215,7 +245,7 @@ impl Pool {
 
     fn take(&self, key: &Key) -> Option<Idle> {
         let mut idle = self.idle.lock().unwrap();
-        let index = idle.iter().rposition(|entry| &entry.key == key && !entry.subagents.has_children() && entry.requests.is_empty() && entry.since.elapsed() < IDLE_TIMEOUT)?;
+        let index = idle.iter().rposition(|entry| &entry.key == key && !entry.failed && !entry.subagents.has_children() && entry.requests.is_empty() && entry.since.elapsed() < IDLE_TIMEOUT)?;
         idle.remove(index)
     }
 
@@ -237,7 +267,7 @@ impl Pool {
             } else { None };
             idle.push_back(Idle {
                 key, server, session, thread_id: thread_id.into(), ordinal, unsubscribe, unloaded: false, subagents,
-                ready_frames: VecDeque::new(), deferred_frames: VecDeque::new(), events: VecDeque::new(), requests: HashMap::new(), since: Instant::now(), _runtime_lease: runtime_lease,
+                ready_frames: VecDeque::new(), deferred_frames: VecDeque::new(), events: VecDeque::new(), requests: HashMap::new(), failed: false, since: Instant::now(), _runtime_lease: runtime_lease,
             });
             evicted
         };

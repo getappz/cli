@@ -4,9 +4,16 @@ fn main() {
     let mut output = io::stdout().lock();
     let mut delivered = false;
     let mut rejected = Vec::new();
+    let mut _lifetime = None;
     for line in io::stdin().lock().lines() {
         let frame: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
         let finish = frame["method"] == "fixture/finish";
+        if frame["method"] == "fixture/lifetime" {
+            _lifetime = Some(std::net::TcpStream::connect(frame["params"]["address"].as_str().unwrap()).unwrap());
+            writeln!(output, "{}", serde_json::json!({"id":frame["id"],"result":{}})).unwrap();
+            output.flush().unwrap();
+            continue;
+        }
         if frame["id"].as_str().is_some_and(|id| id.starts_with("rejected-")) && frame["method"].is_null() {
             assert_eq!(frame["error"]["code"], -32601);
             rejected.push(frame["id"].clone());

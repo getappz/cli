@@ -851,6 +851,19 @@ mod tests {
         .unwrap();
         let current =
             provider_turn::start(&tx, "current", Provider::Codex, "codex", "parent", &at).unwrap();
+        apply(&tx, "current", &current, &json!({"type":"spawn","thread":"sibling","item":"spawn:sibling","toolCall":"spawn:sibling"}), &at).unwrap();
+        provider_turn::request(&tx, "thread", "current", &current, "unrelated-sibling", "command", &json!({"itemId":"sibling-command","approvalOwnerThreadId":"sibling"}), &at).unwrap();
+        provider_turn::request(&tx, "thread", "current", &current, "unrelated-root", "command", &json!({"itemId":"root-command"}), &at).unwrap();
+        interactive::expire_native_request(&tx, "control", &at).unwrap();
+        interactive::expire_native_request(&tx, "control", &at).unwrap();
+        let status = |id: &str| tx.query_row("SELECT status FROM orchestration_v2_projection_runtime_requests WHERE runtime_request_id=?1", [id], |row| row.get::<_, String>(0)).unwrap();
+        assert_eq!(status("control"), "expired");
+        assert_eq!(status("unrelated-root"), "pending");
+        assert_eq!(status("unrelated-sibling"), "pending");
+        for table in ["nodes", "turn_items"] {
+            let status: String = tx.query_row(&format!("SELECT status FROM orchestration_v2_projection_{table} WHERE node_id='node:runtime-request:control'"), [], |row| row.get(0)).unwrap();
+            assert_eq!(status, "failed");
+        }
         if response_only {
             // A response stored under the original run must reach the reused session's worker.
             provider_turn::request(

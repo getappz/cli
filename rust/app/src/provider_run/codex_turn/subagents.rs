@@ -37,6 +37,145 @@ mod tests {
     }
 
     #[test]
+    fn exited_pool_settles_children_and_requests_before_releasing_only_its_process() {
+        use super::super::{Key, PendingRequest, Pool};
+        let (dir, server) = lookup_server();
+        let key = Key {
+            instance: "codex".into(),
+            preview_thread_id: None,
+            cwd: dir.path().into(),
+            executable: std::env::current_exe().unwrap(),
+            environment: Vec::new(),
+            launch_args: Vec::new(),
+        };
+        let pool = Pool::default();
+        let mut agents = Subagents::default();
+        for child in ["child", "sibling"] {
+            agents.children.insert(child.into());
+            agents
+                .notification(
+                    "turn/started",
+                    &json!({"threadId":child,"turn":{"id":format!("{child}-turn")}}),
+                    &mut |_| Ok(()),
+                )
+                .unwrap();
+        }
+        pool.put(key.clone(), server, "parent".into(), "owner", 7, agents);
+        {
+            let mut idle = pool.idle.lock().unwrap();
+            let entry = &mut idle[0];
+            assert!(entry.ready(&mut || true));
+            entry.requests.insert(
+                "pending".into(),
+                PendingRequest {
+                    wire_id: json!(88),
+                    kind: "command",
+                    method: "approval",
+                    params: json!({}),
+                },
+            );
+            entry.server.finish_lookup_fixture();
+        }
+        let (_peer_dir, peer) = lookup_server();
+        pool.put(
+            key.clone(),
+            peer,
+            "peer-parent".into(),
+            "peer",
+            8,
+            Subagents::default(),
+        );
+        for session in ["parent", "peer-parent"] {
+            pool.approvals.lock().unwrap().insert(
+                (key.clone(), session.into()),
+                ("full-access".into(), Default::default()),
+            );
+        }
+        assert!(pool.idle.lock().unwrap()[1].ready(&mut || true));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        {
+            let mut idle = pool.idle.lock().unwrap();
+            let server = &mut idle[1].server;
+            let id = server.next_id();
+            server.request(json!({"id":id,"method":"fixture/lifetime","params":{"address":listener.local_addr().unwrap().to_string()}}), id,
+                Instant::now() + Duration::from_secs(10), &mut || true).unwrap();
+        }
+        let (mut lifetime, _) = listener.accept().unwrap();
+        lifetime
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut events = Vec::new();
+        let mut fail_once = true;
+        assert!(
+            pool.poll_idle(
+                |tid, _, event| {
+                    if let Event::Subagent(change) = event {
+                        if change["type"] == "status" && fail_once {
+                            fail_once = false;
+                            return Err("writer unavailable".into());
+                        }
+                        events.push((tid.to_owned(), change.clone()));
+                    }
+                    Ok(())
+                },
+                |_, _, _| Ok(None)
+            )
+            .is_err()
+        );
+        assert_eq!(
+            pool.idle.lock().unwrap().len(),
+            2,
+            "failed persistence must retain cleanup"
+        );
+        assert_eq!(pool.approvals.lock().unwrap().len(), 2);
+        pool.prune();
+        pool.poll_idle(
+            |tid, ordinal, event| {
+                if let Event::Subagent(change) = event {
+                    events.push((tid.to_owned(), change.clone()));
+                }
+                assert!(matches!((tid, ordinal), ("owner", 7) | ("peer", 8)));
+                Ok(())
+            },
+            |_, _, _| panic!("dead process request must not be polled again"),
+        )
+        .unwrap();
+        for child in ["child", "sibling"] {
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|(tid, change)| tid == "owner"
+                        && change["thread"] == child
+                        && change["status"] == "failed"
+                        && change["turn"] == format!("{child}-turn"))
+                    .count(),
+                1
+            );
+        }
+        assert!(events.iter().any(|(tid, change)| tid == "owner"
+            && change["type"] == "process-exited"
+            && change["requests"] == json!(["pending"])));
+        pool.release_thread("owner", 7);
+        pool.release_thread("peer", 7);
+        pool.release_instance("unrelated-instance");
+        assert_eq!(pool.approvals.lock().unwrap().len(), 2);
+        let mut idle = pool.idle.lock().unwrap();
+        assert_eq!(idle.len(), 1);
+        assert_eq!(idle[0].thread_id, "peer");
+        assert!(idle[0].server.running());
+        drop(idle);
+        pool.release_thread("peer", 8);
+        use std::io::Read;
+        match lifetime.read(&mut [0]) {
+            Ok(0) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            result => panic!("final release did not terminate its process: {result:?}"),
+        }
+        assert!(pool.idle.lock().unwrap().is_empty());
+        assert_eq!(pool.approvals.lock().unwrap().len(), 1);
+    }
+
+    #[test]
     fn continuing_child_keeps_approval_ownership_across_root_reset() {
         let mut agents = Subagents::default();
         agents.children.insert("child".into());
@@ -878,6 +1017,23 @@ fn owners(parents: &HashMap<String, String>, thread: &str) -> Vec<String> {
 }
 
 impl Subagents {
+    pub(super) fn process_exited(&mut self, error: &str) -> Vec<Event> {
+        let events = self
+            .working
+            .iter()
+            .filter(|thread| self.children.contains(*thread))
+            .map(|thread| {
+                Event::Subagent(
+                    json!({"type":"status","thread":thread,"turn":self.active_turns.get(thread),
+                "status":"failed","result":error}),
+                )
+            })
+            .collect();
+        self.working.clear();
+        self.active_turns.clear();
+        events
+    }
+
     pub(super) fn has_children(&self) -> bool {
         !self.children.is_empty()
     }

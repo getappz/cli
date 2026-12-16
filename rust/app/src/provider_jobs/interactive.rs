@@ -381,6 +381,22 @@ pub(super) fn poll(db: &Connection, rid: &str, id: &str) -> Result<Option<Value>
         .transpose()
 }
 
+pub(super) fn expire_native_request(tx: &Transaction, id: &str, at: &str) -> Result<()> {
+    let request: Option<(String, String, String)> = tx.query_row(
+        "SELECT q.thread_id,n.run_id,q.payload_json FROM orchestration_v2_projection_runtime_requests q
+         JOIN orchestration_v2_projection_nodes n USING(node_id)
+         WHERE q.runtime_request_id=?1 AND q.status='pending'
+           AND json_extract(q.payload_json,'$.nativeRequestRef.driver')='codex'",
+        [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).optional()?;
+    if let Some((tid, rid, raw)) = request {
+        let mut request: Value = serde_json::from_str(&raw)?;
+        request["responseCapability"] = json!({"type":"not_resumable","reason":"Codex app server exited before this request was resolved."});
+        finish(tx, &tid, &rid, &mut request, "expired", true, at)?;
+    }
+    Ok(())
+}
+
 pub(super) fn cancel(tx: &Transaction, tid: &str, rid: &str, at: &str) -> Result<()> {
     let rows = tx
         .prepare(
@@ -430,7 +446,7 @@ fn finish(
         params![request_id, status, at, request.to_string()],
     )?;
     projection::event(tx, tid, Some(rid), "runtime-request.updated", request, at)?;
-    let state = if cancelled { "cancelled" } else { "completed" };
+    let state = if status == "expired" { "failed" } else if cancelled { "cancelled" } else { "completed" };
     let node: String = tx.query_row(
         "UPDATE orchestration_v2_projection_nodes SET status=?2,completed_at=?3,
            payload_json=json_set(payload_json,'$.status',?2,'$.completedAt',?3)

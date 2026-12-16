@@ -230,6 +230,13 @@ pub(crate) fn prepare(
                                     let native = provider_turn::Native { thread, turn, driver: "codex" };
                                     if force_stopped(tx, &rid)? { return Ok(()); }
                                     match event {
+                                        provider_run::Event::Subagent(change) if change["type"] == "process-exited" => {
+                                            if let Some(requests) = change["requests"].as_array() {
+                                                for request in requests.iter().filter_map(Value::as_str) {
+                                                    interactive::expire_native_request(tx, request, &now())?;
+                                                }
+                                            }
+                                        }
                                         provider_run::Event::Subagent(change) => native_subagent::apply(tx, &rid, &native, &change, &now())?,
                                         provider_run::Event::Request { id, kind, params } => provider_turn::request(tx, &tid, &rid, &native, &id, kind, &params, &now())?,
                                         _ => {}

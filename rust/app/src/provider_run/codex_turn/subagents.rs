@@ -60,6 +60,42 @@ mod tests {
     }
 
     #[test]
+    fn warm_turn_reuses_process_when_thread_was_already_unsubscribed() {
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join(format!("codex_lookup{}", std::env::consts::EXE_SUFFIX));
+        compiler::copy_fixture("codex_lookup", &executable);
+        let mut turn = lookup_turn(dir.path());
+        turn.executable = executable;
+        turn.launch_args.push("--fixture-already-unsubscribed".into());
+        let pool = super::super::Pool::default();
+        let run = |ordinal, turn: &super::super::Turn| {
+            super::super::run(
+                &pool, ("codex", "parent", ordinal), turn, || true, || false,
+                |_| Ok(None), || Ok(None), |_| Ok(()),
+            ).unwrap()
+        };
+
+        let first = run(1, &turn);
+        {
+            let mut entries = pool.idle.lock().unwrap();
+            let entry = entries.front_mut().unwrap();
+            let reply = entry.server.receive_fixture_frame();
+            assert!(entry.is_unsubscribe_response(&reply));
+            assert_eq!(reply["result"]["status"], "notSubscribed");
+            entry.ready_frames.push_back(reply);
+        }
+        turn.resume = Some(first.session_id.clone());
+        let second = run(2, &turn);
+        assert_eq!(first.session_id, second.session_id);
+        assert_eq!(first.cursor.as_deref(), Some("00000000-0000-4000-8000-000000000001"));
+        assert_eq!(
+            second.cursor.as_deref(), Some("00000000-0000-4000-8000-000000000002"),
+            "second turn should increment the same app-server's counter",
+        );
+        pool.idle.lock().unwrap().pop_front().unwrap().server.finish_lookup_fixture();
+    }
+
+    #[test]
     fn exited_pool_settles_children_and_requests_before_releasing_only_its_process() {
         use super::super::{Key, PendingRequest, Pool};
         let (dir, server) = lookup_server();
@@ -481,20 +517,24 @@ mod tests {
         pool.idle.lock().unwrap().pop_front().unwrap().server.finish_lookup_fixture();
     }
 
-    #[test]
-    fn warm_resume_retains_child_metadata_before_its_reply() {
-        let mut agents = Subagents::default();
-        agents.children.insert("child".into());
-        let (dir, mut server) = lookup_server();
-        let turn = super::super::Turn {
+    fn lookup_turn(cwd: &std::path::Path) -> super::super::Turn {
+        super::super::Turn {
             environment: Vec::new(), launch_args: Vec::new(), local_acp: None, provider: super::super::Provider::Codex,
-            executable: std::env::current_exe().unwrap(), cwd: dir.path().to_owned(), model: None, effort: None,
+            executable: std::env::current_exe().unwrap(), cwd: cwd.to_owned(), model: None, effort: None,
             service_tier: None, runtime_mode: "full-access".into(), plan: false, prompt: "hi".into(),
             resume: Some("11111111-1111-4111-8111-111111111111".into()),
             fork_session: false, preview_thread_id: None, delivery_scope: None,
             skill_state_dir: None, user_mcp_servers: Vec::new(), antigravity: None, instance: None, cursor: None,
             resume_cursor: None, images: Vec::new(), preview: None,
-        };
+        }
+    }
+
+    #[test]
+    fn warm_resume_retains_child_metadata_before_its_reply() {
+        let mut agents = Subagents::default();
+        agents.children.insert("child".into());
+        let (dir, mut server) = lookup_server();
+        let turn = lookup_turn(dir.path());
         super::super::open_thread(&mut server, &turn, "dangerFullAccess", Instant::now() + Duration::from_secs(5), &mut || true, &mut agents).unwrap();
         server.finish_lookup_fixture();
         agents.next_turn();

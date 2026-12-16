@@ -114,7 +114,7 @@ impl Idle {
                     }
                     if self.is_unsubscribe_response(&frame) {
                         match frame["result"]["status"].as_str() {
-                            Some("notLoaded") => { self.unloaded = true; return true; }
+                            Some("notLoaded" | "notSubscribed") => { self.unloaded = true; return true; }
                             Some("unsubscribed") => acknowledged = true,
                             _ => return false,
                         }

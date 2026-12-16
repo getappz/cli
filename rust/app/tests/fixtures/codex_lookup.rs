@@ -1,6 +1,8 @@
 use std::io::{self, BufRead, Write};
 
 fn main() {
+    let already_unsubscribed = std::env::args().any(|arg| arg == "--fixture-already-unsubscribed");
+    let mut turn_number = 0;
     let mut output = io::stdout().lock();
     let mut delivered = false;
     let mut rejected = Vec::new();
@@ -9,6 +11,31 @@ fn main() {
     for line in io::stdin().lock().lines() {
         let frame: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
         let finish = frame["method"] == "fixture/finish";
+        if already_unsubscribed {
+            let id = &frame["id"];
+            let params = &frame["params"];
+            let reply = match frame["method"].as_str() {
+                Some("initialize") => serde_json::json!({}),
+                Some("initialized") => continue,
+                Some("thread/resume") => serde_json::json!({"thread":{"id":params["threadId"]}}),
+                Some("thread/unsubscribe") => serde_json::json!({"status":"notSubscribed"}),
+                Some("turn/start") => {
+                    turn_number += 1;
+                    let turn = format!("00000000-0000-4000-8000-{turn_number:012}");
+                    writeln!(output, "{}", serde_json::json!({"id":id,"result":{"turn":{"id":turn}}})).unwrap();
+                    writeln!(output, "{}", serde_json::json!({"method":"turn/completed","params":{
+                        "threadId":params["threadId"],"turn":{"id":turn,"status":"completed"}}})).unwrap();
+                    output.flush().unwrap();
+                    continue;
+                }
+                Some("fixture/finish") => serde_json::json!({}),
+                _ => panic!("Unexpected warm-turn fixture message: {frame}"),
+            };
+            writeln!(output, "{}", serde_json::json!({"id":id,"result":reply})).unwrap();
+            output.flush().unwrap();
+            if finish { return; }
+            continue;
+        }
         if frame["method"] == "fixture/lifetime" {
             _lifetime = Some(std::net::TcpStream::connect(frame["params"]["address"].as_str().unwrap()).unwrap());
             writeln!(output, "{}", serde_json::json!({"id":frame["id"],"result":{}})).unwrap();

@@ -1168,6 +1168,34 @@ mod tests {
 
     #[test]
     fn forgejo_lookup_resolves_offline_credentials_and_transport() {
+        run_hosted_lookup_fixtures([
+            "fj",
+            "gt",
+            "gt-survivor",
+            "gt-cancel",
+            "gt-mutation",
+            "cafe-auth-cancel",
+            "cafe-auth-survivor",
+            "cafe-http",
+            "cafe-http-survivor",
+            "cafe-http-cancel",
+            "tanstack-auth-survivor",
+            "tanstack-auth-cancel",
+            "tanstack-http-survivor",
+            "tanstack-http-cancel",
+            "fj-auth-cancel",
+            "gt-auth-cancel",
+            "fj-http-cancel",
+            "fj-http-survivor",
+        ]);
+    }
+
+    #[test]
+    fn forgejo_history_wait_cancels_on_final_release() {
+        run_hosted_lookup_fixtures(["fj-history-lock"]);
+    }
+
+    fn run_hosted_lookup_fixtures(modes: impl IntoIterator<Item = &'static str>) {
         let dir = tempfile::tempdir().unwrap();
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pr_lookup_git.rs");
         let exe = dir
@@ -1191,26 +1219,7 @@ mod tests {
             )
             .unwrap();
         }
-        for mode in [
-            "fj",
-            "gt",
-            "gt-survivor",
-            "gt-cancel",
-            "gt-mutation",
-            "cafe-auth-cancel",
-            "cafe-auth-survivor",
-            "cafe-http",
-            "cafe-http-survivor",
-            "cafe-http-cancel",
-            "tanstack-auth-survivor",
-            "tanstack-auth-cancel",
-            "tanstack-http-survivor",
-            "tanstack-http-cancel",
-            "fj-auth-cancel",
-            "gt-auth-cancel",
-            "fj-http-cancel",
-            "fj-http-survivor",
-        ] {
+        for mode in modes {
             let home = tempfile::tempdir().unwrap();
             std::fs::write(
                 dir.path().join("fixture-target"),
@@ -1267,6 +1276,7 @@ mod tests {
         let credential = mode.contains("-auth-");
         let tanstack_auth = mode.starts_with("tanstack-auth-");
         let http_held = mode.starts_with("fj-http-");
+        let history_wait = mode == "fj-history-lock";
         let mutation = mode == "gt-mutation";
         let held = credential || (mode.starts_with("gt-") && !mutation);
         let mode = if tanstack_auth {
@@ -1326,6 +1336,10 @@ mod tests {
             super::super::forge_probe::provider_info(&folder, &remote).unwrap()["kind"],
             forge
         );
+        if history_wait {
+            forgejo_history_wait_fixture(&folder, listener);
+            return;
+        }
         if mode == "cafe" && !credential {
             tls_lookup_fixture(
                 &folder,
@@ -1582,6 +1596,120 @@ mod tests {
         let entry = CACHE.lock().unwrap().entries.remove(&key).unwrap();
         assert_eq!(entry.failures, 0);
         assert_eq!(folder.join("gt-api").exists(), mode == "gt");
+    }
+
+    fn forgejo_history_wait_fixture(folder: &Path, listener: std::net::TcpListener) {
+        use std::io::{Read, Write};
+        use std::sync::mpsc;
+
+        let waiter = folder.join("waiter");
+        std::fs::create_dir(&waiter).unwrap();
+        let waiter = std::fs::canonicalize(waiter).unwrap();
+        for name in ["blocked-stage", "forgejo-base"] {
+            std::fs::copy(folder.join(name), waiter.join(name)).unwrap();
+        }
+        let lookup = Lookup {
+            branch: "child".into(),
+            upstream: Some("origin/child".into()),
+            default: None,
+        };
+        let key = format!("{}\0child\0origin/child\0", waiter.display());
+        let first = retain(&waiter);
+        let survivor = retain(&waiter);
+        let owner = Arc::new(());
+        let mut entry = empty_entry();
+        entry.loading = Some(owner.clone());
+        entry.found.pr = json!({"number":37});
+        entry.found.head_sha = Some("remembered".into());
+        entry.failures = 2;
+        let expires = entry.expires;
+        CACHE.lock().unwrap().entries.insert(key.clone(), entry);
+
+        listener.set_nonblocking(true).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = runtime
+            .block_on(async { tokio::net::TcpListener::from_std(listener) })
+            .unwrap();
+        let limit = Duration::from_secs(5);
+        let request = |query: &str| {
+            let mut socket = runtime
+                .block_on(async { tokio::time::timeout(limit, listener.accept()).await })
+                .unwrap()
+                .unwrap()
+                .0
+                .into_std()
+                .unwrap();
+            socket.set_nonblocking(false).unwrap();
+            socket.set_read_timeout(Some(limit)).unwrap();
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                socket.read_exact(&mut byte).unwrap();
+                headers.push(byte[0]);
+            }
+            let headers = String::from_utf8(headers).unwrap();
+            assert!(
+                headers.starts_with(&format!(
+                    "GET /api/v1/repos/fixture/repository/pulls?{query} HTTP/"
+                )),
+                "{headers}"
+            );
+            socket
+        };
+        let reply = |mut socket: std::net::TcpStream, body: &str| {
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        };
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let holder = scope.spawn(|| find(folder, &lookup));
+            reply(
+                request("state=all&head=child&sort=recentupdate&limit=50&page=1"),
+                r#"[{"number":1,"head":{"ref":"other"},"updated_at":"2026-01-01T00:00:00Z"}]"#,
+            );
+            let held_scan = request("state=all&sort=recentupdate&limit=50&page=2");
+            let worker = scope.spawn(|| {
+                hosted::HISTORY_LOCK_STARTED.with(|started| started.set(Some(started_tx)));
+                let result = find_with_cancel(&waiter, &lookup, &|| !owns_load(&key, &owner));
+                let canceled = result
+                    .as_ref()
+                    .is_err_and(|error| error == "git command canceled");
+                complete(&key, &owner, 0, result);
+                done_tx.send(canceled).unwrap();
+            });
+            started_rx.recv_timeout(limit).unwrap();
+            drop(first);
+            assert!(owns_load(&key, &owner));
+            assert_eq!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+            drop(survivor);
+            let released = done_rx.recv_timeout(limit);
+            reply(held_scan, "[]");
+            assert!(holder.join().unwrap().unwrap().pr.is_null());
+            worker.join().unwrap();
+            assert_eq!(released, Ok(true), "waiter stayed behind the live scan");
+
+            {
+                let cache = CACHE.lock().unwrap();
+                let entry = &cache.entries[&key];
+                assert!(entry.loading.is_none());
+                assert_eq!(entry.expires, expires);
+                assert_eq!(entry.failures, 2);
+                assert_eq!(entry.found.pr, json!({"number":37}));
+                assert_eq!(entry.found.head_sha.as_deref(), Some("remembered"));
+            }
+            let retry = scope.spawn(|| load(&waiter, &lookup, &key));
+            reply(request("state=all&sort=recentupdate&limit=50&page=1"), "[]");
+            assert!(retry.join().unwrap().pr.is_null());
+            assert_eq!(CACHE.lock().unwrap().entries[&key].failures, 0);
+        });
     }
 
     fn tls_lookup_fixture(

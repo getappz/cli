@@ -6,7 +6,7 @@ use chrono::DateTime;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    sync::{Arc, LazyLock, Mutex, PoisonError},
+    sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, TryLockError},
     time::{Duration, Instant},
 };
 
@@ -32,6 +32,28 @@ struct Remembered {
 pub(super) struct Cache(Mutex<HashMap<String, Arc<Mutex<Remembered>>>>);
 
 pub(super) static CACHE: LazyLock<Cache> = LazyLock::new(Cache::default);
+
+#[cfg(test)]
+thread_local! {
+    pub(in crate::serve::git_pr) static HISTORY_LOCK_STARTED: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn wait_for_history<'a>(
+    history: &'a Mutex<Remembered>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<MutexGuard<'a, Remembered>, String> {
+    loop {
+        if cancelled() {
+            return Err("git command canceled".into());
+        }
+        match history.try_lock() {
+            Ok(held) => return Ok(held),
+            Err(TryLockError::Poisoned(error)) => return Ok(error.into_inner()),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
 
 fn updated(pr: &Value) -> Option<i64> {
     let at = DateTime::parse_from_rfc3339(pr["updated_at"].as_str()?).ok()?;
@@ -170,6 +192,7 @@ pub(super) fn pulls(
     repository: &str,
     branch: &str,
     open: bool,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<Value>, String> {
     let key = format!("{host}\n{repository}");
     let held = || cache.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -214,7 +237,13 @@ pub(super) fn pulls(
         return Ok(Vec::new());
     };
     let candidates = {
-        let mut remembered = unfiltered.lock().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(test)]
+        HISTORY_LOCK_STARTED.with(|started| {
+            if let Some(started) = started.take() {
+                started.send(()).unwrap();
+            }
+        });
+        let mut remembered = wait_for_history(&unfiltered, cancelled)?;
         read_all(get, repository, &mut remembered, first)?;
         let mut candidates: Vec<(Option<i64>, u64)> = remembered
             .pulls
@@ -236,7 +265,7 @@ pub(super) fn pulls(
         match current.filter(|pr| pr["number"] == number) {
             Some(pr) => found.extend(row(&pr, branch, open)),
             None => {
-                let mut remembered = unfiltered.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut remembered = wait_for_history(&unfiltered, cancelled)?;
                 remembered.pulls.remove(&number);
             }
         }
@@ -273,7 +302,10 @@ mod tests {
                 _ => json!([]),
             }))
         };
-        let found = pulls(&get, &Cache::default(), "h", "o/r", "topic", false).unwrap();
+        let found = pulls(&get, &Cache::default(), "h", "o/r", "topic", false, &|| {
+            false
+        })
+        .unwrap();
         assert_eq!(found.len(), 2);
         assert_eq!(found[1]["headRefName"], "topic");
         assert_eq!(found[1]["state"], "MERGED");
@@ -296,7 +328,10 @@ mod tests {
                     json!([pull(1, "topic"), pull(2, other)])
                 }))
             };
-            let found = pulls(&get, &Cache::default(), "h", "o/r", "topic", false).unwrap();
+            let found = pulls(&get, &Cache::default(), "h", "o/r", "topic", false, &|| {
+                false
+            })
+            .unwrap();
             assert_eq!((*asked.borrow(), found.len()), (requests, matches));
         }
     }
@@ -316,7 +351,10 @@ mod tests {
                 Ok(Some(json!([{"number":*asked.borrow(),"state":"closed",
                     "head":{"ref":other,"label":other}}])))
             };
-            let found = pulls(&get, &Cache::default(), "h", "o/r", "topic", true).unwrap();
+            let found = pulls(&get, &Cache::default(), "h", "o/r", "topic", true, &|| {
+                false
+            })
+            .unwrap();
             assert!(found.is_empty());
         }
     }
@@ -340,14 +378,14 @@ mod tests {
             Ok(Some(json!(items)))
         };
         let cache = Cache::default();
-        let found = pulls(&get, &cache, "h", "o/r", "topic", false).unwrap();
+        let found = pulls(&get, &cache, "h", "o/r", "topic", false, &|| false).unwrap();
         assert_eq!(found[0]["number"], 1);
         // The first page is kept, then 2..=13 and the match again.
         assert_eq!(asked.borrow().len(), 14);
 
         asked.borrow_mut().clear();
         assert_eq!(
-            pulls(&get, &cache, "h", "o/r", "topic", false).unwrap(),
+            pulls(&get, &cache, "h", "o/r", "topic", false, &|| false).unwrap(),
             found
         );
         // Two pages reach something older than the newest seen.
@@ -356,12 +394,12 @@ mod tests {
 
         *deleted.borrow_mut() = true;
         assert!(
-            pulls(&get, &cache, "h", "o/r", "topic", false)
+            pulls(&get, &cache, "h", "o/r", "topic", false, &|| false)
                 .unwrap()
                 .is_empty()
         );
         asked.borrow_mut().clear();
-        pulls(&get, &cache, "h", "o/r", "topic", false).unwrap();
+        pulls(&get, &cache, "h", "o/r", "topic", false, &|| false).unwrap();
         assert_eq!(asked.borrow().len(), 2);
     }
 }

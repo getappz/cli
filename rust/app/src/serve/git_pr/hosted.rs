@@ -4,6 +4,9 @@
 mod forgejo;
 mod limits;
 
+#[cfg(test)]
+pub(super) use forgejo::HISTORY_LOCK_STARTED;
+
 use crate::forge_urls::{Forge, change_request_url};
 use crate::serve::issues::{forgejo as forgejo_issues, gitcafe, gitlab, tanstack};
 use chrono::{DateTime, SecondsFormat};
@@ -499,7 +502,15 @@ pub(super) fn list(
                 Err(failure) if failure.reason == "not-found" => Ok(None),
                 Err(failure) => Err(failure.detail),
             };
-            forgejo::pulls(&get, &forgejo::CACHE, host, repository, branch, open)
+            forgejo::pulls(
+                &get,
+                &forgejo::CACHE,
+                host,
+                repository,
+                branch,
+                open,
+                cancelled,
+            )
         }
         "gitcafe" => {
             let api = gitcafe::api_with_cancel(dir, host, cancelled);

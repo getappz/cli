@@ -108,7 +108,7 @@ impl Backend {
                 return limit();
             }
             let setup = async {
-                let client = Client::start(&self.executable, |command| {
+                let browser = Client::start_browser(&self.executable, |command| {
                     let mut command = tokio::process::Command::from(command);
                     #[cfg(windows)]
                     command.creation_flags(0x08000000);
@@ -116,6 +116,9 @@ impl Backend {
                     Ok(move || child.try_wait())
                 })
                 .await?;
+                let mut client = browser.create_isolated_context().await?.into_page().await?;
+                client.command("Page.getFrameTree", json!({})).await?;
+                client.command("Network.enable", json!({})).await?;
                 let mut cdp = Cdp::Obscura(client);
                 operate(
                     &mut cdp,

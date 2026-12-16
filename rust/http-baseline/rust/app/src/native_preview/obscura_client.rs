@@ -76,6 +76,29 @@ impl Drop for BrowserOwner {
     }
 }
 
+// One isolated page owns this context; shared-context pages need target-scoped close first.
+pub(crate) struct IsolatedContext {
+    browser: Client,
+    lease: std::sync::Arc<ContextOwner>,
+}
+
+impl IsolatedContext {
+    pub(crate) async fn into_page(mut self) -> Result<Client> {
+        let result = self.browser.attach_isolated_page(self.lease.clone()).await;
+        if result.is_err() {
+            let _ = self
+                .browser
+                .command(
+                    "Target.disposeBrowserContext",
+                    json!({"browserContextId":self.lease.id}),
+                )
+                .await;
+        }
+        result?;
+        Ok(self.browser)
+    }
+}
+
 struct ContextOwner {
     releases: mpsc::UnboundedSender<String>,
     id: String,
@@ -411,7 +434,7 @@ impl Client {
         Ok(Self::connected(socket, ()))
     }
 
-    pub(crate) async fn start<F>(
+    pub(crate) async fn start_browser<F>(
         executable: &std::path::Path,
         spawn: impl FnOnce(Process) -> io::Result<F>,
     ) -> Result<Self>
@@ -466,35 +489,37 @@ impl Client {
             .headers_mut()
             .insert(header::AUTHORIZATION, format!("Bearer {token}").parse()?);
         let (socket, _) = connect_async(handshake).await?;
-        let mut client = Self::connected(socket, child);
-        client.open_isolated_page().await?;
-        client.command("Page.getFrameTree", json!({})).await?;
-        client.command("Network.enable", json!({})).await?;
-        Ok(client)
+        Ok(Self::connected(socket, child))
     }
 
-    async fn open_isolated_page(&mut self) -> Result<()> {
-        let response = self
+    fn browser_client(&self) -> Self {
+        Self {
+            browser: self.browser.clone(),
+            page: None,
+            dialog: watch::channel((0, Value::Null)).0,
+            resume_on_dialog: self.resume_on_dialog,
+        }
+    }
+
+    pub(crate) async fn create_isolated_context(&self) -> Result<IsolatedContext> {
+        let mut browser = self.browser_client();
+        let response = browser
             .request(
                 "Target.createBrowserContext",
                 json!({"disposeOnDetach":true}),
             )
             .await?;
-        let context = response.context.ok_or("Missing Obscura browser context")?;
-        let result = self.attach_isolated_page(context.clone()).await;
-        if result.is_err() {
-            if self
-                .command(
-                    "Target.disposeBrowserContext",
-                    json!({"browserContextId":context.id}),
-                )
-                .await
-                .is_err()
-            {
-                return result;
-            }
-        }
-        result
+        Ok(IsolatedContext {
+            browser,
+            lease: response.context.ok_or("Missing Obscura browser context")?,
+        })
+    }
+
+    #[cfg(test)]
+    async fn open_isolated_page(&mut self) -> Result<()> {
+        let page = self.create_isolated_context().await?.into_page().await?;
+        *self = page;
+        Ok(())
     }
 
     async fn attach_isolated_page(&mut self, context: std::sync::Arc<ContextOwner>) -> Result<()> {
@@ -1381,6 +1406,8 @@ mod tests {
             "shutdown",
             "close",
             "close_pending",
+            "retry",
+            "reopen",
         ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let endpoint = format!("ws://{}", listener.local_addr().unwrap());
@@ -1390,6 +1417,7 @@ mod tests {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
                 let mut count = 0;
+                let mut failed = false;
                 let mut late = None;
                 let mut started = Some(started);
                 let mut disposed = Some(disposed);
@@ -1398,6 +1426,15 @@ mod tests {
                     let wire: Value = serde_json::from_str(&text).unwrap();
                     let result = match wire["method"].as_str().unwrap() {
                         "Target.createBrowserContext" => {
+                            assert!(
+                                wire.get("sessionId").is_none(),
+                                "context creation must use the browser channel"
+                            );
+                            if mode == "retry" && count == 1 && !failed {
+                                failed = true;
+                                socket.send(Frame::Text(json!({"id":wire["id"],"error":{"message":"context creation failed"}}).to_string().into())).await.unwrap();
+                                continue;
+                            }
                             count += 1;
                             json!({"browserContextId":format!("c{count}")})
                         }
@@ -1451,12 +1488,21 @@ mod tests {
                 }
                 assert_eq!(
                     contexts,
-                    std::collections::HashSet::from(["c1".to_owned(), "c2".to_owned()])
+                    (1..=if mode == "reopen" { 3 } else { 2 })
+                        .map(|id| format!("c{id}"))
+                        .collect()
                 );
             });
             let mut first = Client::test_connection(endpoint).await.unwrap();
-            let mut second = first.clone();
             first.open_isolated_page().await.unwrap();
+            let mut second = first.clone();
+            if mode == "retry" {
+                assert!(second.open_isolated_page().await.is_err());
+                assert_eq!(
+                    second.command("Runtime.evaluate", json!({})).await.unwrap()["alive"],
+                    true
+                );
+            }
             if mode == "cancel" {
                 let setup = tokio::spawn(async move { second.open_isolated_page().await });
                 ready.await.unwrap();
@@ -1505,6 +1551,17 @@ mod tests {
                 .unwrap()
                 .unwrap();
             if mode != "shutdown" {
+                if mode == "reopen" {
+                    let reopened = first
+                        .create_isolated_context()
+                        .await
+                        .unwrap()
+                        .into_page()
+                        .await
+                        .unwrap();
+                    reopened.close();
+                    drop(reopened);
+                }
                 assert_eq!(
                     first.command("Runtime.evaluate", json!({})).await.unwrap()["alive"],
                     true

@@ -1,14 +1,14 @@
 //! `ForgejoCli.api` as an issue read needs it: pick the `fj` or `gt` login for the server, then
 //! send the request over HTTP with fj's token or through `gt api`. An issue call always names its
 //! host, so Node's SSH alias and unnamed-server routes are not reachable from here.
-use super::super::gitlab::spawn_with_cancel;
+use super::super::gitlab::{spawn_read_with_cancel, spawn_with_cancel};
 use super::super::linear::Failure;
 use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use url::Url;
@@ -302,7 +302,14 @@ fn run_with_cancel(
 ) -> Result<Ran, Failure> {
     let mut command = Command::new(program);
     command.args(args).current_dir(cwd);
-    let output = spawn_with_cancel(command, input, TIMEOUT, cancelled).map_err(|missing| {
+    read_output(
+        spawn_with_cancel(command, input, TIMEOUT, cancelled),
+        cancelled,
+    )
+}
+
+fn read_output(output: Result<Output, bool>, cancelled: &dyn Fn() -> bool) -> Result<Ran, Failure> {
+    let output = output.map_err(|missing| {
         if cancelled() {
             failure("failed", "git command canceled")
         } else if missing {
@@ -927,13 +934,17 @@ pub(super) fn send_with_cancel(
         args.extend(["--input", "-"]);
     }
     args.push(&url);
-    gt_answer(&run_with_cancel(
-        "gt",
-        cwd,
-        &args,
-        body.as_deref(),
-        cancelled,
-    )?)
+    let ran = if method == "GET" && body.is_none() {
+        let mut command = Command::new("gt");
+        command.args(&args).current_dir(cwd);
+        read_output(
+            spawn_read_with_cancel(command, TIMEOUT, cancelled),
+            cancelled,
+        )
+    } else {
+        run_with_cancel("gt", cwd, &args, body.as_deref(), cancelled)
+    }?;
+    gt_answer(&ran)
 }
 
 #[cfg(test)]

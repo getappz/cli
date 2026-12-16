@@ -1175,6 +1175,11 @@ mod tests {
     }
 
     #[test]
+    fn forgejo_gt_output_drain_cancels_on_final_release() {
+        run_hosted_lookup_fixtures(["gt-output-cancel"]);
+    }
+
+    #[test]
     fn forgejo_history_wait_cancels_on_final_release() {
         run_hosted_lookup_fixtures(["fj-history-lock"]);
     }
@@ -1263,6 +1268,7 @@ mod tests {
         };
         let cancel_final = mode.ends_with("-cancel");
         let credential = mode.contains("-auth-");
+        let output_held = mode == "gt-output-cancel";
         let tanstack_auth = mode.starts_with("tanstack-auth-");
         let http_held = mode.starts_with("fj-http-");
         let history_wait = mode == "fj-history-lock";
@@ -1343,6 +1349,9 @@ mod tests {
         if credential {
             std::fs::write(folder.join("hold-auth"), b"expected").unwrap();
         }
+        if output_held {
+            std::fs::write(folder.join("hold-output"), b"expected").unwrap();
+        }
         if mutation {
             std::fs::write(folder.join("mutation"), b"expected").unwrap();
             let api = super::super::issues::forgejo::api_with_cancel(
@@ -1408,24 +1417,35 @@ mod tests {
                 .enable_all()
                 .build()
                 .unwrap();
-            let mut socket = runtime.block_on(async {
-                tokio::time::timeout(
-                    Duration::from_secs(5),
-                    tokio::net::TcpListener::from_std(child_listener)
-                        .unwrap()
-                        .accept(),
-                )
-                .await
-                .expect("fixture CLI did not start")
-                .unwrap()
-                .0
-                .into_std()
-                .unwrap()
-            });
-            socket.set_nonblocking(false).unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
+            let listener = {
+                let _guard = runtime.enter();
+                tokio::net::TcpListener::from_std(child_listener).unwrap()
+            };
+            let accept = || {
+                let socket = runtime
+                    .block_on(async {
+                        tokio::time::timeout(Duration::from_secs(5), listener.accept()).await
+                    })
+                    .expect("fixture CLI did not start")
+                    .unwrap()
+                    .0
+                    .into_std()
+                    .unwrap();
+                socket.set_nonblocking(false).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                socket
+            };
+            if output_held {
+                let closed = accept().read(&mut [0]);
+                assert!(
+                    matches!(closed, Ok(0))
+                        || closed.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset),
+                    "gt did not exit"
+                );
+            }
+            let mut socket = accept();
             let mut started = [0; 7];
             socket.read_exact(&mut started).unwrap();
             assert_eq!(&started, b"started");
@@ -1487,6 +1507,21 @@ mod tests {
                 assert_eq!(load(&folder, &lookup, &key).pr, json!({"number": 37}));
                 assert!(folder.join("src-retried").exists());
                 assert_eq!(CACHE.lock().unwrap().entries[&key].failures, 3);
+            }
+            if output_held {
+                for file in ["hold-output", "child-address", "gt-api"] {
+                    std::fs::remove_file(folder.join(file)).unwrap();
+                }
+                assert!(load(&folder, &lookup, &key).pr.is_null());
+                assert!(folder.join("gt-api").exists());
+                assert_eq!(CACHE.lock().unwrap().entries[&key].failures, 0);
+                std::fs::write(folder.join("gt-api-error"), b"expected").unwrap();
+                assert_eq!(
+                    find_with_cancel(&folder, &lookup, &|| false)
+                        .err()
+                        .as_deref(),
+                    Some("Forgejo API request failed (HTTP 500): fixture error")
+                );
             }
             return;
         }

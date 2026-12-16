@@ -44,8 +44,8 @@ fn main() {
                 || args == ["--host", &base, "whoami"]
                 || args == ["auth", "status", "--json", "host,user,active"]
                 || src_auth);
-        if hold_auth {
-            if stage == "gitcafe" {
+        if hold_auth || args == ["hold-output"] {
+            if hold_auth && stage == "gitcafe" {
                 let mut input = String::new();
                 std::io::stdin().read_to_string(&mut input).unwrap();
                 assert_eq!(input, "protocol=https\nhost=git.cafe\n\n");
@@ -111,6 +111,24 @@ fn main() {
                 );
             }
             std::fs::write(folder.join("gt-api"), b"called").unwrap();
+            if folder.join("gt-api-error").exists() {
+                eprintln!("HTTP/1.1 500 Internal Server Error");
+                println!("fixture error");
+                std::process::exit(1);
+            }
+            if folder.join("hold-output").exists() {
+                let _parent_socket = std::net::TcpStream::connect(
+                    std::fs::read_to_string(folder.join("child-address")).unwrap(),
+                )
+                .unwrap();
+                let _helper = std::process::Command::new(&exe)
+                    .arg("hold-output")
+                    .spawn()
+                    .unwrap();
+                eprintln!("HTTP/1.1 200 OK");
+                println!("[]");
+                std::process::exit(0);
+            }
             if folder.join("child-address").exists() {
                 let mut socket = std::net::TcpStream::connect(
                     std::fs::read_to_string(folder.join("child-address")).unwrap(),

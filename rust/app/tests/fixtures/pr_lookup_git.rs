@@ -181,7 +181,10 @@ fn main() {
         }
         std::process::exit(1);
     }
-    if matches!(stage.as_str(), "gitlab-list" | "azure-list") {
+    if matches!(
+        stage.as_str(),
+        "gitlab-list" | "gitlab-output" | "azure-list"
+    ) {
         let remote = if stage == "azure-list" {
             "https://dev.azure.com/fixture/project/_git/repository"
         } else {
@@ -199,9 +202,26 @@ fn main() {
             println!("origin");
             return;
         }
+        if stage == "gitlab-output" && args.first().is_some_and(|arg| arg == "mr") {
+            match std::fs::read_to_string(folder.join("retry")).as_deref() {
+                Ok("denied") => {
+                    eprintln!("authentication failed");
+                    std::process::exit(1);
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    let _child = std::process::Command::new(&exe)
+                        .arg("hold-output")
+                        .spawn()
+                        .unwrap();
+                }
+            }
+            println!("[]");
+            return;
+        }
         if args
             .first()
-            .is_some_and(|arg| arg == "mr" || arg == "repos")
+            .is_some_and(|arg| matches!(arg.as_str(), "mr" | "repos" | "hold-output"))
         {
             let mut socket =
                 std::net::TcpStream::connect(std::fs::read_to_string("child-address").unwrap())

@@ -2049,6 +2049,7 @@ mod tests {
             return;
         }
         hosted_http_lookup_fixture();
+        gitlab_output_drain_fixture();
         for (stage, cancel_final) in [
             ("origin-token", true),
             ("origin-token", false),
@@ -2184,6 +2185,106 @@ mod tests {
                 assert!(entry.expires <= Instant::now());
             }
         }
+    }
+
+    fn gitlab_output_drain_fixture() {
+        use std::io::{Read, Write};
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = std::fs::canonicalize(dir.path()).unwrap();
+        let lookup = Lookup {
+            branch: "child".into(),
+            upstream: Some("origin/child".into()),
+            default: None,
+        };
+        let key = format!("{}\0child\0origin/child\0", folder.display());
+        let first = retain(&folder);
+        let survivor = retain(&folder);
+        let owner = Arc::new(());
+        let mut entry = empty_entry();
+        entry.loading = Some(owner.clone());
+        entry.found.pr = json!({"number":37});
+        entry.failures = 2;
+        let expires = entry.expires;
+        CACHE.lock().unwrap().entries.insert(key.clone(), entry);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = runtime
+            .block_on(async { tokio::net::TcpListener::bind("127.0.0.1:0").await })
+            .unwrap();
+        std::fs::write(folder.join("blocked-stage"), "gitlab-output").unwrap();
+        std::fs::write(
+            folder.join("child-address"),
+            listener.local_addr().unwrap().to_string(),
+        )
+        .unwrap();
+        let limit = Duration::from_secs(5);
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let result = find_with_cancel(&folder, &lookup, &|| !owns_load(&key, &owner));
+                let canceled = result
+                    .as_ref()
+                    .is_err_and(|error| error == "git command canceled");
+                complete(&key, &owner, 0, result);
+                done_tx.send(canceled).unwrap();
+            });
+            let mut socket = runtime
+                .block_on(async { tokio::time::timeout(limit, listener.accept()).await })
+                .unwrap()
+                .unwrap()
+                .0
+                .into_std()
+                .unwrap();
+            socket.set_nonblocking(false).unwrap();
+            socket.set_read_timeout(Some(limit)).unwrap();
+            let mut started = [0; 7];
+            socket.read_exact(&mut started).unwrap();
+            assert_eq!(&started, b"started");
+            drop(first);
+            assert!(owns_load(&key, &owner));
+            socket.write_all(b"p").unwrap();
+            let mut alive = [0; 5];
+            socket.read_exact(&mut alive).unwrap();
+            assert_eq!(&alive, b"alive");
+            assert_eq!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+            drop(survivor);
+            let released = done_rx.recv_timeout(limit);
+            if released.is_err() {
+                let _ = socket.write_all(b"x");
+            }
+            worker.join().unwrap();
+            assert_eq!(
+                released,
+                Ok(true),
+                "GitLab read kept draining inherited output"
+            );
+            let closed = socket.read(&mut [0]);
+            assert!(
+                matches!(closed, Ok(0))
+                    || closed.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset)
+            );
+        });
+        {
+            let cache = CACHE.lock().unwrap();
+            let entry = &cache.entries[&key];
+            assert!(entry.loading.is_none());
+            assert_eq!(entry.expires, expires);
+            assert_eq!(entry.failures, 2);
+            assert_eq!(entry.found.pr, json!({"number":37}));
+        }
+        std::fs::write(folder.join("retry"), "denied").unwrap();
+        assert_eq!(
+            find(&folder, &lookup).err().as_deref(),
+            Some("GitLab CLI is not authenticated. Run `glab auth login` and retry.")
+        );
+        std::fs::write(folder.join("retry"), "success").unwrap();
+        assert!(load(&folder, &lookup, &key).pr.is_null());
+        assert_eq!(CACHE.lock().unwrap().entries[&key].failures, 0);
     }
 
     #[test]

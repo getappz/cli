@@ -1,6 +1,7 @@
 //! GitLab issues over `glab api`, as `packages/source-control-gitlab`'s `GitLabIssueTracker`
 //! reads and writes them. GitLab pages by offset, so every cursor is a page number.
 use super::linear::{Api as Call, Failure};
+use crate::provider_run::Tree;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -134,15 +135,6 @@ pub(in crate::serve) fn spawn_with_cancel(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|_| true)?;
-    fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
-        std::thread::spawn(move || {
-            let mut all = Vec::new();
-            if let Some(pipe) = pipe {
-                let _ = pipe.take(OUTPUT_LIMIT).read_to_end(&mut all);
-            }
-            all
-        })
-    }
     let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -170,27 +162,75 @@ pub(in crate::serve) fn spawn_with_cancel(
     })
 }
 
-fn execute(command: Command, body: &Value) -> Result<String, Failure> {
-    execute_with_cancel(command, body, &|| false)
+fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut all = Vec::new();
+        if let Some(pipe) = pipe {
+            let _ = pipe.take(OUTPUT_LIMIT).read_to_end(&mut all);
+        }
+        all
+    })
 }
 
-fn execute_with_cancel(
-    command: Command,
-    body: &Value,
-    cancelled: &dyn Fn() -> bool,
-) -> Result<String, Failure> {
+fn spawn_lookup(mut command: Command, cancelled: &dyn Fn() -> bool) -> Result<Output, bool> {
+    if cancelled() {
+        return Err(false);
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut tree = Tree::new(&mut command).map_err(|_| true)?;
+    let child = tree.child_mut();
+    let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    let deadline = Instant::now() + TIMEOUT;
+    let status = loop {
+        if cancelled() {
+            drop(tree);
+            let _ = out.join();
+            let _ = err.join();
+            return Err(false);
+        }
+        // A helper can still hold the pipes after glab exits.
+        if let Some(status) = tree.try_wait().map_err(|_| false)?
+            && out.is_finished()
+            && err.is_finished()
+        {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            return Err(false);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    Ok(Output {
+        status,
+        stdout: out.join().unwrap_or_default(),
+        stderr: err.join().unwrap_or_default(),
+    })
+}
+
+fn execute(command: Command, body: &Value) -> Result<String, Failure> {
     let body = (!body.is_null()).then(|| body.to_string());
-    let output =
-        spawn_with_cancel(command, body.as_deref(), TIMEOUT, cancelled).map_err(|missing| {
-            if missing {
-                failure(
-                    "missing-tool",
-                    "GitLab CLI (`glab`) is required but not available on PATH.",
-                )
-            } else {
-                refused("GitLab CLI command failed.")
-            }
-        })?;
+    read_output(spawn_with_cancel(
+        command,
+        body.as_deref(),
+        TIMEOUT,
+        &|| false,
+    ))
+}
+
+fn read_output(output: Result<Output, bool>) -> Result<String, Failure> {
+    let output = output.map_err(|missing| {
+        if missing {
+            failure(
+                "missing-tool",
+                "GitLab CLI (`glab`) is required but not available on PATH.",
+            )
+        } else {
+            refused("GitLab CLI command failed.")
+        }
+    })?;
     if !output.status.success() {
         return Err(classify(&String::from_utf8_lossy(&output.stderr)));
     }
@@ -212,8 +252,7 @@ pub(crate) fn cli(
             command.env(name, "");
         }
     }
-    let result =
-        execute_with_cancel(command, &Value::Null, cancelled).map_err(|failure| failure.detail);
+    let result = read_output(spawn_lookup(command, cancelled)).map_err(|failure| failure.detail);
     if cancelled() {
         Err("git command canceled".into())
     } else {

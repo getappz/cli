@@ -450,6 +450,26 @@ impl Checkout<'_> {
         output(self.cwd, &["config", "--get", key])
     }
 
+    fn config_with_cancel(
+        &self,
+        key: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<String>, String> {
+        let read = super::git_vcs::git_run_cancelled(
+            self.cwd,
+            &["config", "--get", key],
+            None,
+            None,
+            Duration::from_secs(60),
+            cancelled,
+        );
+        match read {
+            Ok((0, out, _)) => Ok(Some(out.trim().to_owned()).filter(|out| !out.is_empty())),
+            _ if cancelled() => Err("git command canceled".into()),
+            _ => Ok(None),
+        }
+    }
+
     fn path_of(&self, remote: &str) -> Option<String> {
         remote_url(self.cwd, remote)
             .and_then(|url| split_remote(&url))
@@ -470,21 +490,7 @@ impl Checkout<'_> {
     ) -> Result<Head, String> {
         let configured = match remote {
             Some(remote) => Some(remote.to_owned()),
-            None => {
-                let read = super::git_vcs::git_run_cancelled(
-                    self.cwd,
-                    &["config", "--get", &format!("branch.{branch}.remote")],
-                    None,
-                    None,
-                    Duration::from_secs(60),
-                    cancelled,
-                );
-                match read {
-                    Ok((0, out, _)) => Some(out.trim().to_owned()).filter(|out| !out.is_empty()),
-                    _ if cancelled() => return Err("git command canceled".into()),
-                    _ => None,
-                }
-            }
+            None => self.config_with_cancel(&format!("branch.{branch}.remote"), cancelled)?,
         };
         let local = configured.as_deref() == Some(".");
         let remote = configured.filter(|name| name != ".");
@@ -608,10 +614,15 @@ impl Checkout<'_> {
         let default = lookup.default.as_deref();
         let upstream_is_base = default == Some(head.branch.as_str())
             || (default.is_none() && matches!(head.branch.as_str(), "main" | "master"))
-            || self
-                .config(&format!("branch.{branch}.t3-merge-base"))
-                .or_else(|| self.config(&format!("branch.{branch}.gh-merge-base")))
-                .is_some_and(|base| base == head.branch);
+            || match self
+                .config_with_cancel(&format!("branch.{branch}.t3-merge-base"), cancelled)?
+            {
+                Some(base) => Some(base),
+                None => {
+                    self.config_with_cancel(&format!("branch.{branch}.gh-merge-base"), cancelled)?
+                }
+            }
+            .is_some_and(|base| base == head.branch);
         if !upstream_is_base {
             return Ok(Some(head));
         }
@@ -1130,6 +1141,10 @@ mod tests {
             ("config", true),
             ("head", false),
             ("head", true),
+            ("base", false),
+            ("base", true),
+            ("legacy-base", false),
+            ("legacy-base", true),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let folder = std::fs::canonicalize(dir.path()).unwrap();
@@ -1154,7 +1169,14 @@ mod tests {
                     &folder,
                     &Lookup {
                         branch: "child".into(),
-                        upstream: Some("origin/child".into()),
+                        upstream: Some(
+                            if matches!(stage, "base" | "legacy-base") {
+                                "origin/other"
+                            } else {
+                                "origin/child"
+                            }
+                            .into(),
+                        ),
                         default: None,
                     },
                     &|| !owns_load(&worker_key, &owner),

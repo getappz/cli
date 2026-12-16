@@ -11,7 +11,7 @@ fn main() {
             return;
         }
     } else if args == ["config", "--get-regexp", r"^remote\..*\.gh-resolved$"] {
-        if stage == "head" {
+        if matches!(stage.as_str(), "head" | "base" | "legacy-base") {
             println!("remote.origin.gh-resolved base");
             return;
         }
@@ -28,6 +28,14 @@ fn main() {
             return;
         }
         std::fs::write(marker, b"").unwrap();
+    } else if matches!(stage.as_str(), "base" | "legacy-base")
+        && args == ["config", "--get", "branch.child.remote"]
+    {
+        println!("origin");
+        return;
+    } else if (stage == "base" && args == ["config", "--get", "branch.child.t3-merge-base"])
+        || (stage == "legacy-base" && args == ["config", "--get", "branch.child.gh-merge-base"])
+    {
     } else {
         std::process::exit(1);
     }
@@ -43,5 +51,7 @@ fn main() {
         println!("remote.origin.gh-resolved invalid");
     } else if stage == "head" {
         println!(".");
+    } else if matches!(stage.as_str(), "base" | "legacy-base") {
+        println!("other");
     }
 }

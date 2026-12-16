@@ -457,9 +457,35 @@ impl Checkout<'_> {
     }
 
     fn head(&self, branch: &str, upstream: Option<&str>, remote: Option<&str>) -> Head {
-        let configured = remote
-            .map(str::to_owned)
-            .or_else(|| self.config(&format!("branch.{branch}.remote")));
+        self.head_with_cancel(branch, upstream, remote, &|| false)
+            .expect("uncanceled head read")
+    }
+
+    fn head_with_cancel(
+        &self,
+        branch: &str,
+        upstream: Option<&str>,
+        remote: Option<&str>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Head, String> {
+        let configured = match remote {
+            Some(remote) => Some(remote.to_owned()),
+            None => {
+                let read = super::git_vcs::git_run_cancelled(
+                    self.cwd,
+                    &["config", "--get", &format!("branch.{branch}.remote")],
+                    None,
+                    None,
+                    Duration::from_secs(60),
+                    cancelled,
+                );
+                match read {
+                    Ok((0, out, _)) => Some(out.trim().to_owned()).filter(|out| !out.is_empty()),
+                    _ if cancelled() => return Err("git command canceled".into()),
+                    _ => None,
+                }
+            }
+        };
         let local = configured.as_deref() == Some(".");
         let remote = configured.filter(|name| name != ".");
         let head_branch = upstream
@@ -488,12 +514,12 @@ impl Checkout<'_> {
             _ => other && !only && repository.is_some(),
         };
         let cross = differs || (remote.is_some() && !only && repository.is_some() && !targets);
-        Head {
+        Ok(Head {
             branch: head_branch.to_owned(),
             remote,
             repository,
             cross,
-        }
+        })
     }
 
     /// The remote carrying a branch of this name, preferring `preferred`, then origin.
@@ -559,19 +585,25 @@ impl Checkout<'_> {
     }
 
     /// The head to look up, or `None` when the branch cannot have a pull request of its own.
-    fn lookup_head(&self, lookup: &Lookup) -> Option<Head> {
+    fn lookup_head(
+        &self,
+        lookup: &Lookup,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<Head>, String> {
         let branch = lookup.branch.as_str();
-        let head = self.head(branch, lookup.upstream.as_deref(), None);
+        let head = self.head_with_cancel(branch, lookup.upstream.as_deref(), None, cancelled)?;
         if (lookup.upstream.is_none() || head.remote.is_none())
             && let Some(remote) = self.published_remote(branch)
             && head.remote.as_deref() != Some(remote.as_str())
         {
-            return Some(self.head(branch, None, Some(&remote)));
+            return self
+                .head_with_cancel(branch, None, Some(&remote), cancelled)
+                .map(Some);
         }
         let tracks_fork = head.cross
             && (head.remote.as_deref() != Some("origin") || is_pull_request_branch(branch));
         if head.branch == branch || tracks_fork {
-            return Some(head);
+            return Ok(Some(head));
         }
         let default = lookup.default.as_deref();
         let upstream_is_base = default == Some(head.branch.as_str())
@@ -581,10 +613,13 @@ impl Checkout<'_> {
                 .or_else(|| self.config(&format!("branch.{branch}.gh-merge-base")))
                 .is_some_and(|base| base == head.branch);
         if !upstream_is_base {
-            return Some(head);
+            return Ok(Some(head));
         }
-        let remote = self.tracking_remote(branch, head.remote.as_deref())?;
-        Some(self.head(branch, None, Some(&remote)))
+        let Some(remote) = self.tracking_remote(branch, head.remote.as_deref()) else {
+            return Ok(None);
+        };
+        self.head_with_cancel(branch, None, Some(&remote), cancelled)
+            .map(Some)
     }
 
     /// A branch never pushed, in a repository that does track remotes.
@@ -907,7 +942,7 @@ fn find_with_cancel(
     let Some(checkout) = checkout else {
         return Ok(Found::default());
     };
-    let Some(head) = checkout.lookup_head(lookup) else {
+    let Some(head) = checkout.lookup_head(lookup, cancelled)? else {
         return Ok(Found::default());
     };
     if (lookup.upstream.is_none() || head.remote.is_none())
@@ -1093,6 +1128,8 @@ mod tests {
             ("remote", true),
             ("config", false),
             ("config", true),
+            ("head", false),
+            ("head", true),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let folder = std::fs::canonicalize(dir.path()).unwrap();

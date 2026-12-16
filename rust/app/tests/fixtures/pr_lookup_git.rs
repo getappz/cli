@@ -10,8 +10,25 @@ fn main() {
             println!("origin https://github.com/fixture/repository.git (fetch)");
             return;
         }
-    } else if stage != "config" || args != ["config", "--get-regexp", r"^remote\..*\.gh-resolved$"]
-    {
+    } else if args == ["config", "--get-regexp", r"^remote\..*\.gh-resolved$"] {
+        if stage == "head" {
+            println!("remote.origin.gh-resolved base");
+            return;
+        }
+        if stage != "config" {
+            std::process::exit(1);
+        }
+    } else if stage == "head" && args == ["for-each-ref", "--count=1", "refs/remotes"] {
+        println!("refs/remotes/origin/other");
+        return;
+    } else if stage == "head" && args == ["config", "--get", "branch.child.remote"] {
+        let marker = std::path::Path::new("head-read");
+        if marker.exists() {
+            println!(".");
+            return;
+        }
+        std::fs::write(marker, b"").unwrap();
+    } else {
         std::process::exit(1);
     }
     let mut socket =
@@ -24,5 +41,7 @@ fn main() {
     socket.read_exact(&mut release).unwrap();
     if stage == "config" {
         println!("remote.origin.gh-resolved invalid");
+    } else if stage == "head" {
+        println!(".");
     }
 }

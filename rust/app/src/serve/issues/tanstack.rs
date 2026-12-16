@@ -1,6 +1,6 @@
 //! TanStack Source issues over its REST API, as `packages/source-control-tanstack-source`'s
 //! `TanStackSourceIssueTracker`, `TanStackSourceApi` and `TanStackSourceCredentials` do it.
-use super::gitcafe::{cli, exchange, problem_text};
+use super::gitcafe::{BODY_LIMIT, cli, exchange, exchange_get, problem_text};
 use super::gitlab::{encode, spawn};
 use super::linear::{Api as Call, Failure};
 use serde_json::{Map, Value, json};
@@ -14,8 +14,8 @@ mod listing;
 
 pub(crate) const TRACKER: &str = "tanstack-source";
 const HOST: &str = "source.tanstack.com";
+const API_PREFIX: &str = "/api/v1";
 const MAX_LIST_PAGES: u32 = 5;
-const BODY_LIMIT: u64 = 8_000_000;
 const TOKEN_TTL: Duration = Duration::from_secs(300);
 
 /// One call: the path below `/api/v1`, and `{method, body}`. Answers with the body.
@@ -192,8 +192,15 @@ fn token_from(
 fn send(origin: &str, token: &str, path: &str, options: &Value) -> Result<String, Failure> {
     let method = options["method"].as_str().unwrap_or("GET");
     let body = (!options["body"].is_null()).then(|| options["body"].to_string());
-    let response = exchange(origin, "/api/v1", &format!("Bearer {token}"), method, path, body.as_deref())
-        .ok_or_else(|| refused("Could not reach TanStack Source."))?;
+    let response = exchange(
+        origin,
+        API_PREFIX,
+        &format!("Bearer {token}"),
+        method,
+        path,
+        body.as_deref(),
+    )
+    .ok_or_else(|| refused("Could not reach TanStack Source."))?;
     let status = response.status();
     let retry_after = response
         .header("retry-after")
@@ -204,6 +211,10 @@ fn send(origin: &str, token: &str, path: &str, options: &Value) -> Result<String
         .take(BODY_LIMIT)
         .read_to_string(&mut text)
         .map_err(|_| unreadable())?;
+    answer(status, retry_after, text)
+}
+
+fn answer(status: u16, retry_after: Option<u64>, text: String) -> Result<String, Failure> {
     if (200..300).contains(&status) {
         return Ok(text);
     }
@@ -236,21 +247,51 @@ pub(crate) fn api(
 ) -> impl Fn(&str, Value) -> Result<Value, Failure> + Sync + use<> {
     let (dir, host) = (dir.to_path_buf(), host.to_owned());
     move |path, options| {
-        // A remote or link may name any host; the token only goes to Source's own.
-        if !host.eq_ignore_ascii_case(HOST) {
-            return Err(refused(
-                "TanStack Source issues live in owner/name repositories.",
-            ));
-        }
-        let answer = send(&format!("https://{HOST}"), &token(&dir)?, path, &options);
-        if answer
-            .as_ref()
-            .is_err_and(|e| e.reason == "unauthenticated")
-        {
-            tokens().clear();
-        }
-        answer.map(Value::String)
+        authorized(&dir, &host, |origin, token| {
+            send(origin, token, path, &options)
+        })
+        .map(Value::String)
     }
+}
+
+pub(in crate::serve) fn get_with_cancel(
+    dir: &Path,
+    host: &str,
+    path: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String, Failure> {
+    authorized(dir, host, |origin, token| {
+        let response = exchange_get(
+            origin,
+            API_PREFIX,
+            token,
+            path,
+            "TanStack Source",
+            cancelled,
+        )?;
+        answer(response.status, response.retry_after, response.text)
+    })
+}
+
+fn authorized(
+    dir: &Path,
+    host: &str,
+    send: impl FnOnce(&str, &str) -> Result<String, Failure>,
+) -> Result<String, Failure> {
+    // A remote or link may name any host; the token only goes to Source's own.
+    if !host.eq_ignore_ascii_case(HOST) {
+        return Err(refused(
+            "TanStack Source issues live in owner/name repositories.",
+        ));
+    }
+    let answer = send(&format!("https://{HOST}"), &token(dir)?);
+    if answer
+        .as_ref()
+        .is_err_and(|e| e.reason == "unauthenticated")
+    {
+        tokens().clear();
+    }
+    answer
 }
 
 fn repo(scope: &str) -> Result<String, Failure> {

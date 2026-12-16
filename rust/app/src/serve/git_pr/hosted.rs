@@ -516,10 +516,10 @@ pub(super) fn list(
             gitcafe_pulls(&get, host, repository, branch, open)
         }
         "tanstack-source" => {
-            let api = tanstack::api(dir, host);
             let get = |path: &str| {
-                let answer = api(path, json!({})).map_err(|failure| failure.detail)?;
-                json_of(answer.as_str().unwrap_or_default())
+                let answer = tanstack::get_with_cancel(dir, host, path, cancelled)
+                    .map_err(|failure| failure.detail)?;
+                json_of(&answer)
             };
             tanstack_pulls(&get, host, repository, branch, open)
         }

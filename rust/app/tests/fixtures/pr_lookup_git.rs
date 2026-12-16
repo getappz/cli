@@ -14,13 +14,13 @@ fn main() {
     };
     let args: Vec<_> = std::env::args().skip(1).collect();
     let stage = std::fs::read_to_string(folder.join("blocked-stage")).unwrap();
-    if stage.starts_with("forgejo-") || stage == "gitcafe" {
-        let base = std::fs::read_to_string(folder.join("forgejo-base")).unwrap();
-        let remote = if stage == "gitcafe" {
-            "https://git.cafe/fixture/repository.git".to_owned()
-        } else {
-            format!("{base}/fixture/repository.git")
+    if stage.starts_with("forgejo-") || matches!(stage.as_str(), "gitcafe" | "tanstack-source") {
+        let base = match stage.as_str() {
+            "gitcafe" => "https://git.cafe".to_owned(),
+            "tanstack-source" => "https://source.tanstack.com".to_owned(),
+            _ => std::fs::read_to_string(folder.join("forgejo-base")).unwrap(),
         };
+        let remote = format!("{base}/fixture/repository.git");
         let hold_auth = folder.join("hold-auth").exists()
             && (args
                 == [

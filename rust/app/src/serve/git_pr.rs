@@ -1202,6 +1202,8 @@ mod tests {
             "cafe-http",
             "cafe-http-survivor",
             "cafe-http-cancel",
+            "tanstack-http-survivor",
+            "tanstack-http-cancel",
             "fj-auth-cancel",
             "gt-auth-cancel",
             "fj-http-cancel",
@@ -1222,6 +1224,10 @@ mod tests {
             }
             if mode.starts_with("cafe-http") {
                 command.env("CAFE_TOKEN", "fixture-token");
+            } else if mode.starts_with("tanstack-http") {
+                command
+                    .env("T3CODE_FEATURE_FLAGS", "tanstack_source")
+                    .env("SRC_TOKEN", "fixture-token");
             }
             let result = command
                 .args([
@@ -1256,7 +1262,7 @@ mod tests {
         };
         let cancel_final = mode.ends_with("-cancel");
         let credential = mode.contains("-auth-");
-        let http_held = mode.starts_with("fj-http-") || mode.starts_with("cafe-http-");
+        let http_held = mode.starts_with("fj-http-");
         let mutation = mode == "gt-mutation";
         let held = credential || (mode.starts_with("gt-") && !mutation);
         let mode = if mode.starts_with("cafe-") {
@@ -1270,6 +1276,17 @@ mod tests {
         };
         let folder = std::fs::canonicalize(std::env::home_dir().unwrap()).unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        if mode.starts_with("tanstack-http-") {
+            tls_lookup_fixture(
+                &folder,
+                listener,
+                "tanstack-source",
+                "source.tanstack.com",
+                "/api/v1",
+                cancel_final,
+            );
+            return;
+        }
         let base = format!("http://{}", listener.local_addr().unwrap());
         std::fs::write(
             folder.join("blocked-stage"),
@@ -1303,7 +1320,14 @@ mod tests {
             if mode == "cafe" { "gitcafe" } else { "forgejo" }
         );
         if mode == "cafe" && !credential {
-            gitcafe_http_fixture(&folder, listener, cancel_final, http_held);
+            tls_lookup_fixture(
+                &folder,
+                listener,
+                "gitcafe",
+                "git.cafe",
+                "/api",
+                cancel_final,
+            );
             return;
         }
         if credential {
@@ -1523,11 +1547,13 @@ mod tests {
         assert_eq!(folder.join("gt-api").exists(), mode == "gt");
     }
 
-    fn gitcafe_http_fixture(
+    fn tls_lookup_fixture(
         folder: &Path,
         listener: std::net::TcpListener,
+        forge: &str,
+        host: &'static str,
+        prefix: &str,
         cancel_final: bool,
-        held: bool,
     ) {
         use crate::serve::issues::gitcafe::{FIXTURE_AGENT, FIXTURE_CLIENT};
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -1543,11 +1569,20 @@ mod tests {
             .with_root_certificates(roots)
             .with_no_client_auth();
         let address = listener.local_addr().unwrap();
+        if forge == "tanstack-source" {
+            std::fs::write(folder.join("blocked-stage"), forge).unwrap();
+            let remote = format!("https://{host}/fixture/repository.git");
+            assert_eq!(
+                super::super::forge_probe::provider_info(folder, &remote).unwrap()["kind"],
+                forge,
+            );
+        }
+        let authority = format!("{host}:443");
         let agent = ureq::AgentBuilder::new()
             .redirects(0)
             .timeout(Duration::from_secs(5))
-            .resolver(move |host: &str| {
-                assert_eq!(host, "git.cafe:443");
+            .resolver(move |resolved: &str| {
+                assert_eq!(resolved, authority);
                 Ok(vec![address])
             })
             .tls_config(Arc::new(tls.clone()))
@@ -1556,7 +1591,7 @@ mod tests {
         let client = reqwest::Client::builder()
             .no_proxy()
             .tls_backend_preconfigured(tls)
-            .resolve("git.cafe", address)
+            .resolve(host, address)
             .timeout(Duration::from_secs(5))
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -1615,7 +1650,7 @@ mod tests {
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         assert!(
                             Instant::now() < deadline,
-                            "canonical GitCafe request not received"
+                            "canonical {host} request not received"
                         );
                         std::thread::yield_now();
                     }
@@ -1639,15 +1674,18 @@ mod tests {
                 socket.read_exact(&mut byte).unwrap();
                 request.push(byte[0]);
             }
-            assert_eq!(socket.conn.server_name(), Some("git.cafe"));
+            assert_eq!(socket.conn.server_name(), Some(host));
             let request = String::from_utf8(request).unwrap();
             assert!(
-                request.starts_with("GET /api/repos/fixture/repository/pulls?"),
+                request.starts_with(&format!("GET {prefix}/repos/fixture/repository/pulls?")),
                 "{request}"
             );
+            if forge == "tanstack-source" {
+                assert!(request.contains("head=child"));
+            }
             assert_eq!(request.contains("state=open"), open);
             let headers = request.to_ascii_lowercase();
-            assert!(headers.contains("\r\nhost: git.cafe\r\n"));
+            assert!(headers.contains(&format!("\r\nhost: {host}\r\n")));
             assert!(headers.contains("\r\nauthorization: bearer fixture-token\r\n"));
             socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"items\":[").unwrap();
             socket.flush().unwrap();
@@ -1657,7 +1695,7 @@ mod tests {
                 rx.try_recv(),
                 Err(std::sync::mpsc::TryRecvError::Empty)
             ));
-            let result = if held && cancel_final {
+            let result = if cancel_final {
                 drop(survivor);
                 let result = rx.recv_timeout(Duration::from_secs(2));
                 if result.is_err() {
@@ -1681,7 +1719,10 @@ mod tests {
                     || closed.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset)
             );
             let entry = CACHE.lock().unwrap().entries.remove(&key).unwrap();
-            assert_eq!(result.unwrap(), cancel_final);
+            assert_eq!(
+                result.expect("lookup did not finish while the response body was held"),
+                cancel_final
+            );
             assert!(entry.loading.is_none());
             if cancel_final {
                 assert_eq!(entry.failures, 2);

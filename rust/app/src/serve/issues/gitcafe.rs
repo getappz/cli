@@ -15,7 +15,7 @@ const HOSTS: [&str; 2] = ["git.cafe", "staging.git.cafe"];
 const PAGE_SIZE: u64 = 100;
 const MAX_COMMENT_PAGES: u32 = 30;
 const MAX_LABEL_PAGES: u32 = 10;
-const BODY_LIMIT: u64 = 8_000_000;
+pub(super) const BODY_LIMIT: u64 = 8_000_000;
 const TIMEOUT: Duration = Duration::from_secs(30);
 const TOKEN_TTL: Duration = Duration::from_secs(300);
 
@@ -252,8 +252,28 @@ fn get_with_cancel(
     path: &str,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<String, Failure> {
-    let unreachable = || refused("Could not reach GitCafe.");
-    let mut url = Url::parse(&format!("{origin}/api{path}")).map_err(|_| unreachable())?;
+    let response = exchange_get(origin, "/api", token, path, "GitCafe", cancelled)?;
+    answer(response.status, response.text)
+}
+
+pub(super) struct ReadResponse {
+    pub status: u16,
+    pub retry_after: Option<u64>,
+    pub text: String,
+}
+
+pub(super) fn exchange_get(
+    origin: &str,
+    prefix: &str,
+    token: &str,
+    path: &str,
+    forge: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<ReadResponse, Failure> {
+    let unreachable = || refused(format!("Could not reach {forge}."));
+    let unreadable = || refused(format!("{forge} returned an unreadable response."));
+    let mut url = Url::parse(&format!("{origin}{prefix}{path}")).map_err(|_| unreachable())?;
+    let below = format!("{prefix}/");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -299,13 +319,18 @@ fn get_with_cancel(
                             next.origin() == url.origin()
                                 && next.username().is_empty()
                                 && next.password().is_none()
-                                && next.path().starts_with("/api/")
+                                && next.path().starts_with(&below)
                         });
                     if let Some(next) = next {
                         url = next;
                         continue;
                     }
                 }
+                let retry_after = response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.trim().parse().ok());
                 let mut bytes = Vec::new();
                 while (bytes.len() as u64) < BODY_LIMIT {
                     let Some(chunk) = response.chunk().await.map_err(|_| unreadable())? else {
@@ -315,7 +340,11 @@ fn get_with_cancel(
                     bytes.extend_from_slice(&chunk[..count]);
                 }
                 let text = String::from_utf8(bytes).map_err(|_| unreadable())?;
-                return answer(status, text);
+                return Ok(ReadResponse {
+                    status,
+                    retry_after,
+                    text,
+                });
             }
             unreachable!()
         };

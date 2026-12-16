@@ -215,6 +215,17 @@ fn require_project(dir: &Path, payload: &Value) -> Result<ProjectInfo, Value> {
 }
 
 pub(super) fn github_token(dir: &Path, host: &str) -> Result<String, Value> {
+    github_token_with_cancel(dir, host, &|| false)
+}
+
+pub(super) fn github_token_with_cancel(
+    dir: &Path,
+    host: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String, Value> {
+    if cancelled() {
+        return Err(operation_error("resolveCredential", "git command canceled"));
+    }
     let settings_path = dir.join("settings.json");
     if let Ok(text) = std::fs::read_to_string(&settings_path) {
         if let Ok(settings) = serde_json::from_str::<Value>(&text) {
@@ -263,6 +274,11 @@ pub(super) fn github_token(dir: &Path, host: &str) -> Result<String, Value> {
         Ok(mut child) => {
             let deadline = Instant::now() + Duration::from_secs(10);
             let status = loop {
+                if cancelled() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(operation_error("resolveCredential", "git command canceled"));
+                }
                 match child.try_wait() {
                     Ok(Some(status)) => break Ok(status),
                     Ok(None) if Instant::now() < deadline => {
@@ -289,6 +305,9 @@ pub(super) fn github_token(dir: &Path, host: &str) -> Result<String, Value> {
                 }
             };
             match status {
+                Ok(_) if cancelled() => {
+                    Err(operation_error("resolveCredential", "git command canceled"))
+                }
                 Ok(st) if st.success() => {
                     let mut buf = Vec::new();
                     if let Some(out) = child.stdout.take() {
@@ -309,13 +328,17 @@ pub(super) fn github_token(dir: &Path, host: &str) -> Result<String, Value> {
                     Err(unavailable_error(
                         "cli-unauthenticated",
                         Some("github"),
-                        Some(&format!("No GitHub credential for {host}: run `gh auth login --hostname {host}`.")),
+                        Some(&format!(
+                            "No GitHub credential for {host}: run `gh auth login --hostname {host}`."
+                        )),
                     ))
                 }
                 Ok(_) => Err(unavailable_error(
                     "cli-unauthenticated",
                     Some("github"),
-                    Some(&format!("No GitHub credential for {host}: run `gh auth login --hostname {host}`.")),
+                    Some(&format!(
+                        "No GitHub credential for {host}: run `gh auth login --hostname {host}`."
+                    )),
                 )),
                 Err(e) => Err(e),
             }
@@ -323,7 +346,9 @@ pub(super) fn github_token(dir: &Path, host: &str) -> Result<String, Value> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(unavailable_error(
             "cli-missing",
             Some("github"),
-            Some(&format!("No GitHub credential for {host}: set GH_TOKEN, or install the GitHub CLI and run `gh auth login`.")),
+            Some(&format!(
+                "No GitHub credential for {host}: set GH_TOKEN, or install the GitHub CLI and run `gh auth login`."
+            )),
         )),
         Err(err) => Err(operation_error("resolveCredential", &err.to_string())),
     }

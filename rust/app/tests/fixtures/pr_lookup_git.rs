@@ -1,8 +1,47 @@
 use std::io::{Read, Write};
 
 fn main() {
+    let exe = std::env::current_exe().unwrap();
+    let folder = if exe.file_stem().unwrap() == "gh" {
+        std::path::PathBuf::from(
+            std::fs::read_to_string(exe.parent().unwrap().join("fixture-target")).unwrap(),
+        )
+    } else {
+        std::path::PathBuf::from(".")
+    };
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let stage = std::fs::read_to_string("blocked-stage").unwrap();
+    let stage = std::fs::read_to_string(folder.join("blocked-stage")).unwrap();
+    if stage == "github-token" {
+        if args == ["remote", "-v"] {
+            println!("origin https://github.com/fixture/repository.git (fetch)");
+            return;
+        }
+        if args == ["remote", "get-url", "origin"] {
+            println!("https://github.com/fixture/repository.git");
+            return;
+        }
+        if args == ["config", "--get-regexp", r"^remote\..*\.gh-resolved$"] {
+            println!("remote.origin.gh-resolved base");
+            return;
+        }
+        if args == ["config", "--get", "branch.child.remote"] {
+            println!("origin");
+            return;
+        }
+        if args == ["auth", "token", "--hostname", "github.com"] {
+            let mut socket = std::net::TcpStream::connect(
+                std::fs::read_to_string(folder.join("child-address")).unwrap(),
+            )
+            .unwrap();
+            socket.write_all(b"started").unwrap();
+            let mut release = [0];
+            socket.read_exact(&mut release).unwrap();
+            assert_eq!(&release, b"p");
+            socket.write_all(b"alive").unwrap();
+            socket.read_exact(&mut release).unwrap();
+        }
+        std::process::exit(1);
+    }
     if matches!(stage.as_str(), "gitlab-list" | "azure-list") {
         let remote = if stage == "azure-list" {
             "https://dev.azure.com/fixture/project/_git/repository"

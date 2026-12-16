@@ -5,7 +5,7 @@ mod forges;
 mod hosted;
 
 use super::git_vcs::{git_cmd, remote_url};
-use super::pull_requests::{github_graphql, github_rest, github_token};
+use super::pull_requests::{github_graphql, github_rest, github_token_with_cancel};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use std::{
@@ -1006,7 +1006,7 @@ fn find_with_cancel(
         return Ok(Found::default());
     }
     let found = match &checkout.target {
-        Some(target) => find_github(cwd, lookup, &head, target)?,
+        Some(target) => find_github(cwd, lookup, &head, target, cancelled)?,
         None if forge == "gitlab" => {
             let run = gitlab_cli(cwd, url, &remotes, cancelled);
             pick(&head, PAGE, |open| {
@@ -1105,6 +1105,7 @@ fn find_github(
     lookup: &Lookup,
     head: &Head,
     target: &Repository,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<Candidate>, String> {
     let Repository { host, owner, name } = target;
     let detail = |error: Value| {
@@ -1112,7 +1113,13 @@ fn find_github(
             .as_str()
             .map_or_else(|| error.to_string(), str::to_owned)
     };
-    let token = github_token(cwd, host).map_err(detail)?;
+    let token = github_token_with_cancel(cwd, host, cancelled).map_err(|error| {
+        if cancelled() {
+            "git command canceled".into()
+        } else {
+            detail(error)
+        }
+    })?;
     // GraphQL cannot filter heads by owner, and names like a fork's `main` match thousands.
     let by_owner = head
         .owner()
@@ -1173,6 +1180,12 @@ mod tests {
                 .join(format!("az{}", std::env::consts::EXE_SUFFIX)),
         )
         .unwrap();
+        std::fs::copy(
+            &exe,
+            dir.path()
+                .join(format!("gh{}", std::env::consts::EXE_SUFFIX)),
+        )
+        .unwrap();
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--ignored",
@@ -1182,6 +1195,10 @@ mod tests {
             ])
             .env("PATH", dir.path())
             .env("T3_A2_LOOKUP_FIXTURE", "1")
+            .env_remove("GH_TOKEN")
+            .env_remove("GITHUB_TOKEN")
+            .env_remove("GH_ENTERPRISE_TOKEN")
+            .env_remove("GITHUB_ENTERPRISE_TOKEN")
             .output()
             .unwrap();
         assert!(
@@ -1200,6 +1217,8 @@ mod tests {
             return;
         }
         for (stage, cancel_final) in [
+            ("github-token", false),
+            ("github-token", true),
             ("azure-list", false),
             ("azure-list", true),
             ("gitlab-list", false),
@@ -1234,6 +1253,10 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let folder = std::fs::canonicalize(dir.path()).unwrap();
             std::fs::write(folder.join("blocked-stage"), stage).unwrap();
+            let fixture_dir = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+                .next()
+                .unwrap();
+            std::fs::write(fixture_dir.join("fixture-target"), folder.to_str().unwrap()).unwrap();
             let key = format!("{}\0child\0\0", folder.display());
             let first = retain(&folder);
             let survivor = retain(&folder);
@@ -1317,7 +1340,10 @@ mod tests {
             let mut cache = CACHE.lock().unwrap();
             let entry = cache.entries.remove(&key).unwrap();
             assert_eq!(result.unwrap(), cancel_final, "started child cancellation");
-            assert_eq!(entry.failures, 0);
+            assert_eq!(
+                entry.failures,
+                u32::from(stage == "github-token" && !cancel_final)
+            );
             assert!(entry.loading.is_none());
             if cancel_final {
                 assert!(entry.expires <= Instant::now());

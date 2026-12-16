@@ -61,6 +61,87 @@ mod tests {
     }
 
     #[test]
+    fn pooled_child_activity_and_response_keep_original_owner() {
+        use super::super::{Key, Pool};
+        let (dir, server) = lookup_server();
+        let mut agents = Subagents::default();
+        agents.children.insert("child".into());
+        agents.children.insert("sibling".into());
+        let pool = Pool::default();
+        let key = Key {
+            instance: "codex".into(), preview_thread_id: None, cwd: dir.path().into(),
+            executable: std::env::current_exe().unwrap(), environment: Vec::new(), launch_args: Vec::new(),
+        };
+        pool.put(key.clone(), server, "parent".into(), "original-app-thread", 7, agents);
+        assert!(pool.take(&key).is_none(), "native children retain their originating process owner");
+        let mut idle = pool.idle.lock().unwrap().pop_front().unwrap();
+        assert!(idle.ready(&mut || true));
+        // A peer barrier makes every frame available before the bounded dispatcher pass.
+        idle.server.send(json!({"method":"fixture/idle","params":{"frames":[
+            {"method":"turn/started","params":{"threadId":"child","turn":{"id":"child-turn"}}},
+            {"method":"item/agentMessage/delta","params":{"threadId":"child","turnId":"child-turn","itemId":"reply","delta":"idle reply"}},
+            {"id":"rejected-parent","method":"item/commandExecution/requestApproval","params":{"threadId":"parent","turnId":"child-turn"}},
+            {"id":"rejected-sibling","method":"item/commandExecution/requestApproval","params":{"threadId":"sibling","turnId":"child-turn"}},
+            {"id":"rejected-stale","method":"item/commandExecution/requestApproval","params":{"threadId":"child","turnId":"stale"}},
+            {"id":"idle-approval","method":"item/commandExecution/requestApproval","params":{"threadId":"child","turnId":"child-turn","itemId":"command","command":"echo offline"}}
+        ]}})).unwrap();
+        let mut frames = Vec::new();
+        loop {
+            let frame = idle.server.receive().unwrap().unwrap();
+            if frame["method"] == "fixture/drained" { break; }
+            frames.push(frame);
+        }
+        idle.deferred_frames.extend(frames);
+        pool.idle.lock().unwrap().push_back(idle);
+        let mut events = Vec::new();
+        assert!(pool.poll_idle(|_, _, _| Err("writer unavailable".into()), |_, _, _| Ok(None)).is_err());
+        pool.poll_idle(|thread, ordinal, event| {
+            assert_eq!((thread, ordinal), ("original-app-thread", 7));
+            events.push(event.clone());
+            Ok(())
+        }, |_, _, _| Ok(None)).unwrap();
+        let request = events.iter().find_map(|event| match event {
+            Event::Request { id, params, .. } => {
+                assert_eq!(params["approvalOwnerThreadId"], "child");
+                Some(id.clone())
+            }
+            _ => None,
+        }).expect("idle child approval was discarded");
+        assert!(events.iter().any(|event| matches!(event, Event::Subagent(value) if value["type"] == "message" && value["thread"] == "child")));
+        {
+            let idle = pool.idle.lock().unwrap();
+            let agents = &idle[0].subagents;
+            assert!(agents.approval_owner(&json!({"threadId":"parent","turnId":"child-turn"}), false).is_none());
+            assert!(agents.approval_owner(&json!({"threadId":"sibling","turnId":"child-turn"}), false).is_none());
+            assert!(agents.approval_owner(&json!({"threadId":"child","turnId":"stale"}), false).is_none());
+        }
+        assert!(pool.take(&key).is_none(), "pending response must retain its process");
+        pool.poll_idle(|_, _, _| Ok(()), |thread, ordinal, id| {
+            assert_eq!((thread, ordinal, id), ("original-app-thread", 7, request.as_str()));
+            Ok(Some(json!({"decision":"accept"})))
+        }).unwrap();
+        let mut idle = pool.idle.lock().unwrap().pop_front().unwrap();
+        let id = idle.server.next_id();
+        let verified = idle.server.request(json!({"id":id,"method":"fixture/verify"}), id,
+            Instant::now() + Duration::from_secs(10), &mut || true).unwrap();
+        assert_eq!(verified, json!({"delivered":true,"rejected":["rejected-parent","rejected-sibling","rejected-stale"]}));
+        idle.server.send(json!({"method":"fixture/complete"})).unwrap();
+        let completed = idle.server.receive().unwrap().unwrap();
+        idle.deferred_frames.push_back(completed);
+        pool.idle.lock().unwrap().push_back(idle);
+        pool.poll_idle(|thread, ordinal, event| {
+            assert_eq!((thread, ordinal), ("original-app-thread", 7));
+            if let Event::Subagent(value) = event { events.push(Event::Subagent(value.clone())); }
+            else { panic!("child completion escaped into parent events"); }
+            Ok(())
+        }, |_, _, _| panic!("response delivered twice")).unwrap();
+        assert!(events.iter().any(|event| matches!(event, Event::Subagent(value) if value["type"] == "status" && value["thread"] == "child" && value["status"] == "completed")));
+        assert_eq!(events.iter().filter(|event| matches!(event, Event::Request { .. })).count(), 1);
+        assert!(pool.take(&key).is_none(), "completed children still retain their originating owner");
+        pool.idle.lock().unwrap().pop_front().unwrap().server.finish_lookup_fixture();
+    }
+
+    #[test]
     fn pooled_metadata_publishes_without_starting_another_turn() {
         use super::super::{Key, Pool};
         let (dir, server) = lookup_server();
@@ -73,19 +154,19 @@ mod tests {
         };
         pool.put(key.clone(), server, "parent".into(), "app-thread", 7, agents);
         // Drain through the fixture's unsubscribe acknowledgement, without starting a turn.
-        let mut idle = pool.take(&key).unwrap();
+        let mut idle = pool.idle.lock().unwrap().pop_front().unwrap();
         assert!(idle.ready(&mut || true));
         pool.idle.lock().unwrap().push_back(idle);
-        assert!(pool.poll_metadata(|_, _, _| Err("writer unavailable".into())).is_err());
+        assert!(pool.poll_idle(|_, _, _| Err("writer unavailable".into()), |_, _, _| Ok(None)).is_err());
         let mut events = Vec::new();
-        pool.poll_metadata(|thread, ordinal, event| {
+        pool.poll_idle(|thread, ordinal, event| {
             assert_eq!((thread, ordinal), ("app-thread", 7));
             if let Event::Subagent(value) = event { events.push(value.clone()); }
             Ok(())
-        }).unwrap();
+        }, |_, _, _| Ok(None)).unwrap();
         assert_eq!(events, vec![json!({"type":"model","thread":"child","model":"while-pooled"})]);
-        pool.poll_metadata(|_, _, _| panic!("metadata published twice")).unwrap();
-        pool.take(&key).unwrap().server.finish_lookup_fixture();
+        pool.poll_idle(|_, _, _| panic!("metadata published twice"), |_, _, _| Ok(None)).unwrap();
+        pool.idle.lock().unwrap().pop_front().unwrap().server.finish_lookup_fixture();
     }
 
     #[test]
@@ -758,6 +839,10 @@ fn owners(parents: &HashMap<String, String>, thread: &str) -> Vec<String> {
 }
 
 impl Subagents {
+    pub(super) fn has_children(&self) -> bool {
+        !self.children.is_empty()
+    }
+
     pub(super) fn awaiting_registration(&self, params: &Value, legacy: bool) -> bool {
         let Some(thread) = params[if legacy { "conversationId" } else { "threadId" }].as_str() else { return false };
         if self.children.contains(thread) {

@@ -2,9 +2,39 @@ use std::io::{self, BufRead, Write};
 
 fn main() {
     let mut output = io::stdout().lock();
+    let mut delivered = false;
+    let mut rejected = Vec::new();
     for line in io::stdin().lock().lines() {
         let frame: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
         let finish = frame["method"] == "fixture/finish";
+        if frame["id"].as_str().is_some_and(|id| id.starts_with("rejected-")) && frame["method"].is_null() {
+            assert_eq!(frame["error"]["code"], -32601);
+            rejected.push(frame["id"].clone());
+            continue;
+        }
+        if frame["method"] == "fixture/idle" {
+            for notification in frame["params"]["frames"].as_array().unwrap() {
+                writeln!(output, "{notification}").unwrap();
+            }
+            writeln!(output, "{}", serde_json::json!({"method":"fixture/drained"})).unwrap();
+            output.flush().unwrap();
+            continue;
+        }
+        if frame["id"] == "idle-approval" && frame["method"].is_null() {
+            assert_eq!(frame["result"]["decision"], "accept");
+            delivered = true;
+            continue;
+        }
+        if frame["method"] == "fixture/verify" {
+            writeln!(output, "{}", serde_json::json!({"id":frame["id"],"result":{"delivered":delivered,"rejected":rejected}})).unwrap();
+            output.flush().unwrap();
+            continue;
+        }
+        if frame["method"] == "fixture/complete" {
+            writeln!(output, "{}", serde_json::json!({"method":"turn/completed","params":{"threadId":"child","turn":{"id":"child-turn","status":"completed"}}})).unwrap();
+            output.flush().unwrap();
+            continue;
+        }
         if frame["method"] == "thread/unsubscribe" {
             for notification in [
                 serde_json::json!({"method":"model/rerouted","params":{"threadId":"child","toModel":"while-pooled"}}),

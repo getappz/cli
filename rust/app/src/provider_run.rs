@@ -125,6 +125,7 @@ pub(crate) struct AntigravityLaunch {
     pub config: Value,
     pub options: Vec<(String, String)>,
 }
+#[derive(Clone)]
 pub(crate) enum Event {
     Started(String),
     AssistantText(String),

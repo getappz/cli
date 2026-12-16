@@ -38,7 +38,11 @@ struct Idle {
     thread_id: String,
     ordinal: i64,
     unsubscribe: u64,
+    unloaded: bool,
     ready_frames: VecDeque<Value>,
+    deferred_frames: VecDeque<Value>,
+    events: VecDeque<Event>,
+    requests: HashMap<String, PendingRequest>,
     // shortcut: child identity survives warm reuse only; persist it when supporting cold-session carryover.
     subagents: subagents::Subagents,
     since: Instant,
@@ -47,7 +51,41 @@ struct Idle {
 }
 
 impl Idle {
+    fn service(&mut self, frame: Value, emit: &mut dyn FnMut(&Event) -> Result<(), String>) -> Result<(), String> {
+        if self.subagents.response(&mut self.server, &frame, &mut |event| emit(event))? { return Ok(()); }
+        let method = frame["method"].as_str().unwrap_or_default();
+        let params = &frame["params"];
+        if !method.is_empty() && !frame["id"].is_null() {
+            if self.requests.values().any(|request| request.wire_id == frame["id"]) { return Ok(()); }
+            let request = match method {
+                "item/commandExecution/requestApproval" => Some(("command", "approval")),
+                "item/fileChange/requestApproval" => Some(("file-change", "approval")),
+                "item/tool/requestUserInput" => Some(("user_input", "input")),
+                "item/permissions/requestApproval" if params["permissions"].is_object() =>
+                    Some((permission_kind(&params["permissions"]), "permissions")),
+                _ => None,
+            };
+            if let Some((kind, protocol)) = request
+                && let Some(owner) = self.subagents.approval_owner(params, false)
+            {
+                let id = uuid::Uuid::new_v4().to_string();
+                let mut projection = params.clone();
+                projection["approvalOwnerThreadId"] = owner.into();
+                emit(&Event::Request { id: id.clone(), kind, params: projection })?;
+                self.requests.insert(id, PendingRequest {
+                    wire_id: frame["id"].clone(), kind, method: protocol, params: params.clone(),
+                });
+            } else {
+                self.server.send(json!({"id":frame["id"],"error":{"code":-32601,"message":"Request does not belong to a supported idle Codex child turn"}}))?;
+            }
+        } else if params["threadId"] != self.session {
+            self.subagents.route(&mut self.server, method, params, &mut |event| emit(event))?;
+        }
+        Ok(())
+    }
+
     fn ready(&mut self, active: &mut impl FnMut() -> bool) -> bool {
+        if self.unloaded { return true; }
         let deadline = Instant::now() + Duration::from_millis(250);
         let mut acknowledged = false;
         let mut closed = false;
@@ -57,9 +95,12 @@ impl Idle {
                     if self.subagents.idle_notification(&frame).is_err() {
                         return false;
                     }
+                    if frame["id"] != self.unsubscribe && !matches!(frame["method"].as_str(), Some("thread/closed" | "model/rerouted" | "thread/settings/updated")) {
+                        self.deferred_frames.push_back(frame.clone());
+                    }
                     if frame["id"] == self.unsubscribe && frame["method"].is_null() {
                         match frame["result"]["status"].as_str() {
-                            Some("notLoaded") => return true,
+                            Some("notLoaded") => { self.unloaded = true; return true; }
                             Some("unsubscribed") => acknowledged = true,
                             _ => return false,
                         }
@@ -68,6 +109,7 @@ impl Idle {
                         closed = true;
                     }
                     if acknowledged && closed {
+                        self.unloaded = true;
                         return true;
                     }
                 }
@@ -87,20 +129,40 @@ pub(crate) struct Pool {
 }
 
 impl Pool {
-    pub(crate) fn poll_metadata(
+    pub(crate) fn poll_idle(
         &self,
         mut emit: impl FnMut(&str, i64, &Event) -> Result<(), String>,
+        mut response: impl FnMut(&str, i64, &str) -> Result<Option<Value>, String>,
     ) -> Result<(), String> {
         let mut idle = self.idle.lock().unwrap();
         for entry in idle.iter_mut() {
+            while let Some(event) = entry.events.front() {
+                emit(&entry.thread_id, entry.ordinal, event)?;
+                entry.events.pop_front();
+            }
+            let mut answered = Vec::new();
+            for (id, request) in &entry.requests {
+                if let Some(answer) = response(&entry.thread_id, entry.ordinal, id)? {
+                    entry.server.send(json!({"id":request.wire_id,"result":request.result(&answer)}))?;
+                    answered.push(id.clone());
+                }
+            }
+            for id in answered { entry.requests.remove(&id); }
             // Bound each pass so a noisy process cannot monopolize the dispatcher.
             for _ in 0..256 {
-                let Ok(Some(frame)) = entry.server.try_receive() else { break };
+                let Ok(Some(frame)) = entry.deferred_frames.pop_front().map(|frame| Ok(Some(frame))).unwrap_or_else(|| entry.server.try_receive()) else { break };
                 if frame["id"] == entry.unsubscribe || frame["method"] == "thread/closed" {
                     entry.ready_frames.push_back(frame);
                     continue;
                 }
-                entry.subagents.idle_notification(&frame)?;
+                let mut events = VecDeque::new();
+                let result = entry.service(frame, &mut |event| { events.push_back(event.clone()); Ok(()) });
+                entry.events.extend(events);
+                result?;
+                while let Some(event) = entry.events.front() {
+                    emit(&entry.thread_id, entry.ordinal, event)?;
+                    entry.events.pop_front();
+                }
             }
             entry.subagents.replay_idle_metadata(&mut |event| emit(&entry.thread_id, entry.ordinal, event))?;
         }
@@ -108,10 +170,11 @@ impl Pool {
     }
     pub(crate) fn prune(&self) {
         // Drop expired processes outside the lock so checkout never waits on process teardown.
-        let expired: Vec<_> = {
+        let expired: VecDeque<_> = {
             let mut idle = self.idle.lock().unwrap();
-            let count = idle.iter().take_while(|entry| entry.since.elapsed() >= IDLE_TIMEOUT).count();
-            idle.drain(..count).collect()
+            let (expired, kept) = std::mem::take(&mut *idle).into_iter().partition(|entry| entry.since.elapsed() >= IDLE_TIMEOUT);
+            *idle = kept;
+            expired
         };
         drop(expired);
     }
@@ -147,7 +210,7 @@ impl Pool {
 
     fn take(&self, key: &Key) -> Option<Idle> {
         let mut idle = self.idle.lock().unwrap();
-        let index = idle.iter().rposition(|entry| &entry.key == key && entry.since.elapsed() < IDLE_TIMEOUT)?;
+        let index = idle.iter().rposition(|entry| &entry.key == key && !entry.subagents.has_children() && entry.requests.is_empty() && entry.since.elapsed() < IDLE_TIMEOUT)?;
         idle.remove(index)
     }
 
@@ -164,8 +227,8 @@ impl Pool {
             let mut idle = self.idle.lock().unwrap();
             let evicted = if idle.len() >= IDLE_LIMIT { idle.pop_front() } else { None };
             idle.push_back(Idle {
-                key, server, session, thread_id: thread_id.into(), ordinal, unsubscribe, subagents,
-                ready_frames: VecDeque::new(), since: Instant::now(), _runtime_lease: runtime_lease,
+                key, server, session, thread_id: thread_id.into(), ordinal, unsubscribe, unloaded: false, subagents,
+                ready_frames: VecDeque::new(), deferred_frames: VecDeque::new(), events: VecDeque::new(), requests: HashMap::new(), since: Instant::now(), _runtime_lease: runtime_lease,
             });
             evicted
         };
@@ -203,7 +266,12 @@ pub(super) fn run(
     };
     let startup = Instant::now() + Duration::from_secs(25);
     let warm = pool.take(&key).and_then(|mut idle| {
-        if idle.ready(&mut active) { Some((idle.server, idle.session, idle.subagents)) } else { None }
+        if !idle.ready(&mut active) { return None; }
+        if !idle.deferred_frames.is_empty() || !idle.events.is_empty() || !idle.subagents.idle() {
+            pool.idle.lock().unwrap().push_back(idle);
+            return None;
+        }
+        Some((idle.server, idle.session, idle.subagents))
     });
     let warm = match warm {
         Some((mut server, previous_session, mut subagents)) => match open_thread(&mut server, turn, sandbox, startup, &mut active, &mut subagents) {

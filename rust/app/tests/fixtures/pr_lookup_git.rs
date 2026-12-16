@@ -37,6 +37,10 @@ fn main() {
         if src_auth {
             assert_eq!(std::env::var("SRC_TOKEN").unwrap(), "");
             assert_eq!(std::env::var("SRC_NO_TELEMETRY").unwrap(), "1");
+            if matches!(hold_output.as_deref(), Ok("src-auth")) {
+                start_output_holder();
+                std::process::exit(1);
+            }
             if !folder.join("hold-auth").exists() {
                 std::fs::write(folder.join("src-retried"), b"called").unwrap();
                 std::process::exit(1);

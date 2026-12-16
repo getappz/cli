@@ -1,7 +1,7 @@
 //! TanStack Source issues over its REST API, as `packages/source-control-tanstack-source`'s
 //! `TanStackSourceIssueTracker`, `TanStackSourceApi` and `TanStackSourceCredentials` do it.
 use super::gitcafe::{BODY_LIMIT, cli, exchange, exchange_get, problem_text};
-use super::gitlab::{encode, spawn_with_cancel};
+use super::gitlab::{encode, spawn_read_with_cancel};
 use super::linear::{Api as Call, Failure};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -101,7 +101,7 @@ fn cli_token(
     if let Some(account) = account {
         command.args(["--user", account]);
     }
-    let output = spawn_with_cancel(command, None, Duration::from_secs(10), cancelled);
+    let output = spawn_read_with_cancel(command, Duration::from_secs(10), cancelled);
     if cancelled() {
         return Err(refused("git command canceled"));
     }

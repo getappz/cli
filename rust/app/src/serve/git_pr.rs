@@ -1185,6 +1185,11 @@ mod tests {
     }
 
     #[test]
+    fn tanstack_auth_output_drain_cancels_on_final_release() {
+        run_hosted_lookup_fixtures(["tanstack-auth-output-cancel"]);
+    }
+
+    #[test]
     fn forgejo_history_wait_cancels_on_final_release() {
         run_hosted_lookup_fixtures(["fj-history-lock"]);
     }
@@ -1273,8 +1278,12 @@ mod tests {
         };
         let cancel_final = mode.ends_with("-cancel");
         let credential = mode.contains("-auth-");
-        let auth_output_held = mode == "gt-auth-output-cancel";
-        let output_held = mode == "gt-output-cancel" || auth_output_held;
+        let output_stage = match mode.as_str() {
+            "gt-auth-output-cancel" => Some("gt-auth"),
+            "gt-output-cancel" => Some("gt-api"),
+            "tanstack-auth-output-cancel" => Some("src-auth"),
+            _ => None,
+        };
         let tanstack_auth = mode.starts_with("tanstack-auth-");
         let http_held = mode.starts_with("fj-http-");
         let history_wait = mode == "fj-history-lock";
@@ -1352,15 +1361,10 @@ mod tests {
             );
             return;
         }
-        if credential && !auth_output_held {
+        if credential && output_stage.is_none() {
             std::fs::write(folder.join("hold-auth"), b"expected").unwrap();
         }
-        if output_held {
-            let stage = if auth_output_held {
-                "gt-auth"
-            } else {
-                "gt-api"
-            };
+        if let Some(stage) = output_stage {
             std::fs::write(folder.join("hold-output"), stage).unwrap();
         }
         if mutation {
@@ -1448,12 +1452,12 @@ mod tests {
                     .unwrap();
                 socket
             };
-            if output_held {
+            if output_stage.is_some() {
                 let closed = accept().read(&mut [0]);
                 assert!(
                     matches!(closed, Ok(0))
                         || closed.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset),
-                    "gt did not exit"
+                    "{forge} CLI did not exit"
                 );
             }
             let mut socket = accept();
@@ -1514,12 +1518,25 @@ mod tests {
             }
             drop(cache);
             if tanstack_auth && cancel_final {
-                std::fs::remove_file(folder.join("hold-auth")).unwrap();
+                let marker = if output_stage.is_some() {
+                    "hold-output"
+                } else {
+                    "hold-auth"
+                };
+                std::fs::remove_file(folder.join(marker)).unwrap();
                 assert_eq!(load(&folder, &lookup, &key).pr, json!({"number": 37}));
                 assert!(folder.join("src-retried").exists());
                 assert_eq!(CACHE.lock().unwrap().entries[&key].failures, 3);
-            }
-            if output_held {
+                if output_stage.is_some() {
+                    assert_eq!(
+                        find(&folder, &lookup).err().as_deref(),
+                        Some(
+                            "No TanStack Source credential for source.tanstack.com: run `src auth login --web --hostname source.tanstack.com`."
+                        )
+                    );
+                }
+            } else if let Some(stage) = output_stage {
+                let auth_output_held = stage == "gt-auth";
                 assert_eq!(folder.join("gt-api").exists(), !auth_output_held);
                 for file in ["hold-output", "child-address"] {
                     std::fs::remove_file(folder.join(file)).unwrap();

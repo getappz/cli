@@ -551,26 +551,30 @@ impl Checkout<'_> {
     }
 
     /// The remote carrying a branch of this name, preferring `preferred`, then origin.
-    fn tracking_remote(&self, branch: &str, preferred: Option<&str>) -> Option<String> {
-        let carries = |name: &str| {
+    fn tracking_remote(
+        &self,
+        branch: &str,
+        preferred: Option<&str>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<String>, String> {
+        let mut matching = Vec::new();
+        for (name, _) in &self.remotes {
             let reference = format!("refs/remotes/{name}/{branch}");
-            output(
-                self.cwd,
-                &["for-each-ref", "--format=%(refname)", &reference],
-            )
-            .is_some_and(|refs| refs.lines().any(|line| line == reference))
-        };
-        let matching: Vec<&str> = self
-            .remotes
-            .iter()
-            .map(|(name, _)| name.as_str())
-            .filter(|name| carries(name))
-            .collect();
-        preferred
+            if self
+                .output_with_cancel(
+                    &["for-each-ref", "--format=%(refname)", &reference],
+                    cancelled,
+                )?
+                .is_some_and(|refs| refs.lines().any(|line| line == reference))
+            {
+                matching.push(name.as_str());
+            }
+        }
+        Ok(preferred
             .filter(|name| matching.contains(name))
             .or_else(|| matching.contains(&"origin").then_some("origin"))
             .or_else(|| matching.first().copied())
-            .map(str::to_owned)
+            .map(str::to_owned))
     }
 
     /// The one remote a branch without an upstream was evidently pushed to.
@@ -648,7 +652,7 @@ impl Checkout<'_> {
         if !upstream_is_base {
             return Ok(Some(head));
         }
-        let Some(remote) = self.tracking_remote(branch, head.remote.as_deref()) else {
+        let Some(remote) = self.tracking_remote(branch, head.remote.as_deref(), cancelled)? else {
             return Ok(None);
         };
         self.head_with_cancel(branch, None, Some(&remote), cancelled)
@@ -656,15 +660,24 @@ impl Checkout<'_> {
     }
 
     /// A branch never pushed, in a repository that does track remotes.
-    fn unpublished(&self, local: &str, head: &Head) -> bool {
+    fn unpublished(
+        &self,
+        local: &str,
+        head: &Head,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<bool, String> {
         let remote = self.config(&format!("branch.{local}.remote"));
         if remote.is_some_and(|remote| remote != ".")
             && self.config(&format!("branch.{local}.merge")).is_some()
         {
-            return false;
+            return Ok(false);
         }
-        output(self.cwd, &["for-each-ref", "--count=1", "refs/remotes"]).is_some()
-            && self.tracking_remote(&head.branch, None).is_none()
+        Ok(
+            output(self.cwd, &["for-each-ref", "--count=1", "refs/remotes"]).is_some()
+                && self
+                    .tracking_remote(&head.branch, None, cancelled)?
+                    .is_none(),
+        )
     }
 }
 
@@ -979,7 +992,7 @@ fn find_with_cancel(
         return Ok(Found::default());
     };
     if (lookup.upstream.is_none() || head.remote.is_none())
-        && checkout.unpublished(&lookup.branch, &head)
+        && checkout.unpublished(&lookup.branch, &head, cancelled)?
     {
         return Ok(Found::default());
     }
@@ -1169,6 +1182,8 @@ mod tests {
             ("legacy-base", true),
             ("head-url", false),
             ("head-url", true),
+            ("tracking", false),
+            ("tracking", true),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let folder = std::fs::canonicalize(dir.path()).unwrap();
@@ -1194,7 +1209,7 @@ mod tests {
                     &Lookup {
                         branch: "child".into(),
                         upstream: Some(
-                            if matches!(stage, "base" | "legacy-base" | "head-url") {
+                            if matches!(stage, "base" | "legacy-base" | "head-url" | "tracking") {
                                 "origin/other"
                             } else {
                                 "origin/child"

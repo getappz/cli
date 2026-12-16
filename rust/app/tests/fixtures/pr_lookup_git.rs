@@ -11,19 +11,37 @@ fn main() {
             return;
         }
     } else if args == ["config", "--get-regexp", r"^remote\..*\.gh-resolved$"] {
-        if matches!(stage.as_str(), "head" | "base" | "legacy-base" | "head-url") {
+        if matches!(
+            stage.as_str(),
+            "head" | "base" | "legacy-base" | "head-url" | "tracking"
+        ) {
             println!("remote.origin.gh-resolved base");
             return;
         }
         if stage != "config" {
             std::process::exit(1);
         }
-    } else if stage == "head-url" && args == ["config", "--get", "branch.child.remote"] {
+    } else if matches!(stage.as_str(), "head-url" | "tracking")
+        && args == ["config", "--get", "branch.child.remote"]
+    {
         println!("origin");
         return;
-    } else if stage == "head-url" && args == ["config", "--get", "branch.child.t3-merge-base"] {
+    } else if matches!(stage.as_str(), "head-url" | "tracking")
+        && args == ["config", "--get", "branch.child.t3-merge-base"]
+    {
         println!("other");
         return;
+    } else if stage == "tracking" && args == ["remote", "get-url", "origin"] {
+        println!("https://github.com/fixture/repository.git");
+        return;
+    } else if stage == "tracking"
+        && args
+            == [
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/remotes/origin/child",
+            ]
+    {
     } else if stage == "head-url" && args == ["remote", "get-url", "origin"] {
         let marker = std::path::Path::new("url-read");
         if marker.exists() {

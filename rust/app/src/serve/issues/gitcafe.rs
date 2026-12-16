@@ -1,6 +1,6 @@
 //! GitCafe's issues over its REST API, read-only, as `packages/source-control-gitcafe`'s
 //! `GitCafeIssueTracker`, `GitCafeApi` and `GitCafeCredentials` read them.
-use super::gitlab::spawn;
+use super::gitlab::spawn_with_cancel;
 use super::linear::{Api as Call, Failure};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -87,14 +87,14 @@ pub(in crate::serve) fn cli(program: &str) -> Command {
 }
 
 /// cafe has no auth-token command; its credential helper keeps tokens out of argv and logs.
-fn cli_token(program: &str, host: &str) -> Result<String, Failure> {
+fn cli_token(program: &str, host: &str, cancelled: &dyn Fn() -> bool) -> Result<String, Failure> {
     let mut command = cli(program);
     let api = format!("https://{host}/api");
     command
         .args(["auth", "http", "credential", "--host", &api, "get"])
         .env("CAFE_NO_UPDATE_CHECK", "1");
     let input = format!("protocol=https\nhost={host}\n\n");
-    let output = spawn(command, Some(&input), Duration::from_secs(10)).map_err(|missing| {
+    let output = spawn_with_cancel(command, Some(&input), Duration::from_secs(10), cancelled).map_err(|missing| {
         if missing {
             failure(
                 "missing-tool",
@@ -129,9 +129,9 @@ fn password(output: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn token(dir: &Path, host: &str) -> Result<String, Failure> {
+fn token(dir: &Path, host: &str, cancelled: &dyn Fn() -> bool) -> Result<String, Failure> {
     let env = |name: &str| std::env::var(name).ok();
-    token_from(dir, host, &env, &|| cli_token("cafe", host))
+    token_from(dir, host, &env, &|| cli_token("cafe", host, cancelled))
 }
 
 fn token_from(
@@ -232,8 +232,15 @@ pub(super) fn problem_text(said: Option<&str>) -> Option<String> {
 }
 
 fn get(origin: &str, token: &str, path: &str) -> Result<String, Failure> {
-    let response = exchange(origin, "/api", &format!("Bearer {token}"), "GET", path, None)
-        .ok_or_else(|| refused("Could not reach GitCafe."))?;
+    let response = exchange(
+        origin,
+        "/api",
+        &format!("Bearer {token}"),
+        "GET",
+        path,
+        None,
+    )
+    .ok_or_else(|| refused("Could not reach GitCafe."))?;
     let status = response.status();
     let mut text = String::new();
     response
@@ -261,6 +268,14 @@ pub(crate) fn api(
     dir: &Path,
     host: &str,
 ) -> impl Fn(&str, Value) -> Result<Value, Failure> + Sync + use<> {
+    api_with_cancel(dir, host, &|| false)
+}
+
+pub(crate) fn api_with_cancel<'a>(
+    dir: &Path,
+    host: &str,
+    cancelled: &'a (dyn Fn() -> bool + Sync),
+) -> impl Fn(&str, Value) -> Result<Value, Failure> + Sync + use<'a> {
     let (dir, host) = (dir.to_path_buf(), host.to_owned());
     move |path, _| {
         // Remote URLs must not send tokens outside GitCafe's hosts.
@@ -268,7 +283,11 @@ pub(crate) fn api(
         if !HOSTS.contains(&host.as_str()) {
             return Err(refused("This is not a GitCafe repository."));
         }
-        let answer = get(&format!("https://{host}"), &token(&dir, &host)?, path);
+        let answer = get(
+            &format!("https://{host}"),
+            &token(&dir, &host, cancelled)?,
+            path,
+        );
         // The source may hold a newer token than the one that was refused.
         if answer
             .as_ref()

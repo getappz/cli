@@ -2,7 +2,10 @@ use std::io::{Read, Write};
 
 fn main() {
     let exe = std::env::current_exe().unwrap();
-    let folder = if matches!(exe.file_stem().unwrap().to_str(), Some("gh" | "fj" | "gt")) {
+    let folder = if matches!(
+        exe.file_stem().unwrap().to_str(),
+        Some("gh" | "fj" | "gt" | "cafe")
+    ) {
         std::path::PathBuf::from(
             std::fs::read_to_string(exe.parent().unwrap().join("fixture-target")).unwrap(),
         )
@@ -11,13 +14,32 @@ fn main() {
     };
     let args: Vec<_> = std::env::args().skip(1).collect();
     let stage = std::fs::read_to_string(folder.join("blocked-stage")).unwrap();
-    if stage.starts_with("forgejo-") {
+    if stage.starts_with("forgejo-") || stage == "gitcafe" {
         let base = std::fs::read_to_string(folder.join("forgejo-base")).unwrap();
-        let remote = format!("{base}/fixture/repository.git");
+        let remote = if stage == "gitcafe" {
+            "https://git.cafe/fixture/repository.git".to_owned()
+        } else {
+            format!("{base}/fixture/repository.git")
+        };
         let hold_auth = folder.join("hold-auth").exists()
-            && (args == ["--host", &base, "whoami"]
+            && (args
+                == [
+                    "auth",
+                    "http",
+                    "credential",
+                    "--host",
+                    "https://git.cafe/api",
+                    "get",
+                ]
+                || args == ["--host", &base, "whoami"]
                 || args == ["auth", "status", "--json", "host,user,active"]);
         if hold_auth {
+            if stage == "gitcafe" {
+                let mut input = String::new();
+                std::io::stdin().read_to_string(&mut input).unwrap();
+                assert_eq!(input, "protocol=https\nhost=git.cafe\n\n");
+                assert_eq!(std::env::var("CAFE_NO_UPDATE_CHECK").unwrap(), "1");
+            }
             let mut socket = std::net::TcpStream::connect(
                 std::fs::read_to_string(folder.join("child-address")).unwrap(),
             )

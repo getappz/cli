@@ -267,19 +267,21 @@ fn cafe_hands_over_its_credential_through_the_helper() {
         "setlocal enabledelayedexpansion\r\nfor /f \"delims=\" %%l in ('findstr \"^\"') do set \"got=!got! %%l\"\r\necho password=%CAFE_NO_UPDATE_CHECK% %*!got!",
     );
     assert_eq!(
-        cli_token(&good, "git.cafe").unwrap(),
+        cli_token(&good, "git.cafe", &|| false).unwrap(),
         "1 auth http credential --host https://git.cafe/api get protocol=https host=git.cafe"
     );
     for (name, sh, cmd) in [
         ("signed-out", "exit 1", "exit /b 1"),
         ("silent", "echo username=x", "echo username=x"),
     ] {
-        let refused = cli_token(&cli(name, sh, cmd), "git.cafe").unwrap_err();
+        let refused = cli_token(&cli(name, sh, cmd), "git.cafe", &|| false).unwrap_err();
         assert_eq!(refused.reason, "unauthenticated", "{name}");
     }
     let absent = dir.path().join("absent").display().to_string();
     assert_eq!(
-        cli_token(&absent, "git.cafe").unwrap_err().reason,
+        cli_token(&absent, "git.cafe", &|| false)
+            .unwrap_err()
+            .reason,
         "missing-tool"
     );
 }

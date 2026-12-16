@@ -1183,7 +1183,7 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        for name in ["fj", "gt"] {
+        for name in ["fj", "gt", "cafe"] {
             std::fs::copy(
                 &exe,
                 dir.path()
@@ -1197,6 +1197,8 @@ mod tests {
             "gt-survivor",
             "gt-cancel",
             "gt-mutation",
+            "cafe-auth-cancel",
+            "cafe-auth-survivor",
             "fj-auth-cancel",
             "gt-auth-cancel",
             "fj-http-cancel",
@@ -1251,7 +1253,9 @@ mod tests {
         let http_held = mode.starts_with("fj-http-");
         let mutation = mode == "gt-mutation";
         let held = credential || (mode.starts_with("gt-") && !mutation);
-        let mode = if mode.starts_with("fj-") {
+        let mode = if mode.starts_with("cafe-") {
+            "cafe"
+        } else if mode.starts_with("fj-") {
             "fj"
         } else if held || mutation {
             "gt"
@@ -1261,7 +1265,15 @@ mod tests {
         let folder = std::fs::canonicalize(std::env::home_dir().unwrap()).unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        std::fs::write(folder.join("blocked-stage"), format!("forgejo-{mode}")).unwrap();
+        std::fs::write(
+            folder.join("blocked-stage"),
+            if mode == "cafe" {
+                "gitcafe".to_owned()
+            } else {
+                format!("forgejo-{mode}")
+            },
+        )
+        .unwrap();
         std::fs::write(folder.join("forgejo-base"), &base).unwrap();
         if mode == "fj" {
             let relative = if cfg!(windows) {
@@ -1275,10 +1287,14 @@ mod tests {
             std::fs::create_dir_all(&keys).unwrap();
             std::fs::write(keys.join("keys.json"), json!({"hosts":{base.strip_prefix("http://").unwrap():{"token":"offline-fixture"}}}).to_string()).unwrap();
         }
-        let remote = format!("{base}/fixture/repository.git");
+        let remote = if mode == "cafe" {
+            "https://git.cafe/fixture/repository.git".to_owned()
+        } else {
+            format!("{base}/fixture/repository.git")
+        };
         assert_eq!(
             super::super::forge_probe::provider_info(&folder, &remote).unwrap()["kind"],
-            "forgejo"
+            if mode == "cafe" { "gitcafe" } else { "forgejo" }
         );
         if credential {
             std::fs::write(folder.join("hold-auth"), b"expected").unwrap();
@@ -1384,7 +1400,14 @@ mod tests {
             );
             let entry = CACHE.lock().unwrap().entries.remove(&key).unwrap();
             assert_eq!(result.unwrap(), cancel_final);
-            assert_eq!(entry.failures, if cancel_final { 2 } else { 0 });
+            assert_eq!(
+                entry.failures,
+                if cancel_final {
+                    2
+                } else {
+                    u32::from(mode == "cafe")
+                }
+            );
             assert!(entry.loading.is_none());
             if cancel_final {
                 assert_eq!(entry.expires, previous_expires);

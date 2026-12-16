@@ -502,9 +502,15 @@ pub(super) fn list(
             forgejo::pulls(&get, &forgejo::CACHE, host, repository, branch, open)
         }
         "gitcafe" => {
-            let api = gitcafe::api(dir, host);
+            let api = gitcafe::api_with_cancel(dir, host, cancelled);
             let get = |path: &str| {
-                let answer = api(path, json!({})).map_err(|failure| failure.detail)?;
+                let answer = api(path, json!({})).map_err(|failure| {
+                    if cancelled() {
+                        "git command canceled".into()
+                    } else {
+                        failure.detail
+                    }
+                })?;
                 json_of(answer.as_str().unwrap_or_default())
             };
             gitcafe_pulls(&get, host, repository, branch, open)

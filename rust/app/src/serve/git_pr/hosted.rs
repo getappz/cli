@@ -206,18 +206,22 @@ fn head_branch_name(head: &str) -> &str {
 }
 
 fn tanstack_pulls(
-    get: &(dyn Fn(&str) -> Result<Value, String> + Sync),
+    get: &(dyn Fn(&str, &dyn Fn() -> bool) -> Result<Value, String> + Sync),
     host: &str,
     repository: &str,
     branch: &str,
     open: bool,
+    cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Vec<Value>, String> {
     let mut query = url::form_urlencoded::Serializer::new(String::new());
     query.append_pair("head", branch);
     if open {
         query.append_pair("state", "open");
     }
-    let page = get(&format!("/repos/{repository}/pulls?{}", query.finish()))?;
+    let page = get(
+        &format!("/repos/{repository}/pulls?{}", query.finish()),
+        cancelled,
+    )?;
     if !page["items"].is_array() {
         return Err("TanStack Source returned an invalid list.".into());
     }
@@ -228,11 +232,21 @@ fn tanstack_pulls(
         .collect();
     let mut found = Vec::new();
     for four in numbers.chunks(4) {
+        let failure = OnceLock::new();
+        let interrupted = || cancelled() || failure.get().is_some();
         let read: Vec<_> = std::thread::scope(|scope| {
+            let (failure, interrupted) = (&failure, &interrupted);
             let reading: Vec<_> = four
                 .iter()
                 .map(|number| {
-                    scope.spawn(move || get(&format!("/repos/{repository}/pulls/{number}")))
+                    scope.spawn(move || {
+                        let result =
+                            get(&format!("/repos/{repository}/pulls/{number}"), interrupted);
+                        if let Err(error) = &result {
+                            let _ = failure.set(error.clone());
+                        }
+                        result
+                    })
                 })
                 .collect();
             reading
@@ -243,6 +257,9 @@ fn tanstack_pulls(
                 })
                 .collect()
         });
+        if let Some(error) = failure.into_inner() {
+            return Err(error);
+        }
         for (&number, pr) in four.iter().zip(read) {
             let pr = pr?;
             let head = head_branch_name(pr["head"].as_str().unwrap_or(""));
@@ -527,12 +544,12 @@ pub(super) fn list(
             gitcafe_pulls(&get, host, repository, branch, open)
         }
         "tanstack-source" => {
-            let get = |path: &str| {
+            let get = |path: &str, cancelled: &dyn Fn() -> bool| {
                 let answer = tanstack::get_with_cancel(dir, host, path, cancelled)
                     .map_err(|failure| failure.detail)?;
                 json_of(&answer)
             };
-            tanstack_pulls(&get, host, repository, branch, open)
+            tanstack_pulls(&get, host, repository, branch, open, cancelled)
         }
         _ => {
             let get = |path: &str| {
@@ -687,7 +704,7 @@ mod tests {
     #[test]
     fn tanstack_reads_the_head_out_of_each_spelling() {
         let asked = std::sync::Mutex::new(Vec::new());
-        let get = |path: &str| {
+        let get = |path: &str, _: &dyn Fn() -> bool| {
             asked.lock().unwrap().push(path.to_owned());
             Ok(if path.contains('?') {
                 json!({"items":[{"number":6,"head":"me:topic"}],"next":null})
@@ -696,7 +713,8 @@ mod tests {
                     "base":"main","headRepo":null,"mergedAt":1000,"createdAt":0})
             })
         };
-        let found = tanstack_pulls(&get, "source.tanstack.com", "o/r", "topic", true).unwrap();
+        let found =
+            tanstack_pulls(&get, "source.tanstack.com", "o/r", "topic", true, &|| false).unwrap();
         assert_eq!(found[0]["headRefName"], "topic");
         assert_eq!(found[0]["updatedAt"], "1970-01-01T00:00:01.000Z");
         assert_eq!(found[0]["isCrossRepository"], false);
@@ -710,7 +728,7 @@ mod tests {
     fn tanstack_reads_matches_four_at_once() {
         let reading = std::sync::Mutex::new((0, 0));
         let joined = std::sync::Condvar::new();
-        let get = |path: &str| {
+        let get = |path: &str, _: &dyn Fn() -> bool| {
             if path.contains('?') {
                 let items: Vec<Value> = (1..=8)
                     .map(|n| json!({"number":n,"head":"topic"}))
@@ -729,7 +747,8 @@ mod tests {
             let number: u64 = path.rsplit('/').next().unwrap().parse().unwrap();
             Ok(json!({"number":number,"head":"topic","state":"open"}))
         };
-        let found = tanstack_pulls(&get, "source.tanstack.com", "o/r", "topic", true).unwrap();
+        let found =
+            tanstack_pulls(&get, "source.tanstack.com", "o/r", "topic", true, &|| false).unwrap();
         let numbers: Vec<_> = found
             .iter()
             .filter_map(|pr| pr["number"].as_u64())

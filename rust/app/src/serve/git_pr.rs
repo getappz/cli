@@ -1195,6 +1195,11 @@ mod tests {
         run_hosted_lookup_fixtures(["fj-history-lock"]);
     }
 
+    #[test]
+    fn tanstack_detail_reads_cancel_together() {
+        run_hosted_lookup_fixtures(["tanstack-http-details-fail", "tanstack-http-details-cancel"]);
+    }
+
     fn run_hosted_lookup_fixtures(modes: impl IntoIterator<Item = &'static str>) {
         let dir = tempfile::tempdir().unwrap();
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pr_lookup_git.rs");
@@ -1299,7 +1304,7 @@ mod tests {
                 "tanstack-source",
                 "source.tanstack.com",
                 "/api/v1",
-                cancel_final,
+                mode,
             );
             return;
         }
@@ -1347,7 +1352,7 @@ mod tests {
                 "gitcafe",
                 "git.cafe",
                 "/api",
-                cancel_final,
+                if cancel_final { "cancel" } else { "survivor" },
             );
             return;
         }
@@ -1371,7 +1376,7 @@ mod tests {
             assert!(folder.join("gt-api").exists());
             return;
         }
-        let key = format!("{}\0child\0\0", folder.display());
+        let key = format!("{}\0child\0origin/child\0", folder.display());
         let first = retain(&folder);
         let survivor = retain(&folder);
         let owner = Arc::new(());
@@ -1718,11 +1723,13 @@ mod tests {
         forge: &str,
         host: &'static str,
         prefix: &str,
-        cancel_final: bool,
+        mode: &str,
     ) {
         use crate::serve::issues::gitcafe::{FIXTURE_AGENT, FIXTURE_CLIENT};
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
         use std::io::{Read, Write};
+        let cancel_final = mode.ends_with("cancel");
+        let details = mode.contains("-details-");
         let certificate =
             CertificateDer::from(include_bytes!("../../tests/fixtures/gitcafe-cert.der").to_vec());
         let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -1790,10 +1797,11 @@ mod tests {
         let expires = entry.expires;
         CACHE.lock().unwrap().entries.insert(key.clone(), entry);
         let worker_key = key.clone();
+        let worker_folder = folder.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             let result = find_with_cancel(
-                &folder,
+                &worker_folder,
                 &Lookup {
                     branch: "child".into(),
                     upstream: Some("origin/child".into()),
@@ -1801,27 +1809,28 @@ mod tests {
                 },
                 &|| !owns_load(&worker_key, &owner),
             );
-            let canceled = result.as_ref().is_err_and(|e| e == "git command canceled");
+            let outcome = result.as_ref().map(|_| ()).map_err(Clone::clone);
             complete(&worker_key, &owner, 0, result);
-            tx.send(canceled).unwrap();
+            tx.send(outcome).unwrap();
         });
-        // An empty historical list finishes the actual lookup without a second open-only read.
-        for open in [false] {
-            listener.set_nonblocking(true).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let socket = loop {
-                match listener.accept() {
-                    Ok((socket, _)) => break socket,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(
-                            Instant::now() < deadline,
-                            "canonical {host} request not received"
-                        );
-                        std::thread::yield_now();
-                    }
-                    Err(error) => panic!("{error}"),
-                }
-            };
+        listener.set_nonblocking(true).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = runtime
+            .block_on(async { tokio::net::TcpListener::from_std(listener) })
+            .unwrap();
+        let request = || {
+            let socket = runtime
+                .block_on(async {
+                    tokio::time::timeout(Duration::from_secs(10), listener.accept()).await
+                })
+                .expect("canonical request not received")
+                .unwrap()
+                .0
+                .into_std()
+                .unwrap();
             socket.set_nonblocking(false).unwrap();
             socket
                 .set_read_timeout(Some(Duration::from_secs(5)))
@@ -1841,41 +1850,14 @@ mod tests {
             }
             assert_eq!(socket.conn.server_name(), Some(host));
             let request = String::from_utf8(request).unwrap();
-            assert!(
-                request.starts_with(&format!("GET {prefix}/repos/fixture/repository/pulls?")),
-                "{request}"
-            );
-            if forge == "tanstack-source" {
-                assert!(request.contains("head=child"));
-            }
-            assert_eq!(request.contains("state=open"), open);
+            let path = request.split_whitespace().nth(1).unwrap().to_owned();
+            assert!(request.starts_with(&format!("GET {prefix}/repos/fixture/repository/pulls")));
             let headers = request.to_ascii_lowercase();
             assert!(headers.contains(&format!("\r\nhost: {host}\r\n")));
             assert!(headers.contains("\r\nauthorization: bearer fixture-token\r\n"));
-            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"items\":[").unwrap();
-            socket.flush().unwrap();
-            drop(first);
-            assert!(CACHE.lock().unwrap().entries[&key].loading.is_some());
-            assert!(matches!(
-                rx.try_recv(),
-                Err(std::sync::mpsc::TryRecvError::Empty)
-            ));
-            let result = if cancel_final {
-                drop(survivor);
-                let result = rx.recv_timeout(Duration::from_secs(2));
-                if result.is_err() {
-                    let _ = socket.write_all(b"]}");
-                    let _ = socket.flush();
-                }
-                result
-            } else {
-                socket.write_all(b"]}").unwrap();
-                socket.flush().unwrap();
-                let result = rx.recv_timeout(Duration::from_secs(2));
-                drop(survivor);
-                result
-            };
-            worker.join().unwrap();
+            (path, socket)
+        };
+        let closed = |mut socket: rustls::StreamOwned<_, std::net::TcpStream>| {
             // TLS may send a close alert before the underlying transport reaches EOF.
             let mut trailing = Vec::new();
             let closed = (&mut socket.sock).take(65_536).read_to_end(&mut trailing);
@@ -1883,22 +1865,115 @@ mod tests {
                 matches!(closed, Ok(n) if n < 65_536)
                     || closed.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset)
             );
-            let entry = CACHE.lock().unwrap().entries.remove(&key).unwrap();
-            assert_eq!(
-                result.expect("lookup did not finish while the response body was held"),
-                cancel_final
+        };
+        let reply =
+            |mut socket: rustls::StreamOwned<_, std::net::TcpStream>, status: &str, body: &str| {
+                write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                socket.flush().unwrap();
+            };
+        let (path, socket) = request();
+        assert!(path.contains("/pulls?"));
+        assert!(!path.contains("state=open"));
+        if forge == "tanstack-source" {
+            assert!(path.contains("head=child"));
+        }
+        let (mut socket, mut peer) = if details {
+            reply(
+                socket,
+                "200 OK",
+                r#"{"items":[{"head":"child","number":1},{"head":"child","number":2}]}"#,
             );
+            let (one_path, one) = request();
+            let (two_path, two) = request();
+            let (held, failure) = if one_path.ends_with("/1") {
+                assert!(two_path.ends_with("/2"));
+                (one, two)
+            } else {
+                assert!(one_path.ends_with("/2") && two_path.ends_with("/1"));
+                (two, one)
+            };
+            (held, Some(failure))
+        } else {
+            (socket, None)
+        };
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"items\":[",
+            )
+            .unwrap();
+        socket.flush().unwrap();
+        drop(first);
+        assert!(CACHE.lock().unwrap().entries[&key].loading.is_some());
+        assert_eq!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        if cancel_final {
+            drop(survivor);
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(2)),
+                Ok(Err("git command canceled".into()))
+            );
+        } else if let Some(peer) = peer.take() {
+            reply(peer, "500 Internal Server Error", "{}");
+            let outcome = rx.recv_timeout(Duration::from_secs(2));
+            drop(survivor);
+            assert_eq!(
+                outcome,
+                Ok(Err("TanStack Source answered HTTP 500.".into())),
+                "failed detail left a sibling reading"
+            );
+        } else {
+            socket.write_all(b"]}").unwrap();
+            socket.flush().unwrap();
+            let outcome = rx.recv_timeout(Duration::from_secs(2));
+            drop(survivor);
+            assert_eq!(outcome, Ok(Ok(())));
+        }
+        worker.join().unwrap();
+        closed(socket);
+        if cancel_final && let Some(peer) = peer {
+            closed(peer);
+        }
+        {
+            let cache = CACHE.lock().unwrap();
+            let entry = &cache.entries[&key];
             assert!(entry.loading.is_none());
             if cancel_final {
                 assert_eq!(entry.failures, 2);
                 assert_eq!(entry.expires, expires);
                 assert_eq!(entry.found.pr, json!({"number":37}));
                 assert_eq!(entry.found.head_sha.as_deref(), Some("remembered"));
+            } else if details {
+                assert_eq!(entry.failures, 3);
+                assert_eq!(entry.found.pr, json!({"number":37}));
+                assert_eq!(entry.found.head_sha.as_deref(), Some("remembered"));
             } else {
                 assert_eq!(entry.failures, 0);
                 assert!(entry.found.pr.is_null());
             }
-            return;
+        }
+        if details {
+            std::thread::scope(|scope| {
+                let retry = scope.spawn(|| {
+                    load(
+                        &folder,
+                        &Lookup {
+                            branch: "child".into(),
+                            upstream: Some("origin/child".into()),
+                            default: None,
+                        },
+                        &key,
+                    )
+                });
+                let (path, socket) = request();
+                assert!(path.ends_with("/pulls?head=child"));
+                reply(socket, "200 OK", r#"{"items":[]}"#);
+                assert!(retry.join().unwrap().pr.is_null());
+            });
+            assert_eq!(CACHE.lock().unwrap().entries[&key].failures, 0);
         }
     }
 

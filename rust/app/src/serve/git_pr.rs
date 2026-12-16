@@ -455,9 +455,17 @@ impl Checkout<'_> {
         key: &str,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Option<String>, String> {
+        self.output_with_cancel(&["config", "--get", key], cancelled)
+    }
+
+    fn output_with_cancel(
+        &self,
+        args: &[&str],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<String>, String> {
         let read = super::git_vcs::git_run_cancelled(
             self.cwd,
-            &["config", "--get", key],
+            args,
             None,
             None,
             Duration::from_secs(60),
@@ -470,10 +478,15 @@ impl Checkout<'_> {
         }
     }
 
-    fn path_of(&self, remote: &str) -> Option<String> {
-        remote_url(self.cwd, remote)
+    fn path_of(
+        &self,
+        remote: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<String>, String> {
+        Ok(self
+            .output_with_cancel(&["remote", "get-url", remote], cancelled)?
             .and_then(|url| split_remote(&url))
-            .map(|(_, path, _)| path.to_ascii_lowercase())
+            .map(|(_, path, _)| path.to_ascii_lowercase()))
     }
 
     fn head(&self, branch: &str, upstream: Option<&str>, remote: Option<&str>) -> Head {
@@ -501,14 +514,23 @@ impl Checkout<'_> {
                 None => upstream.split_once('/').map(|(_, rest)| rest),
             })
             .unwrap_or(branch);
-        let repository = remote.as_deref().and_then(|name| self.path_of(name));
-        let origin = self.path_of("origin");
+        let repository = remote
+            .as_deref()
+            .map(|name| self.path_of(name, cancelled))
+            .transpose()?
+            .flatten();
+        let origin = self.path_of("origin", cancelled)?;
+        let remote_url = remote
+            .as_deref()
+            .filter(|_| self.target.is_some())
+            .map(|name| self.output_with_cancel(&["remote", "get-url", name], cancelled))
+            .transpose()?
+            .flatten();
         // Only GitHub can open a pull request somewhere else than the remote a branch is on.
         let targets = self.target.as_ref().is_none_or(|target| {
             let target = format!("{}/{}", target.owner, target.name).to_ascii_lowercase();
-            remote
+            remote_url
                 .as_deref()
-                .and_then(|name| remote_url(self.cwd, name))
                 .filter(|url| api_host(url).is_some())
                 .is_none_or(|_| repository.as_deref() == Some(target.as_str()))
         });
@@ -1145,6 +1167,8 @@ mod tests {
             ("base", true),
             ("legacy-base", false),
             ("legacy-base", true),
+            ("head-url", false),
+            ("head-url", true),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let folder = std::fs::canonicalize(dir.path()).unwrap();
@@ -1170,7 +1194,7 @@ mod tests {
                     &Lookup {
                         branch: "child".into(),
                         upstream: Some(
-                            if matches!(stage, "base" | "legacy-base") {
+                            if matches!(stage, "base" | "legacy-base" | "head-url") {
                                 "origin/other"
                             } else {
                                 "origin/child"

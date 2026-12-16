@@ -3,7 +3,7 @@
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::{
-    sync::{Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{Condvar, Mutex, MutexGuard, PoisonError, TryLockError},
     time::{Duration, Instant},
 };
 
@@ -125,18 +125,33 @@ impl Session {
         Self(Mutex::new(None))
     }
 
-    fn held(&self) -> MutexGuard<'_, Option<(Instant, Token)>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    fn held(
+        &self,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<MutexGuard<'_, Option<(Instant, Token)>>, String> {
+        loop {
+            if cancelled() {
+                return Err("git command canceled".into());
+            }
+            match self.0.try_lock() {
+                Ok(held) => return Ok(held),
+                Err(TryLockError::Poisoned(error)) => return Ok(error.into_inner()),
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
     }
 
-    fn token(&self, read: &dyn Fn() -> Token) -> Token {
-        let mut held = self.held();
+    fn token(&self, read: &dyn Fn() -> Token, cancelled: &dyn Fn() -> bool) -> Token {
+        let mut held = self.held(cancelled)?;
         if let Some((at, token)) = held.as_ref()
             && at.elapsed() < if token.is_ok() { SESSION } else { SIGNED_OUT }
         {
             return token.clone();
         }
         let token = read();
+        if cancelled() {
+            return Err("git command canceled".into());
+        }
         *held = Some((Instant::now(), token.clone()));
         token
     }
@@ -144,18 +159,19 @@ impl Session {
     pub(super) fn get(
         &self,
         read: &dyn Fn() -> Token,
+        cancelled: &dyn Fn() -> bool,
         send: impl Fn(&str) -> Result<Value, Refused>,
     ) -> Result<Value, String> {
-        let token = self.token(read)?;
+        let token = self.token(read, cancelled)?;
         let answer = match send(&token) {
             Err(refused) if refused.status == 401 => {
-                let mut held = self.held();
+                let mut held = self.held(cancelled)?;
                 // A late 401 must not discard another request's fresh token.
                 if matches!(held.as_ref(), Some((_, Ok(held))) if *held == token) {
                     *held = None;
                 }
                 drop(held);
-                send(&self.token(read)?)
+                send(&self.token(read, cancelled)?)
             }
             answer => answer,
         };
@@ -222,6 +238,36 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_session_reads_and_lock_waits_are_neutral() {
+        let session = Session::new();
+        let canceled = Cell::new(false);
+        let read = || {
+            canceled.set(true);
+            Err("interrupted".into())
+        };
+        assert_eq!(
+            session.token(&read, &|| canceled.get()),
+            Err("git command canceled".into())
+        );
+        assert!(session.0.lock().unwrap().is_none());
+        assert_eq!(
+            session.token(&|| Ok("fresh".into()), &|| false),
+            Ok("fresh".into())
+        );
+
+        let held = session.0.lock().unwrap();
+        let probes = Cell::new(0);
+        assert_eq!(
+            session.token(&|| panic!("must not read while locked"), &|| {
+                probes.set(probes.get() + 1);
+                probes.get() > 1
+            }),
+            Err("git command canceled".into())
+        );
+        assert_eq!(held.as_ref().unwrap().1, Ok("fresh".into()));
+    }
+
+    #[test]
     fn a_refused_token_is_read_again_once_and_then_held() {
         let session = Session::new();
         let reads = Cell::new(0);
@@ -236,8 +282,8 @@ mod tests {
                 Ok(json!(token))
             }
         };
-        assert_eq!(session.get(&read, send), Ok(json!("token2")));
-        assert_eq!(session.get(&read, send), Ok(json!("token2")));
+        assert_eq!(session.get(&read, &|| false, send), Ok(json!("token2")));
+        assert_eq!(session.get(&read, &|| false, send), Ok(json!("token2")));
         assert_eq!(reads.get(), 2);
     }
 }

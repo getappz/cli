@@ -11,13 +11,18 @@ fn main() {
     };
     let args: Vec<_> = std::env::args().skip(1).collect();
     let stage = std::fs::read_to_string(folder.join("blocked-stage")).unwrap();
-    if stage == "github-token" {
+    if matches!(stage.as_str(), "github-token" | "origin-token") {
+        let remote = if stage == "origin-token" {
+            "https://origin.cursor.com/fixture/repository.git"
+        } else {
+            "https://github.com/fixture/repository.git"
+        };
         if args == ["remote", "-v"] {
-            println!("origin https://github.com/fixture/repository.git (fetch)");
+            println!("origin {remote} (fetch)");
             return;
         }
         if args == ["remote", "get-url", "origin"] {
-            println!("https://github.com/fixture/repository.git");
+            println!("{remote}");
             return;
         }
         if args == ["config", "--get-regexp", r"^remote\..*\.gh-resolved$"] {
@@ -28,7 +33,7 @@ fn main() {
             println!("origin");
             return;
         }
-        if args == ["auth", "token", "--hostname", "github.com"] {
+        if args == ["auth", "token", "--hostname", "github.com"] || args == ["auth", "token"] {
             let mut socket = std::net::TcpStream::connect(
                 std::fs::read_to_string(folder.join("child-address")).unwrap(),
             )

@@ -344,14 +344,20 @@ fn fetch(base: &str, authorization: &str, path: &str) -> Result<Value, Refused> 
 }
 
 /// The `origin` CLI's session token.
-fn origin_token(cwd: &Path) -> Result<String, String> {
+fn origin_token(cwd: &Path, cancelled: &dyn Fn() -> bool) -> Result<String, String> {
     let mut command = gitcafe::cli("origin");
     command
         .args(["auth", "token"])
         .current_dir(cwd)
         .env("NO_COLOR", "1");
-    let output = gitlab::spawn(command, None, Duration::from_secs(30))
-        .map_err(|_| "The Cursor Origin CLI (`origin`) could not be run.")?;
+    let output = gitlab::spawn_with_cancel(command, None, Duration::from_secs(30), cancelled)
+        .map_err(|_| {
+            if cancelled() {
+                "git command canceled"
+            } else {
+                "The Cursor Origin CLI (`origin`) could not be run."
+            }
+        })?;
     let said = String::from_utf8_lossy(&output.stdout);
     let said = said.trim();
     if !output.status.success() || said.is_empty() {
@@ -383,6 +389,7 @@ pub(super) fn list(
     repository: &str,
     branch: &str,
     open: bool,
+    cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Vec<Value>, String> {
     let saved = SETTINGS.get();
     let dir = saved.map_or(cwd, PathBuf::as_path);
@@ -425,7 +432,7 @@ pub(super) fn list(
         }
         _ => {
             let get = |path: &str| {
-                ORIGIN.get(&|| origin_token(cwd), |token| {
+                ORIGIN.get(&|| origin_token(cwd, cancelled), cancelled, |token| {
                     fetch("https://api.cursor.com", &format!("Bearer {token}"), path)
                 })
             };

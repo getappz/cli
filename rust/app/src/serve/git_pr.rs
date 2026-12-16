@@ -1022,7 +1022,15 @@ fn find_with_cancel(
         None => {
             let (host, repository, _) = split_remote(url).ok_or("Unreadable remote.")?;
             pick(&head, hosted::PAGE, |open| {
-                hosted::list(cwd, &forge, &host, &repository, &head.branch, open)
+                hosted::list(
+                    cwd,
+                    &forge,
+                    &host,
+                    &repository,
+                    &head.branch,
+                    open,
+                    cancelled,
+                )
             })?
         }
     };
@@ -1193,6 +1201,12 @@ mod tests {
                 .join(format!("gh{}", std::env::consts::EXE_SUFFIX)),
         )
         .unwrap();
+        std::fs::copy(
+            &exe,
+            dir.path()
+                .join(format!("origin{}", std::env::consts::EXE_SUFFIX)),
+        )
+        .unwrap();
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--ignored",
@@ -1224,6 +1238,8 @@ mod tests {
             return;
         }
         for (stage, cancel_final) in [
+            ("origin-token", true),
+            ("origin-token", false),
             ("github-token", false),
             ("github-token", true),
             ("azure-list", false),
@@ -1349,7 +1365,7 @@ mod tests {
             assert_eq!(result.unwrap(), cancel_final, "started child cancellation");
             assert_eq!(
                 entry.failures,
-                u32::from(stage == "github-token" && !cancel_final)
+                u32::from(matches!(stage, "github-token" | "origin-token") && !cancel_final)
             );
             assert!(entry.loading.is_none());
             if cancel_final {

@@ -4,7 +4,6 @@ use super::gitlab::spawn_with_cancel;
 use super::linear::{Api as Call, Failure};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{LazyLock, Mutex, PoisonError};
@@ -23,6 +22,10 @@ const TOKEN_TTL: Duration = Duration::from_secs(300);
 // Only the isolated lookup test installs an agent; production has no routing or trust override.
 #[cfg(test)]
 pub(in crate::serve) static FIXTURE_AGENT: std::sync::OnceLock<ureq::Agent> =
+    std::sync::OnceLock::new();
+
+#[cfg(test)]
+pub(in crate::serve) static FIXTURE_CLIENT: std::sync::OnceLock<reqwest::Client> =
     std::sync::OnceLock::new();
 
 pub(crate) fn capabilities() -> Value {
@@ -238,23 +241,101 @@ pub(super) fn problem_text(said: Option<&str>) -> Option<String> {
     }
 }
 
+#[cfg(test)]
 fn get(origin: &str, token: &str, path: &str) -> Result<String, Failure> {
-    let response = exchange(
-        origin,
-        "/api",
-        &format!("Bearer {token}"),
-        "GET",
-        path,
-        None,
-    )
-    .ok_or_else(|| refused("Could not reach GitCafe."))?;
-    let status = response.status();
-    let mut text = String::new();
-    response
-        .into_reader()
-        .take(BODY_LIMIT)
-        .read_to_string(&mut text)
-        .map_err(|_| unreadable())?;
+    get_with_cancel(origin, token, path, &|| false)
+}
+
+fn get_with_cancel(
+    origin: &str,
+    token: &str,
+    path: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String, Failure> {
+    let unreachable = || refused("Could not reach GitCafe.");
+    let mut url = Url::parse(&format!("{origin}/api{path}")).map_err(|_| unreachable())?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| unreachable())?;
+    let result = runtime.block_on(async {
+        let read = async {
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .tls_backend_preconfigured(
+                    rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+                        rustls::crypto::ring::default_provider(),
+                    ))
+                    .with_safe_default_protocol_versions()
+                    .map_err(|_| unreachable())?
+                    .with_root_certificates(rustls::RootCertStore::from_iter(
+                        webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+                    ))
+                    .with_no_client_auth(),
+                )
+                .timeout(TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|_| unreachable())?;
+            #[cfg(test)]
+            let client = FIXTURE_CLIENT.get().cloned().unwrap_or(client);
+            for hop in 0..=3 {
+                let mut response = client
+                    .get(url.clone())
+                    .bearer_auth(token)
+                    .header("Accept", "application/json")
+                    .header("User-Agent", "t3code")
+                    .send()
+                    .await
+                    .map_err(|_| unreachable())?;
+                let status = response.status().as_u16();
+                if hop < 3 && matches!(status, 301 | 302 | 303 | 307 | 308) {
+                    let next = response
+                        .headers()
+                        .get("location")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| url.join(v).ok())
+                        .filter(|next| {
+                            next.origin() == url.origin()
+                                && next.username().is_empty()
+                                && next.password().is_none()
+                                && next.path().starts_with("/api/")
+                        });
+                    if let Some(next) = next {
+                        url = next;
+                        continue;
+                    }
+                }
+                let mut bytes = Vec::new();
+                while (bytes.len() as u64) < BODY_LIMIT {
+                    let Some(chunk) = response.chunk().await.map_err(|_| unreadable())? else {
+                        break;
+                    };
+                    let count = chunk.len().min(BODY_LIMIT as usize - bytes.len());
+                    bytes.extend_from_slice(&chunk[..count]);
+                }
+                let text = String::from_utf8(bytes).map_err(|_| unreadable())?;
+                return answer(status, text);
+            }
+            unreachable!()
+        };
+        tokio::pin!(read);
+        loop {
+            if cancelled() {
+                return Err(refused("git command canceled"));
+            }
+            tokio::select! {
+                result = &mut read => return result,
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+        }
+    });
+    // shortcut: OS DNS work can outlive cancellation; use async DNS if resolver teardown must be awaited.
+    runtime.shutdown_timeout(Duration::from_millis(100));
+    result
+}
+
+fn answer(status: u16, text: String) -> Result<String, Failure> {
     if (200..300).contains(&status) {
         return Ok(text);
     }
@@ -290,10 +371,11 @@ pub(crate) fn api_with_cancel<'a>(
         if !HOSTS.contains(&host.as_str()) {
             return Err(refused("This is not a GitCafe repository."));
         }
-        let answer = get(
+        let answer = get_with_cancel(
             &format!("https://{host}"),
             &token(&dir, &host, cancelled)?,
             path,
+            cancelled,
         );
         // The source may hold a newer token than the one that was refused.
         if answer

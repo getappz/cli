@@ -1,5 +1,5 @@
 use super::*;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::{Arc, Mutex};
 
 type Sent = Arc<Mutex<Vec<String>>>;
@@ -284,4 +284,12 @@ fn cafe_hands_over_its_credential_through_the_helper() {
             .reason,
         "missing-tool"
     );
+}
+
+#[test]
+fn a_read_keeps_the_eight_million_byte_limit() {
+    let body = "a".repeat(BODY_LIMIT as usize + 1);
+    let (origin, served) = server(vec![reply(200, "", &body)]);
+    assert_eq!(get(&origin, "t", "/x").unwrap().len(), BODY_LIMIT as usize);
+    served.join().unwrap();
 }

@@ -1200,6 +1200,8 @@ mod tests {
             "cafe-auth-cancel",
             "cafe-auth-survivor",
             "cafe-http",
+            "cafe-http-survivor",
+            "cafe-http-cancel",
             "fj-auth-cancel",
             "gt-auth-cancel",
             "fj-http-cancel",
@@ -1218,7 +1220,7 @@ mod tests {
                     command.env(name, value);
                 }
             }
-            if mode == "cafe-http" {
+            if mode.starts_with("cafe-http") {
                 command.env("CAFE_TOKEN", "fixture-token");
             }
             let result = command
@@ -1254,7 +1256,7 @@ mod tests {
         };
         let cancel_final = mode.ends_with("-cancel");
         let credential = mode.contains("-auth-");
-        let http_held = mode.starts_with("fj-http-");
+        let http_held = mode.starts_with("fj-http-") || mode.starts_with("cafe-http-");
         let mutation = mode == "gt-mutation";
         let held = credential || (mode.starts_with("gt-") && !mutation);
         let mode = if mode.starts_with("cafe-") {
@@ -1301,7 +1303,7 @@ mod tests {
             if mode == "cafe" { "gitcafe" } else { "forgejo" }
         );
         if mode == "cafe" && !credential {
-            gitcafe_http_fixture(&folder, listener);
+            gitcafe_http_fixture(&folder, listener, cancel_final, http_held);
             return;
         }
         if credential {
@@ -1521,8 +1523,13 @@ mod tests {
         assert_eq!(folder.join("gt-api").exists(), mode == "gt");
     }
 
-    fn gitcafe_http_fixture(folder: &Path, listener: std::net::TcpListener) {
-        use crate::serve::issues::gitcafe::FIXTURE_AGENT;
+    fn gitcafe_http_fixture(
+        folder: &Path,
+        listener: std::net::TcpListener,
+        cancel_final: bool,
+        held: bool,
+    ) {
+        use crate::serve::issues::gitcafe::{FIXTURE_AGENT, FIXTURE_CLIENT};
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
         use std::io::{Read, Write};
         let certificate =
@@ -1543,9 +1550,18 @@ mod tests {
                 assert_eq!(host, "git.cafe:443");
                 Ok(vec![address])
             })
-            .tls_config(Arc::new(tls))
+            .tls_config(Arc::new(tls.clone()))
             .build();
         assert!(FIXTURE_AGENT.set(agent).is_ok());
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .tls_backend_preconfigured(tls)
+            .resolve("git.cafe", address)
+            .timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        assert!(FIXTURE_CLIENT.set(client).is_ok());
         let server = Arc::new(
             rustls::ServerConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
@@ -1560,16 +1576,34 @@ mod tests {
                 .unwrap(),
         );
         let folder = folder.to_path_buf();
+        let key = format!("{}\0child\0\0", folder.display());
+        let first = retain(&folder);
+        let survivor = retain(&folder);
+        let owner = Arc::new(());
+        let mut entry = empty_entry();
+        entry.loading = Some(owner.clone());
+        entry.found = Found {
+            pr: json!({"number":37}),
+            head_sha: Some("remembered".into()),
+        };
+        entry.failures = 2;
+        let expires = entry.expires;
+        CACHE.lock().unwrap().entries.insert(key.clone(), entry);
+        let worker_key = key.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            find_with_cancel(
+            let result = find_with_cancel(
                 &folder,
                 &Lookup {
                     branch: "child".into(),
                     upstream: Some("origin/child".into()),
                     default: None,
                 },
-                &|| false,
-            )
+                &|| !owns_load(&worker_key, &owner),
+            );
+            let canceled = result.as_ref().is_err_and(|e| e == "git command canceled");
+            complete(&worker_key, &owner, 0, result);
+            tx.send(canceled).unwrap();
         });
         // An empty historical list finishes the actual lookup without a second open-only read.
         for open in [false] {
@@ -1615,10 +1649,51 @@ mod tests {
             let headers = request.to_ascii_lowercase();
             assert!(headers.contains("\r\nhost: git.cafe\r\n"));
             assert!(headers.contains("\r\nauthorization: bearer fixture-token\r\n"));
-            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"items\":[]}").unwrap();
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"items\":[").unwrap();
             socket.flush().unwrap();
+            drop(first);
+            assert!(CACHE.lock().unwrap().entries[&key].loading.is_some());
+            assert!(matches!(
+                rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ));
+            let result = if held && cancel_final {
+                drop(survivor);
+                let result = rx.recv_timeout(Duration::from_secs(2));
+                if result.is_err() {
+                    let _ = socket.write_all(b"]}");
+                    let _ = socket.flush();
+                }
+                result
+            } else {
+                socket.write_all(b"]}").unwrap();
+                socket.flush().unwrap();
+                let result = rx.recv_timeout(Duration::from_secs(2));
+                drop(survivor);
+                result
+            };
+            worker.join().unwrap();
+            // TLS may send a close alert before the underlying transport reaches EOF.
+            let mut trailing = Vec::new();
+            let closed = (&mut socket.sock).take(65_536).read_to_end(&mut trailing);
+            assert!(
+                matches!(closed, Ok(n) if n < 65_536)
+                    || closed.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset)
+            );
+            let entry = CACHE.lock().unwrap().entries.remove(&key).unwrap();
+            assert_eq!(result.unwrap(), cancel_final);
+            assert!(entry.loading.is_none());
+            if cancel_final {
+                assert_eq!(entry.failures, 2);
+                assert_eq!(entry.expires, expires);
+                assert_eq!(entry.found.pr, json!({"number":37}));
+                assert_eq!(entry.found.head_sha.as_deref(), Some("remembered"));
+            } else {
+                assert_eq!(entry.failures, 0);
+                assert!(entry.found.pr.is_null());
+            }
+            return;
         }
-        assert!(worker.join().unwrap().unwrap().pr.is_null());
     }
 
     #[test]

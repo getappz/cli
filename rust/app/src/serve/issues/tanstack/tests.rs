@@ -199,16 +199,19 @@ fn src_is_asked_for_the_chosen_accounts_token() {
         "echo %SRC_NO_TELEMETRY% %*",
     );
     assert_eq!(
-        cli_token(&good, Some("ann")).unwrap(),
+        cli_token(&good, Some("ann"), &|| false).unwrap(),
         "1 auth token --hostname source.tanstack.com --user ann"
     );
     for (name, sh, cmd) in [
         ("signed-out", "exit 1", "exit /b 1"),
         ("silent", "true", "rem"),
     ] {
-        let refused = cli_token(&cli(name, sh, cmd), None).unwrap_err();
+        let refused = cli_token(&cli(name, sh, cmd), None, &|| false).unwrap_err();
         assert_eq!(refused.reason, "unauthenticated", "{name}");
     }
     let absent = dir.path().join("absent").display().to_string();
-    assert_eq!(cli_token(&absent, None).unwrap_err().reason, "missing-tool");
+    assert_eq!(
+        cli_token(&absent, None, &|| false).unwrap_err().reason,
+        "missing-tool"
+    );
 }

@@ -1183,7 +1183,7 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        for name in ["fj", "gt", "cafe"] {
+        for name in ["fj", "gt", "cafe", "src"] {
             std::fs::copy(
                 &exe,
                 dir.path()
@@ -1202,6 +1202,8 @@ mod tests {
             "cafe-http",
             "cafe-http-survivor",
             "cafe-http-cancel",
+            "tanstack-auth-survivor",
+            "tanstack-auth-cancel",
             "tanstack-http-survivor",
             "tanstack-http-cancel",
             "fj-auth-cancel",
@@ -1224,10 +1226,11 @@ mod tests {
             }
             if mode.starts_with("cafe-http") {
                 command.env("CAFE_TOKEN", "fixture-token");
-            } else if mode.starts_with("tanstack-http") {
-                command
-                    .env("T3CODE_FEATURE_FLAGS", "tanstack_source")
-                    .env("SRC_TOKEN", "fixture-token");
+            } else if mode.starts_with("tanstack-") {
+                command.env("T3CODE_FEATURE_FLAGS", "tanstack_source");
+                if mode.starts_with("tanstack-http") {
+                    command.env("SRC_TOKEN", "fixture-token");
+                }
             }
             let result = command
                 .args([
@@ -1262,10 +1265,13 @@ mod tests {
         };
         let cancel_final = mode.ends_with("-cancel");
         let credential = mode.contains("-auth-");
+        let tanstack_auth = mode.starts_with("tanstack-auth-");
         let http_held = mode.starts_with("fj-http-");
         let mutation = mode == "gt-mutation";
         let held = credential || (mode.starts_with("gt-") && !mutation);
-        let mode = if mode.starts_with("cafe-") {
+        let mode = if tanstack_auth {
+            "tanstack-source"
+        } else if mode.starts_with("cafe-") {
             "cafe"
         } else if mode.starts_with("fj-") {
             "fj"
@@ -1290,10 +1296,10 @@ mod tests {
         let base = format!("http://{}", listener.local_addr().unwrap());
         std::fs::write(
             folder.join("blocked-stage"),
-            if mode == "cafe" {
-                "gitcafe".to_owned()
-            } else {
-                format!("forgejo-{mode}")
+            match mode {
+                "cafe" => "gitcafe".to_owned(),
+                "tanstack-source" => mode.to_owned(),
+                _ => format!("forgejo-{mode}"),
             },
         )
         .unwrap();
@@ -1310,14 +1316,15 @@ mod tests {
             std::fs::create_dir_all(&keys).unwrap();
             std::fs::write(keys.join("keys.json"), json!({"hosts":{base.strip_prefix("http://").unwrap():{"token":"offline-fixture"}}}).to_string()).unwrap();
         }
-        let remote = if mode == "cafe" {
-            "https://git.cafe/fixture/repository.git".to_owned()
-        } else {
-            format!("{base}/fixture/repository.git")
+        let (forge, origin) = match mode {
+            "cafe" => ("gitcafe", "https://git.cafe"),
+            "tanstack-source" => (mode, "https://source.tanstack.com"),
+            _ => ("forgejo", base.as_str()),
         };
+        let remote = format!("{origin}/fixture/repository.git");
         assert_eq!(
             super::super::forge_probe::provider_info(&folder, &remote).unwrap()["kind"],
-            if mode == "cafe" { "gitcafe" } else { "forgejo" }
+            forge
         );
         if mode == "cafe" && !credential {
             tls_lookup_fixture(
@@ -1375,17 +1382,17 @@ mod tests {
         }
         let worker_key = key.clone();
         let worker_folder = folder.clone();
+        let lookup = Lookup {
+            branch: "child".into(),
+            upstream: Some("origin/child".into()),
+            default: None,
+        };
+        let worker_lookup = lookup.clone();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let result = find_with_cancel(
-                &worker_folder,
-                &Lookup {
-                    branch: "child".into(),
-                    upstream: Some("origin/child".into()),
-                    default: None,
-                },
-                &|| !owns_load(&worker_key, &owner),
-            );
+            let result = find_with_cancel(&worker_folder, &worker_lookup, &|| {
+                !owns_load(&worker_key, &owner)
+            });
             let canceled = result
                 .as_ref()
                 .is_err_and(|error| error == "git command canceled");
@@ -1393,7 +1400,26 @@ mod tests {
             done_tx.send(canceled).unwrap();
         });
         if held {
-            let (mut socket, _) = child_listener.accept().unwrap();
+            child_listener.set_nonblocking(true).unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let mut socket = runtime.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    tokio::net::TcpListener::from_std(child_listener)
+                        .unwrap()
+                        .accept(),
+                )
+                .await
+                .expect("fixture CLI did not start")
+                .unwrap()
+                .0
+                .into_std()
+                .unwrap()
+            });
+            socket.set_nonblocking(false).unwrap();
             socket
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
@@ -1430,16 +1456,20 @@ mod tests {
                 matches!(closed, Ok(0))
                     || closed
                         .is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionReset),
-                "Forgejo child retained its socket"
+                "{forge} child retained its socket"
             );
-            let entry = CACHE.lock().unwrap().entries.remove(&key).unwrap();
-            assert_eq!(result.unwrap(), cancel_final);
+            assert_eq!(
+                result.expect("lookup did not finish while the fixture CLI was held"),
+                cancel_final
+            );
+            let cache = CACHE.lock().unwrap();
+            let entry = &cache.entries[&key];
             assert_eq!(
                 entry.failures,
                 if cancel_final {
                     2
                 } else {
-                    u32::from(mode == "cafe")
+                    u32::from(mode == "cafe" || tanstack_auth)
                 }
             );
             assert!(entry.loading.is_none());
@@ -1447,6 +1477,13 @@ mod tests {
                 assert_eq!(entry.expires, previous_expires);
                 assert_eq!(entry.found.pr, json!({"number": 37}));
                 assert_eq!(entry.found.head_sha.as_deref(), Some("remembered"));
+            }
+            drop(cache);
+            if tanstack_auth && cancel_final {
+                std::fs::remove_file(folder.join("hold-auth")).unwrap();
+                assert_eq!(load(&folder, &lookup, &key).pr, json!({"number": 37}));
+                assert!(folder.join("src-retried").exists());
+                assert_eq!(CACHE.lock().unwrap().entries[&key].failures, 3);
             }
             return;
         }

@@ -108,14 +108,6 @@ fn command(host: &str, cwd: &Path, path: &str, options: &Value, default_host: &s
 
 /// Runs a CLI with `input` on stdin, bounded in time and output. `Err(true)` means the program
 /// is not there to run.
-pub(in crate::serve) fn spawn(
-    command: Command,
-    input: Option<&str>,
-    timeout: Duration,
-) -> Result<Output, bool> {
-    spawn_with_cancel(command, input, timeout, &|| false)
-}
-
 pub(in crate::serve) fn spawn_with_cancel(
     mut command: Command,
     input: Option<&str>,

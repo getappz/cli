@@ -1,7 +1,7 @@
 //! TanStack Source issues over its REST API, as `packages/source-control-tanstack-source`'s
 //! `TanStackSourceIssueTracker`, `TanStackSourceApi` and `TanStackSourceCredentials` do it.
 use super::gitcafe::{BODY_LIMIT, cli, exchange, exchange_get, problem_text};
-use super::gitlab::{encode, spawn};
+use super::gitlab::{encode, spawn_with_cancel};
 use super::linear::{Api as Call, Failure};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -87,7 +87,11 @@ fn tokens() -> std::sync::MutexGuard<'static, HashMap<String, (String, Instant)>
     TOKENS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn cli_token(program: &str, account: Option<&str>) -> Result<String, Failure> {
+fn cli_token(
+    program: &str,
+    account: Option<&str>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String, Failure> {
     let mut command = cli(program);
     command
         .args(["auth", "token", "--hostname", HOST])
@@ -97,7 +101,11 @@ fn cli_token(program: &str, account: Option<&str>) -> Result<String, Failure> {
     if let Some(account) = account {
         command.args(["--user", account]);
     }
-    let output = spawn(command, None, Duration::from_secs(10)).map_err(|missing| {
+    let output = spawn_with_cancel(command, None, Duration::from_secs(10), cancelled);
+    if cancelled() {
+        return Err(refused("git command canceled"));
+    }
+    let output = output.map_err(|missing| {
         if missing {
             failure(
                 "missing-tool",
@@ -125,9 +133,9 @@ fn cli_token(program: &str, account: Option<&str>) -> Result<String, Failure> {
 }
 
 /// The saved token, else `SRC_TOKEN` for `SRC_HOST`, else the `src` login chosen in Settings.
-fn token(dir: &Path) -> Result<String, Failure> {
+fn token(dir: &Path, cancelled: &dyn Fn() -> bool) -> Result<String, Failure> {
     let env = |name: &str| std::env::var(name).ok();
-    token_from(dir, &env, &|account| cli_token("src", account))
+    token_from(dir, &env, &|account| cli_token("src", account, cancelled))
 }
 
 fn token_from(
@@ -247,7 +255,7 @@ pub(crate) fn api(
 ) -> impl Fn(&str, Value) -> Result<Value, Failure> + Sync + use<> {
     let (dir, host) = (dir.to_path_buf(), host.to_owned());
     move |path, options| {
-        authorized(&dir, &host, |origin, token| {
+        authorized(&dir, &host, &|| false, |origin, token| {
             send(origin, token, path, &options)
         })
         .map(Value::String)
@@ -260,7 +268,7 @@ pub(in crate::serve) fn get_with_cancel(
     path: &str,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<String, Failure> {
-    authorized(dir, host, |origin, token| {
+    authorized(dir, host, cancelled, |origin, token| {
         let response = exchange_get(
             origin,
             API_PREFIX,
@@ -276,6 +284,7 @@ pub(in crate::serve) fn get_with_cancel(
 fn authorized(
     dir: &Path,
     host: &str,
+    cancelled: &dyn Fn() -> bool,
     send: impl FnOnce(&str, &str) -> Result<String, Failure>,
 ) -> Result<String, Failure> {
     // A remote or link may name any host; the token only goes to Source's own.
@@ -284,7 +293,7 @@ fn authorized(
             "TanStack Source issues live in owner/name repositories.",
         ));
     }
-    let answer = send(&format!("https://{HOST}"), &token(dir)?);
+    let answer = send(&format!("https://{HOST}"), &token(dir, cancelled)?);
     if answer
         .as_ref()
         .is_err_and(|e| e.reason == "unauthenticated")

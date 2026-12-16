@@ -4,7 +4,7 @@ fn main() {
     let exe = std::env::current_exe().unwrap();
     let folder = if matches!(
         exe.file_stem().unwrap().to_str(),
-        Some("gh" | "fj" | "gt" | "cafe")
+        Some("gh" | "fj" | "gt" | "cafe" | "src")
     ) {
         std::path::PathBuf::from(
             std::fs::read_to_string(exe.parent().unwrap().join("fixture-target")).unwrap(),
@@ -21,6 +21,16 @@ fn main() {
             _ => std::fs::read_to_string(folder.join("forgejo-base")).unwrap(),
         };
         let remote = format!("{base}/fixture/repository.git");
+        let src_auth = stage == "tanstack-source"
+            && args == ["auth", "token", "--hostname", "source.tanstack.com"];
+        if src_auth {
+            assert_eq!(std::env::var("SRC_TOKEN").unwrap(), "");
+            assert_eq!(std::env::var("SRC_NO_TELEMETRY").unwrap(), "1");
+            if !folder.join("hold-auth").exists() {
+                std::fs::write(folder.join("src-retried"), b"called").unwrap();
+                std::process::exit(1);
+            }
+        }
         let hold_auth = folder.join("hold-auth").exists()
             && (args
                 == [
@@ -32,7 +42,8 @@ fn main() {
                     "get",
                 ]
                 || args == ["--host", &base, "whoami"]
-                || args == ["auth", "status", "--json", "host,user,active"]);
+                || args == ["auth", "status", "--json", "host,user,active"]
+                || src_auth);
         if hold_auth {
             if stage == "gitcafe" {
                 let mut input = String::new();

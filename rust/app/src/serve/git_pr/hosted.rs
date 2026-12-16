@@ -493,7 +493,7 @@ pub(super) fn list(
             bitbucket(&get, repository, branch, open)
         }
         "forgejo" => {
-            let api = forgejo_issues::api(host, repository, cwd);
+            let api = forgejo_issues::api_with_cancel(host, repository, cwd, cancelled);
             let get = |path: &str| match api(path, json!({})) {
                 Ok(answer) => json_of(answer["body"].as_str().unwrap_or_default()).map(Some),
                 Err(failure) if failure.reason == "not-found" => Ok(None),

@@ -39,6 +39,16 @@ pub(crate) fn api(
     move |path, options| cli::send(&cwd, &host, &scope, path, &options)
 }
 
+pub(crate) fn api_with_cancel<'a>(
+    host: &str,
+    scope: &str,
+    cwd: &Path,
+    cancelled: &'a (dyn Fn() -> bool + Sync),
+) -> impl Fn(&str, Value) -> Result<Value, Failure> + Sync + use<'a> {
+    let (host, scope, cwd) = (host.to_owned(), scope.to_owned(), cwd.to_path_buf());
+    move |path, options| cli::send_with_cancel(&cwd, &host, &scope, path, &options, cancelled)
+}
+
 fn is_forgejo_host(host: &str) -> bool {
     host == "codeberg.org"
         || host

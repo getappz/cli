@@ -1167,6 +1167,270 @@ mod tests {
     use super::*;
 
     #[test]
+    fn forgejo_lookup_resolves_offline_credentials_and_transport() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pr_lookup_git.rs");
+        let exe = dir
+            .path()
+            .join(format!("git{}", std::env::consts::EXE_SUFFIX));
+        assert!(
+            std::process::Command::new("rustc")
+                .args(["--edition", "2024"])
+                .arg(source)
+                .arg("-o")
+                .arg(&exe)
+                .status()
+                .unwrap()
+                .success()
+        );
+        for name in ["fj", "gt"] {
+            std::fs::copy(
+                &exe,
+                dir.path()
+                    .join(format!("{name}{}", std::env::consts::EXE_SUFFIX)),
+            )
+            .unwrap();
+        }
+        for mode in ["fj", "gt", "gt-survivor", "gt-cancel", "gt-mutation"] {
+            let home = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("fixture-target"),
+                home.path().to_str().unwrap(),
+            )
+            .unwrap();
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.env_clear();
+            for name in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+                if let Some(value) = std::env::var_os(name) {
+                    command.env(name, value);
+                }
+            }
+            let result = command
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "serve::git_pr::tests::forgejo_lookup_child_fixture",
+                    "--nocapture",
+                ])
+                .env("PATH", dir.path())
+                .env("HOME", home.path())
+                .env("USERPROFILE", home.path())
+                .env("APPDATA", home.path())
+                .env("XDG_DATA_HOME", home.path())
+                .env("T3_A2_FORGEJO_FIXTURE", mode)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{mode}: {}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "process-isolated child of forgejo_lookup_resolves_offline_credentials_and_transport"]
+    fn forgejo_lookup_child_fixture() {
+        use std::io::{Read, Write};
+        let Ok(mode) = std::env::var("T3_A2_FORGEJO_FIXTURE") else {
+            return;
+        };
+        let cancel_final = mode == "gt-cancel";
+        let mutation = mode == "gt-mutation";
+        let held = mode.starts_with("gt-") && !mutation;
+        let mode = if held || mutation {
+            "gt"
+        } else {
+            mode.as_str()
+        };
+        let folder = std::fs::canonicalize(std::env::home_dir().unwrap()).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::fs::write(folder.join("blocked-stage"), format!("forgejo-{mode}")).unwrap();
+        std::fs::write(folder.join("forgejo-base"), &base).unwrap();
+        if mode == "fj" {
+            let relative = if cfg!(windows) {
+                "forgejo-cli/forgejo-cli/data"
+            } else if cfg!(target_os = "macos") {
+                "Library/Application Support/forgejo-cli.forgejo-cli"
+            } else {
+                "forgejo-cli"
+            };
+            let keys = folder.join(relative);
+            std::fs::create_dir_all(&keys).unwrap();
+            std::fs::write(keys.join("keys.json"), json!({"hosts":{base.strip_prefix("http://").unwrap():{"token":"offline-fixture"}}}).to_string()).unwrap();
+        }
+        let remote = format!("{base}/fixture/repository.git");
+        assert_eq!(
+            super::super::forge_probe::provider_info(&folder, &remote).unwrap()["kind"],
+            "forgejo"
+        );
+        if mutation {
+            std::fs::write(folder.join("mutation"), b"expected").unwrap();
+            let api = super::super::issues::forgejo::api_with_cancel(
+                base.strip_prefix("http://").unwrap(),
+                "fixture/repository",
+                &folder,
+                &|| true,
+            );
+            let answer = api(
+                "repos/fixture/repository/issues",
+                json!({"method":"POST","body":{"title":"fixture"}}),
+            )
+            .unwrap();
+            assert_eq!(answer["body"].as_str().unwrap().trim(), "[]");
+            assert!(folder.join("gt-api").exists());
+            return;
+        }
+        let key = format!("{}\0child\0\0", folder.display());
+        let first = retain(&folder);
+        let survivor = retain(&folder);
+        let owner = Arc::new(());
+        let mut entry = empty_entry();
+        entry.loading = Some(owner.clone());
+        if cancel_final {
+            entry.found = Found {
+                pr: json!({"number": 37}),
+                head_sha: Some("remembered".into()),
+            };
+            entry.failures = 2;
+        }
+        let previous_expires = entry.expires;
+        CACHE.lock().unwrap().entries.insert(key.clone(), entry);
+        let child_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        if held {
+            std::fs::write(
+                folder.join("child-address"),
+                child_listener.local_addr().unwrap().to_string(),
+            )
+            .unwrap();
+        }
+        let worker_key = key.clone();
+        let worker_folder = folder.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = find_with_cancel(
+                &worker_folder,
+                &Lookup {
+                    branch: "child".into(),
+                    upstream: Some("origin/child".into()),
+                    default: None,
+                },
+                &|| !owns_load(&worker_key, &owner),
+            );
+            let canceled = result
+                .as_ref()
+                .is_err_and(|error| error == "git command canceled");
+            complete(&worker_key, &owner, 0, result);
+            done_tx.send(canceled).unwrap();
+        });
+        if held {
+            let (mut socket, _) = child_listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut started = [0; 7];
+            socket.read_exact(&mut started).unwrap();
+            assert_eq!(&started, b"started");
+            drop(first);
+            assert!(CACHE.lock().unwrap().entries[&key].loading.is_some());
+            socket.write_all(b"p").unwrap();
+            let mut alive = [0; 5];
+            socket.read_exact(&mut alive).unwrap();
+            assert_eq!(&alive, b"alive");
+            assert!(matches!(
+                done_rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ));
+            let result = if cancel_final {
+                drop(survivor);
+                let result = done_rx.recv_timeout(Duration::from_secs(5));
+                if result.is_err() {
+                    let _ = socket.write_all(b"x");
+                }
+                result
+            } else {
+                socket.write_all(b"x").unwrap();
+                let result = done_rx.recv_timeout(Duration::from_secs(5));
+                drop(survivor);
+                result
+            };
+            worker.join().unwrap();
+            let mut eof = [0];
+            let closed = socket.read(&mut eof);
+            assert!(
+                matches!(closed, Ok(0))
+                    || closed
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionReset),
+                "gt child retained its socket"
+            );
+            let entry = CACHE.lock().unwrap().entries.remove(&key).unwrap();
+            assert_eq!(result.unwrap(), cancel_final);
+            assert_eq!(entry.failures, if cancel_final { 2 } else { 0 });
+            assert!(entry.loading.is_none());
+            if cancel_final {
+                assert_eq!(entry.expires, previous_expires);
+                assert_eq!(entry.found.pr, json!({"number": 37}));
+                assert_eq!(entry.found.head_sha.as_deref(), Some("remembered"));
+            }
+            return;
+        }
+        if mode == "fj" {
+            listener.set_nonblocking(true).unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let mut socket = runtime.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    tokio::net::TcpListener::from_std(listener)
+                        .unwrap()
+                        .accept(),
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .0
+                .into_std()
+                .unwrap()
+            });
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                socket.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            let request = String::from_utf8(request).unwrap();
+            assert!(
+                request.starts_with("GET /api/v1/repos/fixture/repository/pulls?"),
+                "{request}"
+            );
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("authorization: token offline-fixture\r\n")
+            );
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]")
+                .unwrap();
+            assert!(folder.join("whoami").exists());
+        }
+        worker.join().unwrap();
+        assert!(!done_rx.recv().unwrap());
+        drop(first);
+        drop(survivor);
+        let entry = CACHE.lock().unwrap().entries.remove(&key).unwrap();
+        assert_eq!(entry.failures, 0);
+        assert_eq!(folder.join("gt-api").exists(), mode == "gt");
+    }
+
+    #[test]
     fn started_lookup_git_child_obeys_shared_demand() {
         let dir = tempfile::tempdir().unwrap();
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pr_lookup_git.rs");

@@ -1,7 +1,7 @@
 //! `ForgejoCli.api` as an issue read needs it: pick the `fj` or `gt` login for the server, then
 //! send the request over HTTP with fj's token or through `gt api`. An issue call always names its
 //! host, so Node's SSH alias and unnamed-server routes are not reachable from here.
-use super::super::gitlab::spawn;
+use super::super::gitlab::spawn_with_cancel;
 use super::super::linear::Failure;
 use regex::Regex;
 use serde_json::{Value, json};
@@ -290,10 +290,22 @@ fn fj_logins(keys: &HashMap<String, String>, remote_url: Option<&str>) -> Vec<Lo
 }
 
 fn run(program: &str, cwd: &Path, args: &[&str], input: Option<&str>) -> Result<Ran, Failure> {
+    run_with_cancel(program, cwd, args, input, &|| false)
+}
+
+fn run_with_cancel(
+    program: &str,
+    cwd: &Path,
+    args: &[&str],
+    input: Option<&str>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Ran, Failure> {
     let mut command = Command::new(program);
     command.args(args).current_dir(cwd);
-    let output = spawn(command, input, TIMEOUT).map_err(|missing| {
-        if missing {
+    let output = spawn_with_cancel(command, input, TIMEOUT, cancelled).map_err(|missing| {
+        if cancelled() {
+            failure("failed", "git command canceled")
+        } else if missing {
             failure(
                 "missing-tool",
                 "Install Forgejo CLI (`fj` 0.6 or later) or Gitea CLI (`gt` 2.0 or later) and retry.",
@@ -725,6 +737,17 @@ pub(super) fn send(
     path: &str,
     options: &Value,
 ) -> Result<Value, Failure> {
+    send_with_cancel(cwd, host, scope, path, options, &|| false)
+}
+
+pub(super) fn send_with_cancel(
+    cwd: &Path,
+    host: &str,
+    scope: &str,
+    path: &str,
+    options: &Value,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Value, Failure> {
     let method = options["method"].as_str().unwrap_or("GET");
     let body = (!options["body"].is_null()).then(|| options["body"].to_string());
     let server = resolve(cwd, host, scope, path == "user" && method == "GET")?;
@@ -742,7 +765,14 @@ pub(super) fn send(
         args.extend(["--input", "-"]);
     }
     args.push(&url);
-    gt_answer(&run("gt", cwd, &args, body.as_deref())?)
+    let never = || false;
+    gt_answer(&run_with_cancel(
+        "gt",
+        cwd,
+        &args,
+        body.as_deref(),
+        if method == "GET" { cancelled } else { &never },
+    )?)
 }
 
 #[cfg(test)]

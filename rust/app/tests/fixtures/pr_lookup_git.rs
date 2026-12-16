@@ -2,7 +2,7 @@ use std::io::{Read, Write};
 
 fn main() {
     let exe = std::env::current_exe().unwrap();
-    let folder = if exe.file_stem().unwrap() == "gh" {
+    let folder = if matches!(exe.file_stem().unwrap().to_str(), Some("gh" | "fj" | "gt")) {
         std::path::PathBuf::from(
             std::fs::read_to_string(exe.parent().unwrap().join("fixture-target")).unwrap(),
         )
@@ -11,6 +11,76 @@ fn main() {
     };
     let args: Vec<_> = std::env::args().skip(1).collect();
     let stage = std::fs::read_to_string(folder.join("blocked-stage")).unwrap();
+    if stage.starts_with("forgejo-") {
+        let base = std::fs::read_to_string(folder.join("forgejo-base")).unwrap();
+        let remote = format!("{base}/fixture/repository.git");
+        if args == ["remote", "-v"] {
+            println!("origin {remote} (fetch)");
+        } else if args == ["remote", "get-url", "origin"] {
+            println!("{remote}");
+        } else if args == ["config", "--get", "branch.child.remote"] {
+            println!("origin");
+        } else if args == ["version"] {
+            println!("fixture");
+        } else if args == ["--host", &base, "whoami"] {
+            assert_eq!(stage, "forgejo-fj");
+            std::fs::write(folder.join("whoami"), b"called").unwrap();
+        } else if args == ["auth", "status", "--json", "host,user,active"] {
+            assert_eq!(stage, "forgejo-gt");
+            println!("[{{\"host\":\"{base}\",\"user\":\"fixture-user\",\"active\":true}}]");
+        } else if args.first().is_some_and(|arg| arg == "api") {
+            assert_eq!(stage, "forgejo-gt");
+            let mutation = folder.join("mutation").exists();
+            let prefix = if mutation { 10 } else { 8 };
+            assert_eq!(
+                &args[..8],
+                [
+                    "api",
+                    "--include",
+                    "--host",
+                    &base,
+                    "--user",
+                    "fixture-user",
+                    "--method",
+                    if mutation { "POST" } else { "GET" },
+                ]
+            );
+            assert_eq!(args.len(), prefix + 1);
+            if mutation {
+                assert_eq!(&args[8..10], ["--input", "-"]);
+                let mut body = String::new();
+                std::io::stdin().read_to_string(&mut body).unwrap();
+                assert_eq!(body, "{\"title\":\"fixture\"}");
+                assert_eq!(
+                    args[prefix],
+                    format!("{base}/api/v1/repos/fixture/repository/issues")
+                );
+            } else {
+                assert!(
+                    args[prefix]
+                        .starts_with(&format!("{base}/api/v1/repos/fixture/repository/pulls?"))
+                );
+            }
+            std::fs::write(folder.join("gt-api"), b"called").unwrap();
+            if folder.join("child-address").exists() {
+                let mut socket = std::net::TcpStream::connect(
+                    std::fs::read_to_string(folder.join("child-address")).unwrap(),
+                )
+                .unwrap();
+                socket.write_all(b"started").unwrap();
+                let mut release = [0];
+                socket.read_exact(&mut release).unwrap();
+                assert_eq!(&release, b"p");
+                socket.write_all(b"alive").unwrap();
+                socket.read_exact(&mut release).unwrap();
+            }
+            eprintln!("HTTP/1.1 200 OK");
+            println!("[]");
+        } else {
+            std::process::exit(1);
+        }
+        return;
+    }
     if stage == "bitbucket-http" {
         if args == ["remote", "-v"] {
             println!("origin https://bitbucket.org/fixture/repository.git (fetch)");

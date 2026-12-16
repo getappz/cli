@@ -93,12 +93,14 @@ struct Response {
 }
 
 struct PageOwner {
+    closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     _context: std::sync::Arc<ContextOwner>,
     _target: String,
     session: String,
 }
 
 struct Request {
+    closed: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     method: String,
     params: Value,
     session: Option<String>,
@@ -150,6 +152,7 @@ impl Client {
                             main_frames.remove(&Some(session.clone()));
                             false
                         });
+                        pending.retain(|_, request| matches!(request.method.as_str(), "Target.createBrowserContext" | "Target.disposeBrowserContext") || !request.closed.as_ref().is_some_and(|closed| closed.load(std::sync::atomic::Ordering::Acquire)));
                         if contexts.remove(&context) {
                             sequence += 1;
                             disposals.insert(sequence, tokio::time::Instant::now() + BUDGET);
@@ -160,6 +163,10 @@ impl Client {
                     }
                     request = requests.recv() => {
                         let Some(request) = request else { break };
+                        if request.closed.as_ref().is_some_and(|closed| closed.load(std::sync::atomic::Ordering::Acquire)) {
+                            let _ = request.reply.send(Err("The Obscura page closed.".into()));
+                            continue;
+                        }
                         pending.retain(|_, request| !request.reply.is_closed() || matches!(request.method.as_str(), "Target.createBrowserContext" | "Target.disposeBrowserContext"));
                         let state = &request.dialog;
                         let resolving = matches!(request.method.as_str(), "Page.handleJavaScriptDialog" | "Fetch.continueWithAuth");
@@ -509,6 +516,7 @@ impl Client {
             )
             .await?;
         self.page = Some(std::sync::Arc::new(PageOwner {
+            closed: Default::default(),
             _context: context,
             _target: target.to_owned(),
             session: session["sessionId"]
@@ -525,6 +533,13 @@ impl Client {
     }
 
     async fn request(&mut self, method: &str, mut params: Value) -> Result<Response> {
+        if self
+            .page
+            .as_ref()
+            .is_some_and(|page| page.closed.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return Err("The Obscura page closed.".into());
+        }
         let auth_challenge_id = params
             .as_object_mut()
             .and_then(|params| params.remove("authChallengeId"));
@@ -536,6 +551,7 @@ impl Client {
         self.browser
             .commands
             .send(Request {
+                closed: self.page.as_ref().map(|page| page.closed.clone()),
                 method: method.to_owned(),
                 params,
                 session: self.page.as_ref().map(|page| page.session.clone()),
@@ -548,13 +564,27 @@ impl Client {
             .await
             .map_err(|_| "The Obscura connection closed.")?;
         match response.await {
+            Ok(_)
+                if self
+                    .page
+                    .as_ref()
+                    .is_some_and(|page| page.closed.load(std::sync::atomic::Ordering::Acquire)) =>
+            {
+                Err("The Obscura page closed.".into())
+            }
             Ok(result) => result,
             Err(_) => Err("The Obscura connection closed.".into()),
         }
     }
 
     pub(crate) fn close(&self) {
-        let _ = self.browser.shutdown.send(true);
+        if let Some(page) = &self.page {
+            if !page.closed.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                let _ = page._context.releases.send(page._context.id.clone());
+            }
+        } else {
+            let _ = self.browser.shutdown.send(true);
+        }
     }
 
     pub(crate) fn dialog(&self) -> (u64, Value) {
@@ -763,7 +793,7 @@ mod tests {
                 // Session commands establish the page routing used by detach events.
                 client.command("Page.enable", json!({})).await.unwrap();
             } else {
-                client.close();
+                let _ = client.browser.shutdown.send(true);
             }
             let mut socket = peer.await.unwrap();
             tokio::time::advance(BUDGET - Duration::from_millis(1)).await;
@@ -781,7 +811,7 @@ mod tests {
             let _ = socket.send(Frame::Ping(vec![2].into())).await;
             if mode == "detach" || mode == "canceled_creation" {
                 assert!(matches!(socket.next().await, Some(Ok(Frame::Pong(_)))));
-                client.close();
+                let _ = client.browser.shutdown.send(true);
             } else {
                 assert!(!matches!(socket.next().await, Some(Ok(Frame::Pong(_)))));
             }
@@ -867,14 +897,14 @@ mod tests {
                 disposal_started.await.unwrap();
             }
             if !keep_open {
-                client.close();
-                clone.close();
+                let _ = client.browser.shutdown.send(true);
+                let _ = clone.browser.shutdown.send(true);
             }
             if detached {
                 release.send(()).unwrap();
             }
             if keep_open {
-                client.close();
+                let _ = client.browser.shutdown.send(true);
             }
             tokio::time::timeout(BUDGET, release_process)
                 .await
@@ -987,7 +1017,7 @@ mod tests {
                     .await
                     .unwrap();
                 if !keep_open {
-                    closing.close();
+                    let _ = closing.browser.shutdown.send(true);
                 }
                 release.send(()).unwrap();
                 if keep_open {
@@ -1003,12 +1033,12 @@ mod tests {
                         .command("Browser.getVersion", json!({}))
                         .await
                         .unwrap();
-                    closing.close();
+                    let _ = closing.browser.shutdown.send(true);
                 }
                 tokio::time::timeout(BUDGET, peer).await.unwrap().unwrap();
                 continue;
             }
-            closing.close();
+            let _ = closing.browser.shutdown.send(true);
             release.send(()).unwrap();
             tokio::time::timeout(BUDGET, peer).await.unwrap().unwrap();
             assert!(command.await.unwrap().is_err());
@@ -1068,10 +1098,10 @@ mod tests {
             .unwrap()
             .unwrap();
         client.clear_dialog(client.dialog().0);
-        client.close();
+        let _ = client.browser.shutdown.send(true);
         peer.await.unwrap();
         assert!(client.command("Runtime.evaluate", json!({})).await.is_err());
-        client.close();
+        let _ = client.browser.shutdown.send(true);
     }
 
     #[tokio::test]
@@ -1146,7 +1176,7 @@ mod tests {
             assert_eq!(result.unwrap_err().to_string(), "setup refused");
             assert!(client.page.is_none());
             if disposal_error {
-                client.close();
+                let _ = client.browser.shutdown.send(true);
                 tokio::time::timeout(BUDGET, release)
                     .await
                     .unwrap()
@@ -1158,7 +1188,7 @@ mod tests {
             // A subsequent browser command must follow the disposal acknowledgement.
             let _ = client.command("Runtime.evaluate", json!({})).await;
             peer.await.unwrap();
-            client.close();
+            let _ = client.browser.shutdown.send(true);
         }
     }
 
@@ -1343,7 +1373,15 @@ mod tests {
 
     #[tokio::test]
     async fn context_cleanup_preserves_peer_page() {
-        for mode in ["detach", "drop", "cancel", "delivered", "shutdown"] {
+        for mode in [
+            "detach",
+            "drop",
+            "cancel",
+            "delivered",
+            "shutdown",
+            "close",
+            "close_pending",
+        ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let endpoint = format!("ws://{}", listener.local_addr().unwrap());
             let (started, ready) = oneshot::channel();
@@ -1352,6 +1390,7 @@ mod tests {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
                 let mut count = 0;
+                let mut late = None;
                 let mut started = Some(started);
                 let mut disposed = Some(disposed);
                 let mut contexts = std::collections::HashSet::new();
@@ -1377,6 +1416,9 @@ mod tests {
                                 .to_owned();
                             assert!(wire.get("sessionId").is_none());
                             assert!(contexts.insert(id.clone()), "duplicate disposal");
+                            if let Some(reply) = late.take() {
+                                socket.send(Frame::Text(reply)).await.unwrap();
+                            }
                             if id == "c2" {
                                 disposed.take().unwrap().send(()).unwrap();
                             }
@@ -1385,6 +1427,17 @@ mod tests {
                         "Page.getFrameTree" => {
                             socket.send(Frame::Text(json!({"method":"Target.detachedFromTarget","params":{"sessionId":"c2"}}).to_string().into())).await.unwrap();
                             json!({})
+                        }
+                        "Runtime.evaluate"
+                            if mode == "close_pending" && wire["sessionId"] == "c2" =>
+                        {
+                            late = Some(
+                                json!({"id":wire["id"],"sessionId":"c2","result":{"alive":true}})
+                                    .to_string()
+                                    .into(),
+                            );
+                            started.take().unwrap().send(()).unwrap();
+                            continue;
                         }
                         "Browser.getVersion" | "Runtime.evaluate" => json!({"alive":true}),
                         method => panic!("unexpected {method}"),
@@ -1426,8 +1479,24 @@ mod tests {
                         .await
                         .unwrap();
                 }
+                if mode == "close_pending" {
+                    let mut clone = second.clone();
+                    let command =
+                        tokio::spawn(
+                            async move { clone.command("Runtime.evaluate", json!({})).await },
+                        );
+                    ready.await.unwrap();
+                    second.close();
+                    assert!(command.await.unwrap().is_err());
+                }
+                if mode == "close" {
+                    let mut clone = second.clone();
+                    second.close();
+                    second.close();
+                    assert!(clone.command("Runtime.evaluate", json!({})).await.is_err());
+                }
                 if mode == "shutdown" {
-                    first.close();
+                    let _ = first.browser.shutdown.send(true);
                 }
                 drop(second);
             }
@@ -1440,7 +1509,7 @@ mod tests {
                     first.command("Runtime.evaluate", json!({})).await.unwrap()["alive"],
                     true
                 );
-                first.close();
+                drop(first);
             }
             tokio::time::timeout(BUDGET, peer).await.unwrap().unwrap();
         }
@@ -1496,7 +1565,7 @@ mod tests {
                     .await
                     .unwrap();
                 if mode == "close" {
-                    clone.close();
+                    let _ = clone.browser.shutdown.send(true);
                     assert!(clone.command("Runtime.evaluate", json!({})).await.is_err());
                 }
                 drop(clone);
@@ -1566,7 +1635,7 @@ mod tests {
                 let clone = client.clone();
                 assert!(std::sync::Arc::ptr_eq(page, clone.page.as_ref().unwrap()));
             }
-            client.close();
+            let _ = client.browser.shutdown.send(true);
             peer.await.unwrap();
         }
     }

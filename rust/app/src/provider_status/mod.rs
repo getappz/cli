@@ -505,7 +505,7 @@ pub(crate) fn overlay(dir: &Path, providers: &mut [Value]) {
                 };
                 apply(entry, fields);
             }
-            (Some("cursor"), Probed::Cursor(status)) => {
+            (Some("cursor"), Probed::Cursor(status)) if provider["installed"] == true => {
                 let models = status.models(&crate::provider_jobs::custom_models(dir, id));
                 let Some(entry) = provider.as_object_mut() else {
                     continue;
@@ -744,6 +744,32 @@ mod tests {
             assert_eq!(entries[0]["installed"], installed, "{}", entries[0]);
             assert_eq!(entries[0]["status"], status);
         }
+    }
+
+    #[test]
+    fn cached_cursor_status_does_not_hide_a_missing_worker() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        let id = "cursor-fixture";
+        let key = (dir.to_owned(), id.to_owned());
+        let status = cursor::probe(dir, id, &[]);
+        STATUSES
+            .lock()
+            .unwrap()
+            .insert(key.clone(), (Probed::Cursor(status), "cached".into()));
+        let mut entries = [
+            json!({"driver":"cursor","instanceId":id,"enabled":true,"installed":false,
+                "status":"error","message":"Worker missing","checkedAt":"current"}),
+            json!({"driver":"cursor","instanceId":id,"enabled":true,"installed":true,
+                "status":"warning","checkedAt":"current"}),
+        ];
+        overlay(dir, &mut entries);
+        STATUSES.lock().unwrap().remove(&key);
+        assert_eq!(entries[0]["installed"], false);
+        assert_eq!(entries[0]["message"], "Worker missing");
+        assert_eq!(entries[0]["checkedAt"], "current");
+        assert_eq!(entries[1]["auth"]["status"], "unauthenticated");
+        assert_eq!(entries[1]["checkedAt"], "cached");
     }
 
     #[test]

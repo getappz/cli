@@ -5,6 +5,7 @@ use tauri::{
 
 mod activation;
 mod bridge;
+mod cursor_worker;
 mod diagnostics;
 #[cfg(windows)]
 mod native_preview;

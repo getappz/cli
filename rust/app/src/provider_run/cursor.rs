@@ -153,7 +153,10 @@ fn worker_command() -> Result<Command, String> {
         path.extension().and_then(|ext| ext.to_str()),
         Some("ts" | "mjs" | "cjs" | "js")
     ) {
-        let mut command = Command::new(super::binary(Path::new("node"))?);
+        let mut command = Command::new(
+            super::binary(Path::new("node"))
+                .map_err(|error| format!("Grok Build SDK worker requires Node: {error}"))?,
+        );
         command.arg(&path);
         command
     } else {
@@ -179,7 +182,11 @@ pub(super) fn worker_servers(turn: &Turn) -> Result<serde_json::Map<String, Valu
 }
 
 pub(crate) fn worker_available() -> bool {
-    worker_command().is_ok()
+    worker_unavailability().is_none()
+}
+
+pub(crate) fn worker_unavailability() -> Option<String> {
+    worker_command().err()
 }
 
 fn runtime_policy(mode: &str) -> Result<(bool, bool), String> {

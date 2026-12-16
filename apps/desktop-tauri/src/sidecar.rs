@@ -217,6 +217,17 @@ fn server_entry(app: &AppHandle) -> PathBuf {
     checkout_entry
 }
 
+fn configure_cursor_worker(app: &AppHandle, command: &mut Command) {
+    let resources = app.path().resource_dir().ok();
+    let development_entry = cfg!(debug_assertions).then(|| server_entry(app));
+    crate::cursor_worker::configure(
+        command,
+        resources.as_deref(),
+        development_entry.as_deref(),
+        env::var_os(crate::cursor_worker::WORKER_ENV).is_some(),
+    );
+}
+
 fn wait_for_ready(port: u16, child: &mut Child) -> bool {
     let deadline = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -482,6 +493,7 @@ fn start_native(
     let command = || {
         let mut command = Command::new(executable);
         command.env("T3CODE_HOME", home);
+        configure_cursor_worker(app, &mut command);
         command.env_remove("VITE_DEV_SERVER_URL");
         command.creation_flags(0x08000000);
         command.stdin(Stdio::null());
@@ -646,6 +658,7 @@ fn start_rust(app: &AppHandle, home: &PathBuf, executable: PathBuf) -> Option<Se
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../web/dist"));
         let mut command = Command::new(&executable);
+        configure_cursor_worker(app, &mut command);
         command
             .args([
                 "serve",

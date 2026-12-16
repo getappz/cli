@@ -2,6 +2,7 @@
   "bundle": {
     "resources": {
       "../server/dist/": null,
+      "../server/dist-exe/cursor-sdk-worker/": "cursor-sdk-worker/",
       "../../rust/app/target/release/appz-code.exe": "standalone-rust/appz-code.exe",
       "../web/dist/": "standalone-rust/client/"
     }

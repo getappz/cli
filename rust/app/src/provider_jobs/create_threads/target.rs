@@ -27,7 +27,14 @@ fn constraints(provider: &Value) -> Vec<String> {
     }
     let mut found = Vec::new();
     if provider["installed"] != true {
-        found.push("Provider executable is not installed.".into());
+        found.push(
+            if provider["driver"] == "cursor" {
+                "Grok Build SDK worker is unavailable; the agent CLI alone is insufficient."
+            } else {
+                "Provider executable is not installed."
+            }
+            .into(),
+        );
     }
     let status = text(&provider["status"]);
     if status == "error" || status == "disabled" {
@@ -488,6 +495,15 @@ pub(super) fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_constraint_names_the_sdk_instead_of_the_terminal_cli() {
+        let provider = json!({"driver":"cursor","enabled":true,"installed":false});
+        assert_eq!(
+            constraints(&provider),
+            ["Grok Build SDK worker is unavailable; the agent CLI alone is insufficient."]
+        );
+    }
 
     fn provider(instance: &str, driver: &str, models: Value) -> Value {
         json!({"instanceId":instance,"driver":driver,"enabled":true,"installed":true,

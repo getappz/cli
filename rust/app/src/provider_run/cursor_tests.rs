@@ -2,6 +2,21 @@ use super::*;
 use crate::provider_run::Provider;
 
 #[test]
+#[ignore = "requires a built SDK worker via T3CODE_CURSOR_SDK_WORKER; no auth or inference"]
+fn real_sdk_worker_closes_without_a_session() {
+    let mut worker = Connection::start(&mut worker_command().unwrap()).unwrap();
+    worker.write(&json!({"id":1,"type":"close"})).unwrap();
+    let frame = worker
+        .receive(Instant::now() + Duration::from_secs(30), &|| true)
+        .unwrap();
+    assert_eq!(
+        frame,
+        json!({"type":"response","id":1,"ok":true,"result":null})
+    );
+    println!("SDK_FRAME={frame}");
+}
+
+#[test]
 fn a_plan_turn_runs_the_agent_in_plan_mode_and_reports_its_plan() {
     signin::tests::fake_worker();
     let dir = tempfile::tempdir().unwrap();

@@ -478,11 +478,12 @@ fn entries(dir: &Path, settings: &Value, claude: &[Value], checked_at: &str) -> 
             Provider::Kiro => KiroStatus::pending(enabled).fields(enabled, checked_at),
             Provider::Fx => FxStatus::pending(enabled).fields(enabled, checked_at),
             Provider::Cursor => {
-                let installed = provider_run::cursor::worker_available();
+                let unavailable = provider_run::cursor::worker_unavailability();
+                let installed = unavailable.is_none();
                 json!({"installed":installed,"version":null,"auth":{"status":"unknown"},
                     // `provider_status` replaces this once the catalog answers.
                     "status":if !enabled {"disabled"} else if installed {"warning"} else {"error"},
-                    "message":if !enabled {None} else if installed {Some("Checking Cursor SDK availability...")} else {Some("Grok Build SDK worker is unavailable. Use the CLI archive or check T3CODE_CURSOR_SDK_WORKER.")},
+                    "message":if !enabled {None} else if installed {Some("Checking Cursor SDK availability...".to_owned())} else {unavailable},
                     "checkedAt":checked_at})
             }
             Provider::LocalAcp | Provider::OpenCode | Provider::Pi | Provider::Muse => {

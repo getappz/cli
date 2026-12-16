@@ -82,6 +82,19 @@ pub(crate) struct IsolatedContext {
 }
 
 impl IsolatedContext {
+    pub(crate) async fn close(&self) -> Result<()> {
+        let mut completion = self.lease.completion.clone();
+        self.lease.release();
+        completion
+            .wait_for(|result| result.is_some())
+            .await
+            .map_err(|_| "The Obscura connection closed.")?
+            .as_ref()
+            .unwrap()
+            .clone()
+            .map_err(Into::into)
+    }
+
     pub(crate) async fn new_page(&self) -> Result<Client> {
         let mut page = self.browser.browser_client();
         page.attach_page(self.lease.clone(), true).await?;
@@ -91,13 +104,7 @@ impl IsolatedContext {
     pub(crate) async fn into_page(mut self) -> Result<Client> {
         let result = self.browser.attach_isolated_page(self.lease.clone()).await;
         if result.is_err() {
-            let _ = self
-                .browser
-                .command(
-                    "Target.disposeBrowserContext",
-                    json!({"browserContextId":self.lease.id}),
-                )
-                .await;
+            let _ = self.close().await;
         }
         result?;
         Ok(self.browser)
@@ -105,13 +112,35 @@ impl IsolatedContext {
 }
 
 struct ContextOwner {
-    releases: mpsc::UnboundedSender<String>,
+    releases: mpsc::UnboundedSender<ContextRelease>,
+    release: std::sync::Mutex<Option<watch::Sender<Option<std::result::Result<(), String>>>>>,
+    completion: watch::Receiver<Option<std::result::Result<(), String>>>,
     id: String,
+}
+
+struct ContextRelease {
+    id: String,
+    completion: watch::Sender<Option<std::result::Result<(), String>>>,
+}
+
+impl ContextOwner {
+    fn release(&self) {
+        if let Some(completion) = self.release.lock().unwrap().take() {
+            let _ = self.releases.send(ContextRelease {
+                id: self.id.clone(),
+                completion,
+            });
+        }
+    }
+
+    fn closed(&self) -> bool {
+        self.release.lock().unwrap().is_none()
+    }
 }
 
 impl Drop for ContextOwner {
     fn drop(&mut self) {
-        let _ = self.releases.send(self.id.clone());
+        self.release();
     }
 }
 
@@ -174,13 +203,16 @@ impl Client {
         let state = dialog.clone();
         let (shutdown, mut closing) = watch::channel(false);
         let (target_releases, mut targets_released) = mpsc::unbounded_channel::<String>();
-        let (lease_releases, mut released) = mpsc::unbounded_channel::<String>();
+        let (lease_releases, mut released) = mpsc::unbounded_channel::<ContextRelease>();
         tokio::spawn(async move {
             let _child = child;
             let mut sequence = 0u64;
             let mut sessions = HashMap::from([(None, state)]);
             let mut contexts = std::collections::HashSet::<String>::new();
+            let mut context_leases = HashMap::<String, std::sync::Weak<ContextOwner>>::new();
             let mut disposals = HashMap::new();
+            let mut completions =
+                HashMap::<u64, watch::Sender<Option<std::result::Result<(), String>>>>::new();
             let mut targets = HashMap::<String, String>::new();
             let mut target_leases = HashMap::<String, std::sync::Weak<TargetOwner>>::new();
             let mut session_targets = HashMap::<String, String>::new();
@@ -198,7 +230,13 @@ impl Client {
                         }
                     } => {
                         let now = tokio::time::Instant::now();
-                        disposals.retain(|_, deadline| *deadline > now);
+                        disposals.retain(|id, deadline| {
+                            if *deadline > now { return true; }
+                            if let Some(completion) = completions.remove(id) {
+                                completion.send_replace(Some(Err("The Obscura context close timed out.".into())));
+                            }
+                            false
+                        });
                     }
                     Some(target) = targets_released.recv() => {
                         target_leases.remove(&target);
@@ -215,7 +253,17 @@ impl Client {
                         let close = json!({"id":sequence,"method":"Target.closeTarget","params":{"targetId":target}});
                         if socket.send(Frame::Text(close.to_string().into())).await.is_err() { break; }
                     }
-                    Some(context) = released.recv() => {
+                    Some(release) = released.recv() => {
+                        let context = release.id;
+                        context_leases.remove(&context);
+                        for (target, owner) in &targets {
+                            if owner == &context {
+                                if let Some(lease) = target_leases.remove(target).and_then(|lease| lease.upgrade()) {
+                                    lease.closed.store(true, std::sync::atomic::Ordering::Release);
+                                    lease.context.lock().unwrap().take();
+                                }
+                            }
+                        }
                         targets.retain(|_, owner| owner != &context);
                         session_contexts.retain(|session, owner| {
                             if owner != &context { return true; }
@@ -228,6 +276,7 @@ impl Client {
                         if contexts.remove(&context) {
                             sequence += 1;
                             disposals.insert(sequence, tokio::time::Instant::now() + BUDGET);
+                            completions.insert(sequence, release.completion);
                             let dispose = json!({"id":sequence,"method":"Target.disposeBrowserContext",
                                 "params":{"browserContextId":context}});
                             if socket.send(Frame::Text(dispose.to_string().into())).await.is_err() { break; }
@@ -237,6 +286,10 @@ impl Client {
                         let Some(request) = request else { break };
                         if request.closed.as_ref().is_some_and(|closed| closed.load(std::sync::atomic::Ordering::Acquire)) {
                             let _ = request.reply.send(Err("The Obscura page closed.".into()));
+                            continue;
+                        }
+                        if request.target_context.as_ref().is_some_and(|context| context.closed()) {
+                            let _ = request.reply.send(Err("The Obscura context closed.".into()));
                             continue;
                         }
                         pending.retain(|_, request| !request.reply.is_closed() || request.target_context.is_some() || matches!(request.method.as_str(), "Target.createBrowserContext" | "Target.disposeBrowserContext"));
@@ -283,9 +336,16 @@ impl Client {
                         let Frame::Text(text) = frame else { continue };
                         let Ok(wire) = serde_json::from_str::<Value>(&text) else { continue };
                         if let Some(id) = wire["id"].as_u64() {
+                            if completions.contains_key(&id) && wire.get("sessionId").is_some() { continue; }
                             if pending.get(&id).is_some_and(|request| wire.get("sessionId").is_some()
                                 && wire["sessionId"].as_str() != request.session.as_deref()) { continue; }
                             disposals.remove(&id);
+                            if let Some(completion) = completions.remove(&id) {
+                                completion.send_replace(Some(match wire["error"]["message"].as_str() {
+                                    Some(message) => Err(message.to_owned()),
+                                    None => Ok(()),
+                                }));
+                            }
                             if let Some(request) = pending.remove(&id) {
                                 let result = match wire["error"]["message"].as_str() {
                                     Some(message) => Err(message.to_owned().into()),
@@ -304,7 +364,9 @@ impl Client {
                                             if let Some(id) = wire["result"]["browserContextId"].as_str().filter(|id| !id.is_empty()) {
                                                 contexts.insert(id.to_owned());
                                                 if let Ok(response) = &mut result {
-                                                    response.context = Some(std::sync::Arc::new(ContextOwner { releases: lease_releases.clone(), id: id.to_owned() }));
+                                                    let (completion, result) = watch::channel(None);
+                                                    response.context = Some(std::sync::Arc::new(ContextOwner { releases: lease_releases.clone(), release: std::sync::Mutex::new(Some(completion)), completion: result, id: id.to_owned() }));
+                                                    context_leases.insert(id.to_owned(), std::sync::Arc::downgrade(response.context.as_ref().unwrap()));
                                                 }
                                             }
                                         }
@@ -318,7 +380,7 @@ impl Client {
                                                 targets.insert(target.to_owned(), context.to_owned());
                                             }
                                         }
-                                        "Target.attachToTarget" if !request.reply.is_closed() => {
+                                        "Target.attachToTarget" if !request.reply.is_closed() && request.params["targetId"].as_str().is_some_and(|target| targets.contains_key(target)) => {
                                             if let Some(session) = wire["result"]["sessionId"].as_str() {
                                                 sessions.insert(Some(session.to_owned()), request.dialog.clone());
                                                 if let Some(target) = request.params["targetId"].as_str() { session_targets.insert(session.to_owned(), target.to_owned()); }
@@ -342,7 +404,9 @@ impl Client {
                                 continue;
                             }
                             if let Some(context) = wire["params"]["sessionId"].as_str().and_then(|session| session_contexts.get(session).cloned()) {
-                                let _ = lease_releases.send(context);
+                                if let Some(lease) = context_leases.get(&context).and_then(std::sync::Weak::upgrade) {
+                                    lease.release();
+                                }
                             }
                             continue;
                         }
@@ -429,11 +493,18 @@ impl Client {
                 .map(|(id, _)| *id)
                 .collect();
             drop(pending);
+            let mut queued_completions = HashMap::new();
+            while let Ok(release) = released.try_recv() {
+                queued_completions.insert(release.id, release.completion);
+            }
             // Keep the process guard alive through cleanup replies, under one shutdown budget.
             let _ = tokio::time::timeout_at(tokio::time::Instant::now() + BUDGET, async {
                 loop {
                     for context in contexts.drain() {
                         sequence += 1;
+                        if let Some(completion) = queued_completions.remove(&context) {
+                            completions.insert(sequence, completion);
+                        }
                         disposals.insert(sequence, tokio::time::Instant::now() + BUDGET);
                         let dispose = json!({"id":sequence,"method":"Target.disposeBrowserContext",
                             "params":{"browserContextId":context}});
@@ -463,7 +534,16 @@ impl Client {
                     let Some(id) = wire["id"].as_u64() else {
                         continue;
                     };
+                    if wire.get("sessionId").is_some() {
+                        continue;
+                    }
                     disposals.remove(&id);
+                    if let Some(completion) = completions.remove(&id) {
+                        completion.send_replace(Some(match wire["error"]["message"].as_str() {
+                            Some(message) => Err(message.to_owned()),
+                            None => Ok(()),
+                        }));
+                    }
                     if creating.contains(&id) {
                         creating.retain(|pending_id| *pending_id != id);
                         if wire.get("error").is_none() {
@@ -478,6 +558,11 @@ impl Client {
                 }
             })
             .await;
+            for (_, completion) in completions {
+                completion.send_replace(Some(Err(
+                    "The Obscura connection closed before context close completed.".into(),
+                )));
+            }
         });
         Self {
             browser: std::sync::Arc::new(BrowserOwner { commands, shutdown }),
@@ -590,6 +675,9 @@ impl Client {
         context: std::sync::Arc<ContextOwner>,
         scoped: bool,
     ) -> Result<()> {
+        if context.closed() {
+            return Err("The Obscura context closed.".into());
+        }
         self.dialog = watch::channel((0, Value::Null)).0;
         let target = self
             .request_with_context(
@@ -599,6 +687,9 @@ impl Client {
             )
             .await?;
         let target_lease = target.target;
+        if context.closed() {
+            return Err("The Obscura context closed.".into());
+        }
         let target = target.value["targetId"]
             .as_str()
             .filter(|id| !id.is_empty())
@@ -609,6 +700,9 @@ impl Client {
                 json!({"targetId":target,"flatten":true}),
             )
             .await?;
+        if context.closed() {
+            return Err("The Obscura context closed.".into());
+        }
         self.page = Some(std::sync::Arc::new(PageOwner {
             closed: target_lease
                 .as_ref()
@@ -691,7 +785,7 @@ impl Client {
                 target.close();
             } else if !page.closed.swap(true, std::sync::atomic::Ordering::AcqRel) {
                 if let Some(context) = &page._context {
-                    let _ = context.releases.send(context.id.clone());
+                    context.release();
                 }
             }
         } else {
@@ -809,6 +903,182 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn context_close_waits_for_result_and_survives_canceled_waiter() {
+        for mode in [
+            "success",
+            "error",
+            "timeout",
+            "disconnect",
+            "shutdown",
+            "queued_shutdown",
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+            let (disposed, disposal) = oneshot::channel();
+            let (finish, finished) = oneshot::channel();
+            let peer = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let mut disposed = Some(disposed);
+                let mut finished = Some(finished);
+                let mut count = 0;
+                let mut created = 0;
+                let mut survivor_disposed = false;
+                while let Some(Ok(Frame::Text(text))) = socket.next().await {
+                    let wire: Value = serde_json::from_str(&text).unwrap();
+                    let result = match wire["method"].as_str().unwrap() {
+                        "Target.createBrowserContext" => {
+                            created += 1;
+                            json!({"browserContextId":if created == 1 { "awaited" } else { "survivor" }})
+                        }
+                        "Target.createTarget" => {
+                            json!({"targetId":wire["params"]["browserContextId"]})
+                        }
+                        "Target.attachToTarget" => json!({"sessionId":wire["params"]["targetId"]}),
+                        "Target.closeTarget" => json!({"success":true}),
+                        "Target.disposeBrowserContext" => {
+                            if wire["params"]["browserContextId"] == "survivor" {
+                                assert!(!survivor_disposed);
+                                survivor_disposed = true;
+                                socket
+                                    .send(Frame::Text(
+                                        json!({"id":wire["id"],"result":{}}).to_string().into(),
+                                    ))
+                                    .await
+                                    .unwrap();
+                                continue;
+                            }
+                            count += 1;
+                            assert_eq!(count, 1, "duplicate context disposal");
+                            socket
+                                .send(Frame::Text(
+                                    json!({"id":wire["id"],"sessionId":"wrong","result":{}})
+                                        .to_string()
+                                        .into(),
+                                ))
+                                .await
+                                .unwrap();
+                            disposed.take().unwrap().send(()).unwrap();
+                            finished.take().unwrap().await.unwrap();
+                            if mode == "disconnect" {
+                                break;
+                            }
+                            if mode == "error" {
+                                socket
+                                    .send(Frame::Text(
+                                        json!({"id":wire["id"],"error":{"message":"close failed"}})
+                                            .to_string()
+                                            .into(),
+                                    ))
+                                    .await
+                                    .unwrap();
+                                continue;
+                            }
+                            json!({})
+                        }
+                        "Browser.getVersion" => json!({"alive":true}),
+                        "Runtime.evaluate" => {
+                            assert_eq!(wire["sessionId"], "survivor");
+                            assert!(!survivor_disposed);
+                            json!({"alive":true})
+                        }
+                        method => panic!("unexpected {method}"),
+                    };
+                    socket
+                        .send(Frame::Text(
+                            json!({"id":wire["id"],"result":result}).to_string().into(),
+                        ))
+                        .await
+                        .unwrap();
+                }
+                assert_eq!(count, 1);
+            });
+            let mut browser = Client::test_connection(endpoint).await.unwrap();
+            let context = browser.create_isolated_context().await.unwrap();
+            let closing_page = context.new_page().await.unwrap();
+            let survivor = browser.create_isolated_context().await.unwrap();
+            let mut surviving_page = survivor.new_page().await.unwrap();
+            let mut closing = Box::pin(context.close());
+            let pending = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(std::future::Future::poll(closing.as_mut(), cx).is_pending())
+            })
+            .await;
+            assert!(pending, "context close returned before the disposal reply");
+            if mode == "queued_shutdown" {
+                browser.close();
+            }
+            disposal.await.unwrap();
+            assert!(
+                std::future::poll_fn(|cx| std::task::Poll::Ready(
+                    std::future::Future::poll(closing.as_mut(), cx).is_pending()
+                ))
+                .await
+            );
+            drop(closing);
+            if mode == "timeout" {
+                tokio::time::pause();
+                tokio::time::advance(BUDGET).await;
+                assert!(
+                    context
+                        .close()
+                        .await
+                        .unwrap_err()
+                        .to_string()
+                        .contains("timed out")
+                );
+                tokio::time::resume();
+            }
+            if mode == "shutdown" {
+                browser.close();
+            }
+            finish.send(()).unwrap();
+            for _ in 0..2 {
+                let result = context.close().await;
+                assert_eq!(
+                    result.is_err(),
+                    matches!(mode, "error" | "timeout" | "disconnect")
+                );
+                if mode == "error" {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.to_string(), "close failed");
+                }
+            }
+            assert!(context.new_page().await.is_err());
+            if mode != "queued_shutdown" {
+                assert!(
+                    closing_page
+                        .page
+                        .as_ref()
+                        .unwrap()
+                        .closed
+                        .load(std::sync::atomic::Ordering::Acquire)
+                );
+            }
+            if !matches!(mode, "disconnect" | "shutdown" | "queued_shutdown") {
+                assert_eq!(
+                    surviving_page
+                        .command("Runtime.evaluate", json!({}))
+                        .await
+                        .unwrap()["alive"],
+                    true
+                );
+                assert_eq!(
+                    browser
+                        .command("Browser.getVersion", json!({}))
+                        .await
+                        .unwrap()["alive"],
+                    true
+                );
+            }
+            drop(closing_page);
+            drop(surviving_page);
+            drop(survivor);
+            drop(context);
+            drop(browser);
+            tokio::time::timeout(BUDGET, peer).await.unwrap().unwrap();
+        }
+    }
     use super::*;
 
     #[tokio::test]
@@ -2005,6 +2275,8 @@ mod tests {
             .attach_isolated_page(std::sync::Arc::new(ContextOwner {
                 id: "one".into(),
                 releases: mpsc::unbounded_channel().0,
+                release: std::sync::Mutex::new(Some(watch::channel(None).0)),
+                completion: watch::channel(None).1,
             }))
             .await
             .unwrap();
@@ -2012,6 +2284,8 @@ mod tests {
             .attach_isolated_page(std::sync::Arc::new(ContextOwner {
                 id: "two".into(),
                 releases: mpsc::unbounded_channel().0,
+                release: std::sync::Mutex::new(Some(watch::channel(None).0)),
+                completion: watch::channel(None).1,
             }))
             .await
             .unwrap();

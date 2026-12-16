@@ -493,6 +493,10 @@ impl Client {
                 .map(|(id, _)| *id)
                 .collect();
             drop(pending);
+            // Register live leases before sending disposals so later close callers share the reply.
+            for lease in context_leases.values().filter_map(std::sync::Weak::upgrade) {
+                lease.release();
+            }
             let mut queued_completions = HashMap::new();
             while let Ok(release) = released.try_recv() {
                 queued_completions.insert(release.id, release.completion);
@@ -912,10 +916,16 @@ mod tests {
             "disconnect",
             "shutdown",
             "queued_shutdown",
+            "shutdown_late_success",
+            "shutdown_late_error",
+            "shutdown_late_disconnect",
         ] {
+            let late_close = mode.starts_with("shutdown_late_");
+            let rejected = matches!(mode, "error" | "shutdown_late_error");
+            let disconnected = matches!(mode, "disconnect" | "shutdown_late_disconnect");
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let endpoint = format!("ws://{}", listener.local_addr().unwrap());
-            let (disposed, disposal) = oneshot::channel();
+            let (disposed, mut disposal) = oneshot::channel();
             let (finish, finished) = oneshot::channel();
             let peer = tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
@@ -961,10 +971,10 @@ mod tests {
                                 .unwrap();
                             disposed.take().unwrap().send(()).unwrap();
                             finished.take().unwrap().await.unwrap();
-                            if mode == "disconnect" {
+                            if disconnected {
                                 break;
                             }
-                            if mode == "error" {
+                            if rejected {
                                 socket
                                     .send(Frame::Text(
                                         json!({"id":wire["id"],"error":{"message":"close failed"}})
@@ -999,6 +1009,10 @@ mod tests {
             let closing_page = context.new_page().await.unwrap();
             let survivor = browser.create_isolated_context().await.unwrap();
             let mut surviving_page = survivor.new_page().await.unwrap();
+            if late_close {
+                browser.close();
+                (&mut disposal).await.unwrap();
+            }
             let mut closing = Box::pin(context.close());
             let pending = std::future::poll_fn(|cx| {
                 std::task::Poll::Ready(std::future::Future::poll(closing.as_mut(), cx).is_pending())
@@ -1008,7 +1022,9 @@ mod tests {
             if mode == "queued_shutdown" {
                 browser.close();
             }
-            disposal.await.unwrap();
+            if !late_close {
+                disposal.await.unwrap();
+            }
             assert!(
                 std::future::poll_fn(|cx| std::task::Poll::Ready(
                     std::future::Future::poll(closing.as_mut(), cx).is_pending()
@@ -1037,15 +1053,16 @@ mod tests {
                 let result = context.close().await;
                 assert_eq!(
                     result.is_err(),
-                    matches!(mode, "error" | "timeout" | "disconnect")
+                    rejected || disconnected || mode == "timeout",
+                    "unexpected close result for {mode}: {result:?}",
                 );
-                if mode == "error" {
+                if rejected {
                     let error = result.unwrap_err();
                     assert_eq!(error.to_string(), "close failed");
                 }
             }
             assert!(context.new_page().await.is_err());
-            if mode != "queued_shutdown" {
+            if mode != "queued_shutdown" && !late_close {
                 assert!(
                     closing_page
                         .page
@@ -1055,7 +1072,7 @@ mod tests {
                         .load(std::sync::atomic::Ordering::Acquire)
                 );
             }
-            if !matches!(mode, "disconnect" | "shutdown" | "queued_shutdown") {
+            if !disconnected && !late_close && !matches!(mode, "shutdown" | "queued_shutdown") {
                 assert_eq!(
                     surviving_page
                         .command("Runtime.evaluate", json!({}))
@@ -2189,6 +2206,7 @@ mod tests {
                         .await
                         .unwrap();
                 }
+                let _ = socket.next().await;
             });
             let mut client = Client::test_connection(endpoint).await.unwrap();
             let result = tokio::time::timeout(BUDGET, client.open_isolated_page())

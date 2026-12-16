@@ -973,7 +973,7 @@ fn find(cwd: &Path, lookup: &Lookup) -> Result<Found, String> {
 fn find_with_cancel(
     cwd: &Path,
     lookup: &Lookup,
-    cancelled: &dyn Fn() -> bool,
+    cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Found, String> {
     let remotes = fetch_remotes_with_cancel(cwd, cancelled)?;
     let Some((forge, url)) = selected(&remotes) else {
@@ -1008,7 +1008,7 @@ fn find_with_cancel(
     let found = match &checkout.target {
         Some(target) => find_github(cwd, lookup, &head, target)?,
         None if forge == "gitlab" => {
-            let run = gitlab_cli(cwd, url, &remotes);
+            let run = gitlab_cli(cwd, url, &remotes, cancelled);
             pick(&head, PAGE, |open| {
                 forges::gitlab(&run, &head.branch, open, head.cross)
             })?
@@ -1059,6 +1059,7 @@ fn gitlab_cli<'a>(
     cwd: &'a Path,
     url: &str,
     remotes: &[(String, String)],
+    cancelled: &'a (dyn Fn() -> bool + Sync),
 ) -> impl Fn(Vec<String>) -> Result<String, String> + use<'a> {
     let default = std::env::var("GITLAB_HOST")
         .ok()
@@ -1079,7 +1080,7 @@ fn gitlab_cli<'a>(
         .chain([url])
         .filter_map(split_remote)
         .any(|(host, _, _)| host.split(':').next() != Some(default.as_str()));
-    move |args| crate::serve::issues::gitlab::cli(cwd, &args, elsewhere)
+    move |args| crate::serve::issues::gitlab::cli(cwd, &args, elsewhere, cancelled)
 }
 
 fn azure_cli(cwd: &Path) -> impl Fn(Vec<String>) -> Result<String, String> + use<> {
@@ -1152,6 +1153,12 @@ mod tests {
                 .unwrap()
                 .success()
         );
+        std::fs::copy(
+            &exe,
+            dir.path()
+                .join(format!("glab{}", std::env::consts::EXE_SUFFIX)),
+        )
+        .unwrap();
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--ignored",
@@ -1179,6 +1186,8 @@ mod tests {
             return;
         }
         for (stage, cancel_final) in [
+            ("gitlab-list", false),
+            ("gitlab-list", true),
             ("remote", false),
             ("remote", true),
             ("config", false),

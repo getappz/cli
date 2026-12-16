@@ -109,10 +109,22 @@ fn command(host: &str, cwd: &Path, path: &str, options: &Value, default_host: &s
 /// Runs a CLI with `input` on stdin, bounded in time and output. `Err(true)` means the program
 /// is not there to run.
 pub(in crate::serve) fn spawn(
-    mut command: Command,
+    command: Command,
     input: Option<&str>,
     timeout: Duration,
 ) -> Result<Output, bool> {
+    spawn_with_cancel(command, input, timeout, &|| false)
+}
+
+fn spawn_with_cancel(
+    mut command: Command,
+    input: Option<&str>,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Output, bool> {
+    if cancelled() {
+        return Err(false);
+    }
     // A file, so that a large input cannot deadlock against the output pipes.
     let input = match input {
         None => Stdio::null(),
@@ -142,6 +154,13 @@ pub(in crate::serve) fn spawn(
     let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
     let deadline = Instant::now() + timeout;
     let status = loop {
+        if cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out.join();
+            let _ = err.join();
+            return Err(false);
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
@@ -160,17 +179,26 @@ pub(in crate::serve) fn spawn(
 }
 
 fn execute(command: Command, body: &Value) -> Result<String, Failure> {
+    execute_with_cancel(command, body, &|| false)
+}
+
+fn execute_with_cancel(
+    command: Command,
+    body: &Value,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String, Failure> {
     let body = (!body.is_null()).then(|| body.to_string());
-    let output = spawn(command, body.as_deref(), TIMEOUT).map_err(|missing| {
-        if missing {
-            failure(
-                "missing-tool",
-                "GitLab CLI (`glab`) is required but not available on PATH.",
-            )
-        } else {
-            refused("GitLab CLI command failed.")
-        }
-    })?;
+    let output =
+        spawn_with_cancel(command, body.as_deref(), TIMEOUT, cancelled).map_err(|missing| {
+            if missing {
+                failure(
+                    "missing-tool",
+                    "GitLab CLI (`glab`) is required but not available on PATH.",
+                )
+            } else {
+                refused("GitLab CLI command failed.")
+            }
+        })?;
     if !output.status.success() {
         return Err(classify(&String::from_utf8_lossy(&output.stderr)));
     }
@@ -179,7 +207,12 @@ fn execute(command: Command, body: &Value) -> Result<String, Failure> {
 
 /// One `glab` subcommand in a checkout, answered with its stdout. `without_tokens` blanks the
 /// environment's tokens.
-pub(crate) fn cli(cwd: &Path, args: &[String], without_tokens: bool) -> Result<String, String> {
+pub(crate) fn cli(
+    cwd: &Path,
+    args: &[String],
+    without_tokens: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String, String> {
     let mut command = Command::new("glab");
     command.args(args).current_dir(cwd);
     if without_tokens {
@@ -187,7 +220,13 @@ pub(crate) fn cli(cwd: &Path, args: &[String], without_tokens: bool) -> Result<S
             command.env(name, "");
         }
     }
-    execute(command, &Value::Null).map_err(|failure| failure.detail)
+    let result =
+        execute_with_cancel(command, &Value::Null, cancelled).map_err(|failure| failure.detail);
+    if cancelled() {
+        Err("git command canceled".into())
+    } else {
+        result
+    }
 }
 
 pub(crate) fn api(

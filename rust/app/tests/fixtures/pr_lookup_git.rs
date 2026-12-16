@@ -3,11 +3,42 @@ use std::io::{Read, Write};
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let stage = std::fs::read_to_string("blocked-stage").unwrap();
+    if stage.starts_with("unpublished-") {
+        if args == ["config", "--get", "branch.child.remote"] {
+            let marker = std::path::Path::new("head-read");
+            if stage != "unpublished-remote" || !marker.exists() {
+                std::fs::write(marker, b"").unwrap();
+                println!("origin");
+                return;
+            }
+        } else if args == ["config", "--get", "branch.child.merge"] {
+            if stage != "unpublished-merge" {
+                std::process::exit(1);
+            }
+        } else if args == ["for-each-ref", "--count=1", "refs/remotes"] {
+            if stage != "unpublished-refs" {
+                println!("refs/remotes/origin/other");
+                return;
+            }
+        } else if args == ["remote", "get-url", "origin"] {
+            println!("https://github.com/fixture/repository.git");
+            return;
+        } else if args != ["remote", "-v"]
+            && args != ["config", "--get-regexp", r"^remote\..*\.gh-resolved$"]
+        {
+            std::process::exit(1);
+        }
+    }
     if args == ["remote", "-v"] {
         let marker = std::path::Path::new("remote-read");
         if stage != "remote" || !marker.exists() {
             std::fs::write(marker, b"").unwrap();
             println!("origin https://github.com/fixture/repository.git (fetch)");
+            return;
+        }
+    } else if stage.starts_with("unpublished-") {
+        if args == ["config", "--get-regexp", r"^remote\..*\.gh-resolved$"] {
+            println!("remote.origin.gh-resolved base");
             return;
         }
     } else if args == ["config", "--get-regexp", r"^remote\..*\.gh-resolved$"] {
@@ -78,7 +109,9 @@ fn main() {
     assert_eq!(&release, b"p");
     socket.write_all(b"alive").unwrap();
     socket.read_exact(&mut release).unwrap();
-    if stage == "head-url" {
+    if stage == "unpublished-refs" {
+        println!("refs/remotes/origin/other");
+    } else if stage == "head-url" {
         println!("https://github.com/fixture/repository.git");
     } else if stage == "config" {
         println!("remote.origin.gh-resolved invalid");

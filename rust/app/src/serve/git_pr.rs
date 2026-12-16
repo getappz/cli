@@ -446,10 +446,6 @@ struct Checkout<'a> {
 }
 
 impl Checkout<'_> {
-    fn config(&self, key: &str) -> Option<String> {
-        output(self.cwd, &["config", "--get", key])
-    }
-
     fn config_with_cancel(
         &self,
         key: &str,
@@ -666,18 +662,20 @@ impl Checkout<'_> {
         head: &Head,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<bool, String> {
-        let remote = self.config(&format!("branch.{local}.remote"));
+        let remote = self.config_with_cancel(&format!("branch.{local}.remote"), cancelled)?;
         if remote.is_some_and(|remote| remote != ".")
-            && self.config(&format!("branch.{local}.merge")).is_some()
+            && self
+                .config_with_cancel(&format!("branch.{local}.merge"), cancelled)?
+                .is_some()
         {
             return Ok(false);
         }
-        Ok(
-            output(self.cwd, &["for-each-ref", "--count=1", "refs/remotes"]).is_some()
-                && self
-                    .tracking_remote(&head.branch, None, cancelled)?
-                    .is_none(),
-        )
+        Ok(self
+            .output_with_cancel(&["for-each-ref", "--count=1", "refs/remotes"], cancelled)?
+            .is_some()
+            && self
+                .tracking_remote(&head.branch, None, cancelled)?
+                .is_none())
     }
 }
 
@@ -1184,6 +1182,12 @@ mod tests {
             ("head-url", true),
             ("tracking", false),
             ("tracking", true),
+            ("unpublished-remote", false),
+            ("unpublished-remote", true),
+            ("unpublished-merge", false),
+            ("unpublished-merge", true),
+            ("unpublished-refs", false),
+            ("unpublished-refs", true),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let folder = std::fs::canonicalize(dir.path()).unwrap();
@@ -1208,14 +1212,14 @@ mod tests {
                     &folder,
                     &Lookup {
                         branch: "child".into(),
-                        upstream: Some(
+                        upstream: (!stage.starts_with("unpublished-")).then(|| {
                             if matches!(stage, "base" | "legacy-base" | "head-url" | "tracking") {
                                 "origin/other"
                             } else {
                                 "origin/child"
                             }
-                            .into(),
-                        ),
+                            .into()
+                        }),
                         default: None,
                     },
                     &|| !owns_load(&worker_key, &owner),

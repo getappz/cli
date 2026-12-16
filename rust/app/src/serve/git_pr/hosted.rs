@@ -11,7 +11,6 @@ use limits::{Refused, Session, Throttle};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
 use std::{
-    io::Read,
     path::{Path, PathBuf},
     sync::OnceLock,
     time::Duration,
@@ -312,35 +311,122 @@ fn json_of(text: &str) -> Result<Value, String> {
 }
 
 /// A GET with `authorization`, following redirects only within the API it was sent to.
-fn fetch(base: &str, authorization: &str, path: &str) -> Result<Value, Refused> {
+fn fetch(
+    base: &str,
+    authorization: &str,
+    path: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Value, Refused> {
     let unsent = |detail: &str| Refused {
         detail: detail.to_owned(),
         ..Refused::default()
     };
-    let url = Url::parse(base).map_err(|_| unsent("Invalid API address."))?;
-    let origin = url.origin().ascii_serialization();
-    let prefix = url.path().trim_end_matches('/');
-    let response = gitcafe::exchange(&origin, prefix, authorization, "GET", path, None)
-        .ok_or_else(|| unsent("Could not reach the forge."))?;
-    let status = response.status();
-    if !(200..300).contains(&status) {
-        return Err(Refused {
-            status,
-            retry_after: response.header("retry-after").map(str::to_owned),
-            detail: format!("The forge answered HTTP {status}."),
-        });
-    }
-    let mut text = String::new();
-    response
-        .into_reader()
-        .take(BODY_LIMIT)
-        .read_to_string(&mut text)
-        .map_err(|_| unsent("Could not read the forge's reply."))?;
-    json_of(&text).map_err(|detail| Refused {
-        status,
-        retry_after: None,
-        detail,
-    })
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| unsent(&e.to_string()))?;
+    let result = runtime.block_on(async {
+        let client = reqwest::Client::builder()
+            .tls_backend_preconfigured(
+                rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+                    rustls::crypto::ring::default_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .map_err(|e| e.to_string())?
+                .with_root_certificates(rustls::RootCertStore::from_iter(
+                    webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+                ))
+                .with_no_client_auth(),
+            )
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| e.to_string())?;
+        let read = async {
+            let base = Url::parse(base).map_err(|_| "Invalid API address.".to_owned())?;
+            let prefix = base.path().trim_end_matches('/');
+            let below = format!("{prefix}/");
+            let mut url = Url::parse(&format!(
+                "{}{prefix}{path}",
+                base.origin().ascii_serialization()
+            ))
+            .map_err(|_| "Invalid API address.".to_owned())?;
+            for hop in 0..=3 {
+                let mut response = client
+                    .get(url.clone())
+                    .header("Authorization", authorization)
+                    .header("Accept", "application/json")
+                    .header("User-Agent", "t3code")
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let status = response.status().as_u16();
+                if hop < 3 && matches!(status, 301..=303 | 307 | 308) {
+                    let next = response
+                        .headers()
+                        .get("location")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| url.join(v).ok())
+                        .filter(|next| {
+                            next.origin() == url.origin()
+                                && next.username().is_empty()
+                                && next.password().is_none()
+                                && next.path().starts_with(&below)
+                        });
+                    if let Some(next) = next {
+                        url = next;
+                        continue;
+                    }
+                }
+                let retry_after = response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                if !(200..300).contains(&status) {
+                    return Ok(Err(Refused {
+                        status,
+                        retry_after,
+                        detail: format!("The forge answered HTTP {status}."),
+                    }));
+                }
+                if response
+                    .content_length()
+                    .is_some_and(|size| size > BODY_LIMIT)
+                {
+                    return Err("The forge's reply exceeded 8 MiB.".into());
+                }
+                let mut bytes = Vec::new();
+                while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+                    if chunk.len() > BODY_LIMIT as usize - bytes.len() {
+                        return Err("The forge's reply exceeded 8 MiB.".into());
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                let text = String::from_utf8(bytes)
+                    .map_err(|_| "Could not read the forge's reply.".to_owned())?;
+                return Ok(json_of(&text).map_err(|detail| Refused {
+                    status,
+                    retry_after: None,
+                    detail,
+                }));
+            }
+            unreachable!()
+        };
+        tokio::pin!(read);
+        loop {
+            if cancelled() {
+                return Err("git command canceled".to_owned());
+            }
+            tokio::select! {
+                result = &mut read => return result,
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+        }
+    });
+    // shortcut: OS DNS work can outlive cancellation; use async DNS if resolver teardown must be awaited.
+    runtime.shutdown_timeout(Duration::from_millis(100));
+    result.map_err(|e| unsent(&e))?
 }
 
 /// The `origin` CLI's session token.
@@ -402,7 +488,8 @@ pub(super) fn list(
                 .unwrap_or_else(|_| "https://api.bitbucket.org/2.0".into());
             let header = crate::serve::desktop_providers::bitbucket_authorization(&settings);
             let header = header.as_deref().unwrap_or("");
-            let get = |path: &str| BITBUCKET.run(|| fetch(&base, header, path));
+            let get =
+                |path: &str| BITBUCKET.run(cancelled, || fetch(&base, header, path, cancelled));
             bitbucket(&get, repository, branch, open)
         }
         "forgejo" => {
@@ -433,7 +520,12 @@ pub(super) fn list(
         _ => {
             let get = |path: &str| {
                 ORIGIN.get(&|| origin_token(cwd, cancelled), cancelled, |token| {
-                    fetch("https://api.cursor.com", &format!("Bearer {token}"), path)
+                    fetch(
+                        "https://api.cursor.com",
+                        &format!("Bearer {token}"),
+                        path,
+                        cancelled,
+                    )
                 })
             };
             origin_pulls(&get, repository, branch, open)
@@ -445,6 +537,68 @@ pub(super) fn list(
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn http_preserves_auth_redirect_boundary_retry_and_body_limit() {
+        use std::io::{Read, Write};
+        for outside in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}/api", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                for hop in 0..if outside { 1 } else { 2 } {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        let mut byte = [0];
+                        socket.read_exact(&mut byte).unwrap();
+                        request.push(byte[0]);
+                    }
+                    let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
+                    assert!(request.contains("authorization: bearer fixture\r\n"));
+                    if hop == 0 {
+                        write!(socket, "HTTP/1.1 307 Temporary Redirect\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", if outside { "/other" } else { "/api/next" }).unwrap();
+                    } else {
+                        socket.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 37\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    }
+                }
+            });
+            let error = fetch(&base, "Bearer fixture", "/read", &|| false).unwrap_err();
+            server.join().unwrap();
+            assert_eq!(error.status, if outside { 307 } else { 429 });
+            assert_eq!(
+                error.retry_after.as_deref(),
+                if outside { None } else { Some("37") }
+            );
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                socket.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                BODY_LIMIT + 1
+            )
+            .unwrap();
+        });
+        assert_eq!(
+            fetch(&base, "", "/read", &|| false).unwrap_err().detail,
+            "The forge's reply exceeded 8 MiB."
+        );
+        server.join().unwrap();
+    }
 
     fn fake<'a>(
         asked: &'a RefCell<Vec<String>>,

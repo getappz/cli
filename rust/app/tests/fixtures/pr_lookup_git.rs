@@ -11,6 +11,21 @@ fn main() {
     };
     let args: Vec<_> = std::env::args().skip(1).collect();
     let stage = std::fs::read_to_string(folder.join("blocked-stage")).unwrap();
+    if stage == "bitbucket-http" {
+        if args == ["remote", "-v"] {
+            println!("origin https://bitbucket.org/fixture/repository.git (fetch)");
+            return;
+        }
+        if args == ["remote", "get-url", "origin"] {
+            println!("https://bitbucket.org/fixture/repository.git");
+            return;
+        }
+        if args == ["config", "--get", "branch.child.remote"] {
+            println!("origin");
+            return;
+        }
+        std::process::exit(1);
+    }
     if matches!(stage.as_str(), "github-token" | "origin-token") {
         let remote = if stage == "origin-token" {
             "https://origin.cursor.com/fixture/repository.git"

@@ -63,12 +63,23 @@ impl Throttle {
 
     pub(super) fn run(
         &self,
+        cancelled: &dyn Fn() -> bool,
         send: impl FnOnce() -> Result<Value, Refused>,
     ) -> Result<Value, String> {
-        let mut pause = self
-            .freed
-            .wait_while(self.pause(), |pause| pause.running >= SLOTS)
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut pause = self.pause();
+        while pause.running >= SLOTS {
+            if cancelled() {
+                return Err("git command canceled".into());
+            }
+            pause = self
+                .freed
+                .wait_timeout(pause, Duration::from_millis(10))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        if cancelled() {
+            return Err("git command canceled".into());
+        }
         if pause.until.is_some_and(|until| until > Instant::now()) {
             return Err("Bitbucket requests are paused until the rate limit resets.".into());
         }
@@ -194,14 +205,41 @@ mod tests {
     }
 
     #[test]
+    fn a_waiting_slot_can_cancel_without_changing_throttle_state() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let throttle = Throttle::new();
+        throttle.pause().running = SLOTS;
+        let canceled = AtomicBool::new(false);
+        let (started, waiting) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                throttle.run(
+                    &|| {
+                        started.send(()).unwrap();
+                        canceled.load(Ordering::Acquire)
+                    },
+                    || panic!("canceled reader acquired a slot"),
+                )
+            });
+            waiting.recv().unwrap();
+            canceled.store(true, Ordering::Release);
+            assert_eq!(worker.join().unwrap(), Err("git command canceled".into()));
+        });
+        let pause = throttle.pause();
+        assert_eq!(pause.running, SLOTS);
+        assert_eq!(pause.attempt, 0);
+        assert!(pause.until.is_none());
+    }
+
+    #[test]
     fn a_429_pauses_every_later_request() {
         let throttle = Throttle::new();
         assert_eq!(
-            throttle.run(|| refused(429, Some("60"))),
+            throttle.run(&|| false, || refused(429, Some("60"))),
             Err("HTTP 429".into())
         );
         let sent = Cell::new(false);
-        let answer = throttle.run(|| {
+        let answer = throttle.run(&|| false, || {
             sent.set(true);
             Ok(json!(1))
         });
@@ -219,7 +257,7 @@ mod tests {
             for _ in 0..5 {
                 let (started, released, throttle) = (started.clone(), &released, &throttle);
                 scope.spawn(move || {
-                    throttle.run(|| {
+                    throttle.run(&|| false, || {
                         started.send(()).unwrap();
                         released.lock().unwrap().recv().unwrap();
                         Ok(json!(1))

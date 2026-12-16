@@ -1237,6 +1237,7 @@ mod tests {
         if std::env::var_os("T3_A2_LOOKUP_FIXTURE").is_none() {
             return;
         }
+        hosted_http_lookup_fixture();
         for (stage, cancel_final) in [
             ("origin-token", true),
             ("origin-token", false),
@@ -1459,6 +1460,126 @@ mod tests {
                             b"}"
                         } else {
                             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                        })
+                        .unwrap();
+                    let answer = done_rx.recv_timeout(Duration::from_secs(5));
+                    drop(survivor);
+                    answer
+                };
+                worker.join().unwrap();
+                let mut byte = [0];
+                let eof = socket.read(&mut byte);
+                assert!(
+                    matches!(eof, Ok(0))
+                        || eof.is_err_and(|e| matches!(
+                            e.kind(),
+                            std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                        ))
+                );
+                let entry = CACHE.lock().unwrap().entries.remove(&key).unwrap();
+                assert_eq!(answer.unwrap(), cancel_final);
+                assert_eq!(entry.failures, 0);
+                assert!(entry.loading.is_none());
+                if cancel_final {
+                    assert!(entry.expires <= Instant::now());
+                }
+            }
+        }
+    }
+
+    fn hosted_http_lookup_fixture() {
+        use std::io::{Read, Write};
+        for body_started in [false, true] {
+            for cancel_final in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let folder = std::fs::canonicalize(dir.path()).unwrap();
+                let key = format!("{}\0http\0\0", folder.display());
+                let first = retain(&folder);
+                let survivor = retain(&folder);
+                let owner = Arc::new(());
+                let mut entry = empty_entry();
+                entry.loading = Some(owner.clone());
+                CACHE.lock().unwrap().entries.insert(key.clone(), entry);
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let url = format!("http://{}/2.0", listener.local_addr().unwrap());
+                // This runs only in the single-test child process, before its worker starts.
+                unsafe {
+                    std::env::set_var("T3CODE_BITBUCKET_API_BASE_URL", url);
+                }
+                std::fs::write(folder.join("blocked-stage"), "bitbucket-http").unwrap();
+                let worker_key = key.clone();
+                let (done_tx, done_rx) = std::sync::mpsc::channel();
+                let worker = std::thread::spawn(move || {
+                    let result = find_with_cancel(
+                        &folder,
+                        &Lookup {
+                            branch: "child".into(),
+                            upstream: Some("origin/child".into()),
+                            default: None,
+                        },
+                        &|| !owns_load(&worker_key, &owner),
+                    );
+                    let canceled = result.as_ref().is_err_and(|e| e == "git command canceled");
+                    complete(&worker_key, &owner, 0, result.map(|_| Found::default()));
+                    done_tx.send(canceled).unwrap();
+                });
+                listener.set_nonblocking(true).unwrap();
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let mut socket = runtime.block_on(async {
+                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                    tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .0
+                        .into_std()
+                        .unwrap()
+                });
+                socket.set_nonblocking(false).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    socket.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                assert!(
+                    String::from_utf8(request)
+                        .unwrap()
+                        .starts_with("GET /2.0/repositories/fixture/repository/pullrequests?")
+                );
+                if body_started {
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{",
+                        )
+                        .unwrap();
+                }
+                drop(first);
+                assert!(CACHE.lock().unwrap().entries[&key].loading.is_some());
+                assert!(matches!(
+                    done_rx.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                ));
+                let answer = if cancel_final {
+                    drop(survivor);
+                    let answer = done_rx.recv_timeout(Duration::from_secs(5));
+                    if answer.is_err() {
+                        let _ = socket.shutdown(std::net::Shutdown::Both);
+                    }
+                    answer
+                } else {
+                    socket
+                        .write_all(if body_started {
+                            b"\"values\":[]}"
+                        } else {
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"values\":[]}"
                         })
                         .unwrap();
                     let answer = done_rx.recv_timeout(Duration::from_secs(5));

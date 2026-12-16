@@ -21,6 +21,17 @@ fn main() {
             _ => std::fs::read_to_string(folder.join("forgejo-base")).unwrap(),
         };
         let remote = format!("{base}/fixture/repository.git");
+        let hold_output = std::fs::read_to_string(folder.join("hold-output"));
+        let start_output_holder = || {
+            let _parent_socket = std::net::TcpStream::connect(
+                std::fs::read_to_string(folder.join("child-address")).unwrap(),
+            )
+            .unwrap();
+            let _helper = std::process::Command::new(&exe)
+                .arg("hold-output")
+                .spawn()
+                .unwrap();
+        };
         let src_auth = stage == "tanstack-source"
             && args == ["auth", "token", "--hostname", "source.tanstack.com"];
         if src_auth {
@@ -76,6 +87,12 @@ fn main() {
             std::fs::write(folder.join("whoami"), b"called").unwrap();
         } else if args == ["auth", "status", "--json", "host,user,active"] {
             assert_eq!(stage, "forgejo-gt");
+            if folder.join("gt-auth-error").exists() {
+                std::process::exit(1);
+            }
+            if matches!(hold_output.as_deref(), Ok("gt-auth")) {
+                start_output_holder();
+            }
             println!("[{{\"host\":\"{base}\",\"user\":\"fixture-user\",\"active\":true}}]");
         } else if args.first().is_some_and(|arg| arg == "api") {
             assert_eq!(stage, "forgejo-gt");
@@ -116,15 +133,8 @@ fn main() {
                 println!("fixture error");
                 std::process::exit(1);
             }
-            if folder.join("hold-output").exists() {
-                let _parent_socket = std::net::TcpStream::connect(
-                    std::fs::read_to_string(folder.join("child-address")).unwrap(),
-                )
-                .unwrap();
-                let _helper = std::process::Command::new(&exe)
-                    .arg("hold-output")
-                    .spawn()
-                    .unwrap();
+            if matches!(hold_output.as_deref(), Ok("gt-api")) {
+                start_output_holder();
                 eprintln!("HTTP/1.1 200 OK");
                 println!("[]");
                 std::process::exit(0);

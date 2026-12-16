@@ -1180,6 +1180,11 @@ mod tests {
     }
 
     #[test]
+    fn forgejo_gt_auth_output_drain_cancels_on_final_release() {
+        run_hosted_lookup_fixtures(["gt-auth-output-cancel"]);
+    }
+
+    #[test]
     fn forgejo_history_wait_cancels_on_final_release() {
         run_hosted_lookup_fixtures(["fj-history-lock"]);
     }
@@ -1268,7 +1273,8 @@ mod tests {
         };
         let cancel_final = mode.ends_with("-cancel");
         let credential = mode.contains("-auth-");
-        let output_held = mode == "gt-output-cancel";
+        let auth_output_held = mode == "gt-auth-output-cancel";
+        let output_held = mode == "gt-output-cancel" || auth_output_held;
         let tanstack_auth = mode.starts_with("tanstack-auth-");
         let http_held = mode.starts_with("fj-http-");
         let history_wait = mode == "fj-history-lock";
@@ -1346,11 +1352,16 @@ mod tests {
             );
             return;
         }
-        if credential {
+        if credential && !auth_output_held {
             std::fs::write(folder.join("hold-auth"), b"expected").unwrap();
         }
         if output_held {
-            std::fs::write(folder.join("hold-output"), b"expected").unwrap();
+            let stage = if auth_output_held {
+                "gt-auth"
+            } else {
+                "gt-api"
+            };
+            std::fs::write(folder.join("hold-output"), stage).unwrap();
         }
         if mutation {
             std::fs::write(folder.join("mutation"), b"expected").unwrap();
@@ -1509,18 +1520,33 @@ mod tests {
                 assert_eq!(CACHE.lock().unwrap().entries[&key].failures, 3);
             }
             if output_held {
-                for file in ["hold-output", "child-address", "gt-api"] {
+                assert_eq!(folder.join("gt-api").exists(), !auth_output_held);
+                for file in ["hold-output", "child-address"] {
                     std::fs::remove_file(folder.join(file)).unwrap();
+                }
+                if !auth_output_held {
+                    std::fs::remove_file(folder.join("gt-api")).unwrap();
                 }
                 assert!(load(&folder, &lookup, &key).pr.is_null());
                 assert!(folder.join("gt-api").exists());
                 assert_eq!(CACHE.lock().unwrap().entries[&key].failures, 0);
-                std::fs::write(folder.join("gt-api-error"), b"expected").unwrap();
+                let (marker, error) = if auth_output_held {
+                    (
+                        "gt-auth-error",
+                        "`gt auth status` failed. Run it on the T3 Code server to see what gt reports.",
+                    )
+                } else {
+                    (
+                        "gt-api-error",
+                        "Forgejo API request failed (HTTP 500): fixture error",
+                    )
+                };
+                std::fs::write(folder.join(marker), b"expected").unwrap();
                 assert_eq!(
                     find_with_cancel(&folder, &lookup, &|| false)
                         .err()
                         .as_deref(),
-                    Some("Forgejo API request failed (HTTP 500): fixture error")
+                    Some(error)
                 );
             }
             return;

@@ -339,11 +339,12 @@ fn gt_logins(cwd: &Path) -> Result<Vec<Login>, Failure> {
 }
 
 fn gt_logins_with_cancel(cwd: &Path, cancelled: &dyn Fn() -> bool) -> Result<Vec<Login>, Failure> {
-    let status = run_with_cancel(
-        "gt",
-        cwd,
-        &["auth", "status", "--json", "host,user,active"],
-        None,
+    let mut command = Command::new("gt");
+    command
+        .args(["auth", "status", "--json", "host,user,active"])
+        .current_dir(cwd);
+    let status = read_output(
+        spawn_read_with_cancel(command, TIMEOUT, cancelled),
         cancelled,
     )?;
     if status.code != Some(0) {

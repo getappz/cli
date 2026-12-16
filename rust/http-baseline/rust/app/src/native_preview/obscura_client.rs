@@ -104,6 +104,7 @@ struct Request {
     resume_on_dialog: bool,
     auth_challenge_id: Option<Value>,
     dialog_generation: Option<u64>,
+    dialog: watch::Sender<(u64, Value)>,
     reply: oneshot::Sender<Result<Value>>,
 }
 
@@ -119,11 +120,11 @@ impl Client {
         tokio::spawn(async move {
             let _child = child;
             let mut sequence = 0u64;
-            let mut target_session = None;
+            let mut sessions = HashMap::from([(None, state)]);
             let mut isolated_context = None;
             let mut detached_disposal = None;
             let mut detached_deadline = None;
-            let mut main_frame = None;
+            let mut main_frames = HashMap::new();
             let mut pending = HashMap::<u64, Request>::new();
             loop {
                 tokio::select! {
@@ -138,9 +139,10 @@ impl Client {
                     request = requests.recv() => {
                         let Some(request) = request else { break };
                         pending.retain(|_, request| !request.reply.is_closed() || request.method == "Target.createBrowserContext");
+                        let state = &request.dialog;
                         let resolving = matches!(request.method.as_str(), "Page.handleJavaScriptDialog" | "Fetch.continueWithAuth");
                         if resolving && (state.borrow().1.is_null()
-                            || pending.values().any(|request| matches!(request.method.as_str(), "Page.handleJavaScriptDialog" | "Fetch.continueWithAuth")))
+                            || pending.values().any(|other| other.session == request.session && matches!(other.method.as_str(), "Page.handleJavaScriptDialog" | "Fetch.continueWithAuth")))
                         {
                             let _ = request.reply.send(Err("No dialog is pending.".into()));
                             continue;
@@ -159,7 +161,7 @@ impl Client {
                         let mut wire = json!({"id":sequence,"method":request.method,"params":request.params});
                         if let Some(session) = &request.session {
                             wire["sessionId"] = json!(session);
-                            target_session = Some(session.clone());
+                            sessions.insert(Some(session.clone()), request.dialog.clone());
                         }
                         if socket.send(Frame::Text(wire.to_string().into())).await.is_err() {
                             break;
@@ -178,21 +180,28 @@ impl Client {
                                 detached_disposal = None;
                                 detached_deadline = None;
                                 // A detached page no longer needs its dedicated browser guard.
-                                if target_session.is_some() || wire.get("error").is_some() { break; }
+                                if sessions.keys().any(Option::is_some) || wire.get("error").is_some() { break; }
                             }
+                            if pending.get(&id).is_some_and(|request| wire.get("sessionId").is_some()
+                                && wire["sessionId"].as_str() != request.session.as_deref()) { continue; }
                             if let Some(request) = pending.remove(&id) {
                                 let result = match wire["error"]["message"].as_str() {
                                     Some(message) => Err(message.to_owned().into()),
                                     None => Ok(wire["result"].clone()),
                                 };
                                 if request.method == "Page.getFrameTree" && wire.get("error").is_none() {
-                                    main_frame = wire["result"]["frameTree"]["frame"]["id"].as_str().map(str::to_owned);
+                                    main_frames.insert(request.session.clone(), wire["result"]["frameTree"]["frame"]["id"].as_str().map(str::to_owned));
                                 }
                                 if request.method == "Target.disposeBrowserContext" && wire.get("error").is_none() {
                                     isolated_context = None;
                                 }
                                 if request.method == "Target.createBrowserContext" && wire.get("error").is_none() {
                                     isolated_context = wire["result"]["browserContextId"].as_str().map(str::to_owned);
+                                }
+                                if request.method == "Target.attachToTarget" && wire.get("error").is_none() {
+                                    if let Some(session) = wire["result"]["sessionId"].as_str() {
+                                        sessions.insert(Some(session.to_owned()), request.dialog.clone());
+                                    }
                                 }
                                 let creating = request.method == "Target.createBrowserContext" && wire.get("error").is_none();
                                 if request.reply.send(result).is_err() && creating {
@@ -209,8 +218,7 @@ impl Client {
                             continue;
                         }
                         if wire["method"] == "Target.detachedFromTarget"
-                            && target_session.is_some()
-                            && wire["params"]["sessionId"].as_str() == target_session.as_deref()
+                            && wire["params"]["sessionId"].as_str().is_some_and(|session| sessions.contains_key(&Some(session.to_owned())))
                         {
                             if let Some(context) = isolated_context.take() {
                                 sequence += 1;
@@ -222,11 +230,11 @@ impl Client {
                             }
                             continue;
                         }
-                        if wire["sessionId"].as_str() != target_session.as_deref() {
-                            continue;
-                        }
+                        let target_session = wire["sessionId"].as_str().map(str::to_owned);
+                        let Some(state) = sessions.get(&target_session) else { continue };
+                        let main_frame = main_frames.entry(target_session.clone()).or_insert(None);
                         if wire["method"] == "Page.frameNavigated" && wire["params"]["frame"].get("parentId").is_none() {
-                            main_frame = wire["params"]["frame"]["id"].as_str().map(str::to_owned);
+                            *main_frame = wire["params"]["frame"]["id"].as_str().map(str::to_owned);
                         }
                         let abandons_auth = wire["method"] == "Network.requestWillBeSent"
                             && wire["params"]["type"] == "Document"
@@ -290,7 +298,7 @@ impl Client {
                         });
                         if opened {
                             for (_, request) in pending.extract_if(|_, request| {
-                                (wire["method"] == "Fetch.authRequired" || !request.resume_on_dialog) && !matches!(request.method.as_str(), "Page.handleJavaScriptDialog" | "Fetch.continueWithAuth")
+                                request.session == target_session && (wire["method"] == "Fetch.authRequired" || !request.resume_on_dialog) && !matches!(request.method.as_str(), "Page.handleJavaScriptDialog" | "Fetch.continueWithAuth")
                             }) {
                                 let _ = request.reply.send(Err(DIALOG_PENDING.into()));
                             }
@@ -456,6 +464,7 @@ impl Client {
     }
 
     async fn attach_isolated_page(&mut self, context: &str) -> Result<()> {
+        self.dialog = watch::channel((0, Value::Null)).0;
         let target = self
             .command(
                 "Target.createTarget",
@@ -505,6 +514,7 @@ impl Client {
                 resume_on_dialog: self.resume_on_dialog,
                 auth_challenge_id,
                 dialog_generation,
+                dialog: self.dialog.clone(),
                 reply,
             })
             .await
@@ -1402,6 +1412,86 @@ mod tests {
             client.close();
             peer.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn page_sessions_route_dialogs_and_replies_independently() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        let (opened, opening) = oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            for session in ["first", "second"] {
+                for method in ["Target.createTarget", "Target.attachToTarget"] {
+                    let request = socket.next().await.unwrap().unwrap();
+                    let request: Value = serde_json::from_str(request.to_text().unwrap()).unwrap();
+                    assert_eq!(request["method"], method);
+                    let result = if method == "Target.createTarget" {
+                        json!({"targetId":session})
+                    } else {
+                        json!({"sessionId":session})
+                    };
+                    socket
+                        .send(Frame::Text(
+                            json!({"id":request["id"],"result":result})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                }
+            }
+            opening.await.unwrap();
+            let request = socket.next().await.unwrap().unwrap();
+            let request: Value = serde_json::from_str(request.to_text().unwrap()).unwrap();
+            assert_eq!(request["sessionId"], "second");
+            assert_eq!(request["method"], "Runtime.evaluate");
+            socket
+                .send(Frame::Text(
+                    json!({"sessionId":"first","method":"Page.javascriptDialogOpening",
+                "params":{"type":"alert","message":"first only"}})
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            socket
+                .send(Frame::Text(
+                    json!({"id":request["id"],"sessionId":"first","result":{"owner":"wrong"}})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+            socket
+                .send(Frame::Text(
+                    json!({"id":request["id"],"sessionId":"second","result":{"owner":"second"}})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+        });
+        let mut first = Client::test_connection(endpoint).await.unwrap();
+        let mut second = first.clone();
+        first.attach_isolated_page("one").await.unwrap();
+        second.attach_isolated_page("two").await.unwrap();
+        opened.send(()).unwrap();
+        let surviving = second.clone();
+        let pending =
+            tokio::spawn(
+                async move { second.command("Runtime.evaluate", json!({})).await.unwrap() },
+            );
+        tokio::time::timeout(BUDGET, first.wait_for_dialog())
+            .await
+            .unwrap();
+        assert!(
+            surviving.dialog().1.is_null(),
+            "a peer consumed another page's dialog"
+        );
+        assert_eq!(pending.await.unwrap()["owner"], "second");
+        peer.await.unwrap();
     }
 
     #[tokio::test]

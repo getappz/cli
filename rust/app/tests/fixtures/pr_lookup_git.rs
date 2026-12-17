@@ -99,6 +99,14 @@ fn main() {
             println!("fixture");
         } else if args == ["--host", &base, "whoami"] {
             assert_eq!(stage, "forgejo-fj");
+            if matches!(hold_output.as_deref(), Ok("fj-auth")) {
+                start_output_holder();
+                return;
+            }
+            if folder.join("retry").exists() {
+                std::fs::write(folder.join("fj-retried"), b"called").unwrap();
+                std::process::exit(1);
+            }
             std::fs::write(folder.join("whoami"), b"called").unwrap();
         } else if args == ["auth", "status", "--json", "host,user,active"] {
             assert_eq!(stage, "forgejo-gt");

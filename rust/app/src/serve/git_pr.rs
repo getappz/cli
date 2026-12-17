@@ -1190,6 +1190,11 @@ mod tests {
     }
 
     #[test]
+    fn forgejo_fj_auth_output_drain_cancels_on_final_release() {
+        run_hosted_lookup_fixtures(["fj-auth-output-cancel"]);
+    }
+
+    #[test]
     fn tanstack_auth_output_drain_cancels_on_final_release() {
         run_hosted_lookup_fixtures(["tanstack-auth-output-cancel"]);
     }
@@ -1296,6 +1301,7 @@ mod tests {
         let cancel_final = mode.ends_with("-cancel");
         let credential = mode.contains("-auth-");
         let output_stage = match mode.as_str() {
+            "fj-auth-output-cancel" => Some("fj-auth"),
             "gt-auth-output-cancel" => Some("gt-auth"),
             "gt-output-cancel" => Some("gt-api"),
             "tanstack-auth-output-cancel" => Some("src-auth"),
@@ -1535,7 +1541,17 @@ mod tests {
                 assert_eq!(entry.found.head_sha.as_deref(), Some("remembered"));
             }
             drop(cache);
-            if output_stage == Some("cafe-auth") {
+            if output_stage == Some("fj-auth") {
+                std::fs::remove_file(folder.join("hold-output")).unwrap();
+                std::fs::write(folder.join("retry"), b"expected").unwrap();
+                assert_eq!(load(&folder, &lookup, &key).pr, json!({"number": 37}));
+                assert!(folder.join("fj-retried").exists());
+                assert_eq!(CACHE.lock().unwrap().entries[&key].failures, 3);
+                assert_eq!(
+                    find(&folder, &lookup).err().as_deref(),
+                    Some("Forgejo CLI command failed.")
+                );
+            } else if output_stage == Some("cafe-auth") {
                 std::fs::remove_file(folder.join("hold-output")).unwrap();
                 assert_eq!(load(&folder, &lookup, &key).pr, json!({"number": 37}));
                 assert!(folder.join("cafe-retried").exists());

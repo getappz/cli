@@ -482,11 +482,12 @@ fn authenticate(login: &Login, cancelled: &dyn Fn() -> bool) -> Result<String, F
     }
     // fj reads the cwd repository even with --host and fails on an unborn branch.
     let home = std::env::home_dir().unwrap_or_else(std::env::temp_dir);
-    let ran = run_with_cancel(
-        "fj",
-        &home,
-        &["--host", &login.url, "whoami"],
-        None,
+    let mut command = Command::new("fj");
+    command
+        .args(["--host", &login.url, "whoami"])
+        .current_dir(home);
+    let ran = read_output(
+        spawn_read_with_cancel(command, TIMEOUT, cancelled),
         cancelled,
     )?;
     if ran.code != Some(0) {

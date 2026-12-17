@@ -66,17 +66,18 @@ pub(super) fn retain(common: &Path) -> Arc<()> {
 }
 
 /// How many times this server has seen the repository's refs move, and whether this read did.
-pub(super) fn revision(common: &Path, cwd: &Path) -> (u64, bool) {
-    let digest = refs_digest(cwd);
+pub(super) fn revision(common: &Path, cwd: &Path, demand: &Weak<()>) -> (u64, bool) {
+    let digest = refs_digest(cwd, &|| demand.strong_count() == 0);
     let mut repositories = repositories();
     let repository = repositories.entry(common.to_owned()).or_default();
-    let moved = digest.is_some() && repository.digest.is_some() && digest != repository.digest;
+    let (Some(digest), Some(_demand)) = (digest, demand.upgrade()) else {
+        return (repository.revision, false);
+    };
+    let moved = repository.digest.as_ref().is_some_and(|old| old != &digest);
     if moved {
         repository.revision += 1;
     }
-    if digest.is_some() {
-        repository.digest = digest;
-    }
+    repository.digest = Some(digest);
     (repository.revision, moved)
 }
 
@@ -393,7 +394,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn final_fetch_demand_cancels_upstream_discovery() {
+    fn final_vcs_demand_cancels_upstream_and_refs_reads() {
         let fixture = tempfile::tempdir().unwrap();
         let fake_git = fixture
             .path()
@@ -419,7 +420,7 @@ mod tests {
             .args([
                 "--ignored",
                 "--exact",
-                "serve::git_fetch::tests::upstream_discovery_child_fixture",
+                "serve::git_fetch::tests::vcs_demand_git_reads_child_fixture",
             ])
             .env("PATH", fixture.path())
             .env("T3_A2_FETCH_FIXTURE", "1")
@@ -435,10 +436,8 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "process-isolated fixture for final_fetch_demand_cancels_upstream_discovery"]
-    async fn upstream_discovery_child_fixture() {
-        use std::io::{Read, Write};
-
+    #[ignore = "process-isolated fixture for final_vcs_demand_cancels_upstream_and_refs_reads"]
+    async fn vcs_demand_git_reads_child_fixture() {
         if std::env::var_os("T3_A2_FETCH_FIXTURE").is_none() {
             return;
         }
@@ -446,6 +445,60 @@ mod tests {
         let cwd = root.path();
         let stage = cwd.join("blocked-stage");
         std::fs::write(&stage, "fetch-upstream-held").unwrap();
+        assert_eq!(
+            release_during_git_read(cwd, |folder, demand| {
+                fetch_if_stale(folder, folder, Some(demand))
+            })
+            .await,
+            None
+        );
+        let fetching = repositories().get(cwd).unwrap().fetching.clone();
+        assert!(fetching.lock().unwrap().is_empty());
+
+        let retry = retain(cwd);
+        let demand = Arc::downgrade(&retry);
+        std::fs::write(&stage, "fetch-upstream-error").unwrap();
+        assert_eq!(fetch_if_stale(cwd, cwd, Some(&demand)), None);
+        assert!(fetching.lock().unwrap().is_empty());
+        std::fs::write(&stage, "fetch-upstream-retry").unwrap();
+        assert_eq!(fetch_if_stale(cwd, cwd, Some(&demand)), Some(0));
+        assert_eq!(fetching.lock().unwrap()["origin"].failures, 0);
+        drop(retry);
+
+        let reader = retain(cwd);
+        let demand = Arc::downgrade(&reader);
+        std::fs::write(&stage, "refs-revision-before").unwrap();
+        assert_eq!(revision(cwd, cwd, &demand), (0, false));
+        let digest = repositories().get(cwd).unwrap().digest.clone().unwrap();
+        drop(reader);
+        std::fs::write(&stage, "refs-revision-held").unwrap();
+        assert_eq!(
+            release_during_git_read(cwd, |folder, demand| revision(folder, folder, demand)).await,
+            (0, false)
+        );
+        assert_eq!(
+            repositories().get(cwd).unwrap().digest.as_ref(),
+            Some(&digest)
+        );
+        let reader = retain(cwd);
+        let demand = Arc::downgrade(&reader);
+        std::fs::write(&stage, "refs-revision-error").unwrap();
+        assert_eq!(revision(cwd, cwd, &demand), (0, false));
+        assert_eq!(
+            repositories().get(cwd).unwrap().digest.as_ref(),
+            Some(&digest)
+        );
+        std::fs::write(&stage, "refs-revision-retry").unwrap();
+        assert_eq!(revision(cwd, cwd, &demand), (1, true));
+        assert_eq!(revision(cwd, cwd, &demand), (1, false));
+    }
+
+    async fn release_during_git_read<T: Send + 'static>(
+        cwd: &Path,
+        read: impl FnOnce(&Path, &Weak<()>) -> T + Send + 'static,
+    ) -> T {
+        use std::io::{Read, Write};
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         std::fs::write(
             cwd.join("child-address"),
@@ -458,13 +511,12 @@ mod tests {
         let (done, result) = mpsc::channel();
         let folder = cwd.to_owned();
         let worker = std::thread::spawn(move || {
-            done.send(fetch_if_stale(&folder, &folder, Some(&demand)))
-                .unwrap();
+            done.send(read(&folder, &demand)).unwrap();
         });
         let guard = Duration::from_secs(5);
         let (socket, _) = tokio::time::timeout(guard, listener.accept())
             .await
-            .expect("upstream discovery Git did not start")
+            .expect("Git read did not start")
             .unwrap();
         let mut socket = socket.into_std().unwrap();
         socket.set_nonblocking(false).unwrap();
@@ -483,26 +535,13 @@ mod tests {
             let _ = socket.write_all(b"x");
         }
         worker.join().unwrap();
-        assert_eq!(
-            cancelled.expect("upstream discovery survived final release"),
-            None
-        );
+        let result = cancelled.expect("Git read survived final release");
         let closed = socket.read(&mut [0]);
         assert!(
             matches!(closed, Ok(0))
                 || closed.is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionReset)
         );
-        let fetching = repositories().get(cwd).unwrap().fetching.clone();
-        assert!(fetching.lock().unwrap().is_empty());
-
-        let retry = retain(cwd);
-        let demand = Arc::downgrade(&retry);
-        std::fs::write(&stage, "fetch-upstream-error").unwrap();
-        assert_eq!(fetch_if_stale(cwd, cwd, Some(&demand)), None);
-        assert!(fetching.lock().unwrap().is_empty());
-        std::fs::write(&stage, "fetch-upstream-retry").unwrap();
-        assert_eq!(fetch_if_stale(cwd, cwd, Some(&demand)), Some(0));
-        assert_eq!(fetching.lock().unwrap()["origin"].failures, 0);
+        result
     }
 
     #[test]

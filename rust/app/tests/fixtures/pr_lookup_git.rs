@@ -14,6 +14,36 @@ fn main() {
     };
     let args: Vec<_> = std::env::args().skip(1).collect();
     let stage = std::fs::read_to_string(folder.join("blocked-stage")).unwrap();
+    let hold_git_read = || {
+        let mut socket = std::net::TcpStream::connect(
+            std::fs::read_to_string(folder.join("child-address")).unwrap(),
+        )
+        .unwrap();
+        socket.write_all(b"started").unwrap();
+        let mut release = [0];
+        socket.read_exact(&mut release).unwrap();
+        assert_eq!(&release, b"p");
+        socket.write_all(b"alive").unwrap();
+        socket.read_exact(&mut release).unwrap();
+    };
+    if stage.starts_with("refs-revision-") {
+        if args == ["show-ref", "--head"] {
+            if stage == "refs-revision-held" {
+                hold_git_read();
+            }
+            if stage == "refs-revision-error" {
+                std::process::exit(1);
+            }
+            println!("{stage} HEAD");
+        } else if args == ["symbolic-ref", "--quiet", "HEAD"] {
+            println!("refs/heads/main");
+        } else if args == ["rev-parse", "--git-common-dir"] {
+            println!(".git");
+        } else {
+            assert_eq!(args, ["worktree", "list", "--porcelain"]);
+        }
+        return;
+    }
     if stage.starts_with("fetch-upstream") {
         if args == ["symbolic-ref", "--quiet", "HEAD"] {
             println!("refs/heads/main");
@@ -28,16 +58,7 @@ fn main() {
                 std::process::exit(1);
             }
             if stage == "fetch-upstream-held" {
-                let mut socket = std::net::TcpStream::connect(
-                    std::fs::read_to_string(folder.join("child-address")).unwrap(),
-                )
-                .unwrap();
-                socket.write_all(b"started").unwrap();
-                let mut release = [0];
-                socket.read_exact(&mut release).unwrap();
-                assert_eq!(&release, b"p");
-                socket.write_all(b"alive").unwrap();
-                socket.read_exact(&mut release).unwrap();
+                hold_git_read();
             }
             println!("origin");
         } else {

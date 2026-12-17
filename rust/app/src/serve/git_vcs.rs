@@ -315,7 +315,7 @@ pub(super) fn handle(
         "vcs.refreshBranch" => Ok(Value::Null),
         "vcs.refreshStatus" => vcs_refresh_status(cwd, true).map(|mut status| {
             git_pr::apply(cwd, &mut status, default_branch(cwd), true);
-            if let Some(digest) = refs_digest(cwd) {
+            if let Some(digest) = refs_digest(cwd, &|| false) {
                 // A client that reloads for a new digest must not get the older list.
                 ref_cache.invalidate();
                 status["refsDigest"] = digest.into();
@@ -358,21 +358,28 @@ fn vcs_init(cwd: &Path, cwd_str: &str) -> std::result::Result<Value, Value> {
 
 /// Changes when the refs, `HEAD`, the shallow boundary or a worktree does, so a client can tell
 /// whether its branch list still holds. `None` when they cannot all be read.
-pub(super) fn refs_digest(cwd: &Path) -> Option<String> {
-    let read = |args: &[&str]| git_cmd(cwd, args).ok().filter(|(code, _, _)| *code == 0);
-    let (_, refs, _) = read(&["show-ref", "--head"])?;
+pub(super) fn refs_digest(cwd: &Path, cancelled: &dyn Fn() -> bool) -> Option<String> {
+    let read = |args: &[&str]| {
+        let output = git_read_cancelled(cwd, args, cancelled).ok()?;
+        Some((
+            output.status.code()?,
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+        ))
+    };
+    let read_success = |args: &[&str]| read(args).filter(|(code, _)| *code == 0);
+    let (_, refs) = read_success(&["show-ref", "--head"])?;
     // Exit 1 is a detached head.
-    let (code, head, _) = git_cmd(cwd, &["symbolic-ref", "--quiet", "HEAD"]).ok()?;
+    let (code, head) = read(&["symbolic-ref", "--quiet", "HEAD"])?;
     if code > 1 {
         return None;
     }
-    let (_, common, _) = read(&["rev-parse", "--git-common-dir"])?;
+    let (_, common) = read_success(&["rev-parse", "--git-common-dir"])?;
     let shallow = match fs::read_to_string(cwd.join(common.trim()).join("shallow")) {
         Ok(shallow) => shallow,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(_) => return None,
     };
-    let (_, worktrees, _) = read(&["worktree", "list", "--porcelain"])?;
+    let (_, worktrees) = read_success(&["worktree", "list", "--porcelain"])?;
     let snapshot = [refs, head, shallow, worktrees].join("\0");
     let digest = Sha256::digest(snapshot.as_bytes());
     Some(digest.iter().take(16).map(|byte| format!("{byte:02x}")).collect())

@@ -171,7 +171,7 @@ pub(super) struct Watch {
     include_remote: Option<bool>,
     /// Held while a full status stream is open.
     _demand: Option<Demand>,
-    _fetch_demand: Option<Arc<()>>,
+    fetch_demand: Option<Arc<()>>,
     _pr_demand: Option<crate::serve::git_pr::Demand>,
     /// The canonical `cwd`, to find other streams' demand by.
     folder: PathBuf,
@@ -184,7 +184,7 @@ pub(super) struct Watch {
 
 impl Drop for Watch {
     fn drop(&mut self) {
-        // Abort queued reads; blocking Git work that already started must finish.
+        // Abort queued reads. An active refs scan observes release of the shared demand.
         if let Some(reading) = &self.reading {
             reading.abort();
         }
@@ -210,7 +210,7 @@ impl Watch {
         Some(Self {
             _pr_demand: (include_remote == Some(true))
                 .then(|| crate::serve::git_pr::retain(&folder)),
-            _fetch_demand: (include_remote == Some(true))
+            fetch_demand: (include_remote == Some(true))
                 .then(|| common_dir(&cwd))
                 .flatten()
                 .map(|common| crate::serve::git_fetch::retain(&common)),
@@ -280,6 +280,9 @@ pub(super) async fn update(
             .then(|| common_dir(&watch.cwd))
             .flatten();
         if let Some(common) = &polled {
+            watch
+                .fetch_demand
+                .get_or_insert_with(|| crate::serve::git_fetch::retain(common));
             crate::serve::git_fetch::tick(common, &watch.cwd, authority);
         }
         if watch.waiting_for_ack {
@@ -323,6 +326,7 @@ pub(super) async fn update(
             watch.seen = Some(stamp);
             let (authority, sid) = (authority.clone(), sid.to_owned());
             let (cwd, include_remote) = (watch.cwd.clone(), watch.include_remote);
+            let fetch_demand = watch.fetch_demand.as_ref().map(Arc::downgrade);
             // Off the socket loop: a large repository takes a while to read.
             watch.reading = Some(tokio::task::spawn_blocking(move || {
                 if !authority.has_scope(&sid, READ_SCOPE) {
@@ -335,12 +339,11 @@ pub(super) async fn update(
                     Some(full) => {
                         let (local, mut remote) =
                             read_status(&cwd, full, full || totals).map_err(Some)?;
-                        if full
-                            && remote.is_object()
-                            && let Some(common) = common_dir(&cwd)
+                        if remote.is_object()
+                            && let Some((common, demand)) = polled.zip(fetch_demand)
                         {
                             let (revision, moved) =
-                                crate::serve::git_fetch::revision(&common, &cwd);
+                                crate::serve::git_fetch::revision(&common, &cwd, &demand);
                             if moved {
                                 // A client that reloads for this must not get the older list.
                                 authority.git_refs.invalidate();

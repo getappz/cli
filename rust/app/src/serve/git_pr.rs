@@ -2118,6 +2118,7 @@ mod tests {
             ])
             .env("PATH", dir.path())
             .env("T3_A2_LOOKUP_FIXTURE", "1")
+            .env("T3CODE_GITHUB_API_BASE_URL", "http://127.0.0.1:1")
             .env_remove("GH_TOKEN")
             .env_remove("GITHUB_TOKEN")
             .env_remove("GH_ENTERPRISE_TOKEN")
@@ -2147,6 +2148,17 @@ mod tests {
         output_drain_fixture(
             "azure-output",
             "Azure DevOps CLI is not authenticated. Run `az devops login` and retry.",
+        );
+        #[cfg(windows)]
+        output_drain_fixture(
+            "github-output",
+            &json!({
+                "_tag": "PullRequestUnavailableError",
+                "reason": "cli-unauthenticated",
+                "provider": "github",
+                "requirement": "No GitHub credential for github.com: run `gh auth login --hostname github.com`.",
+            })
+            .to_string(),
         );
         for (stage, cancel_final) in [
             ("origin-token", true),
@@ -2291,6 +2303,12 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let folder = std::fs::canonicalize(dir.path()).unwrap();
+        if stage == "github-output" {
+            let fixture_dir = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+                .next()
+                .unwrap();
+            std::fs::write(fixture_dir.join("fixture-target"), folder.to_str().unwrap()).unwrap();
+        }
         let lookup = Lookup {
             branch: "child".into(),
             upstream: Some("origin/child".into()),
@@ -2324,22 +2342,55 @@ mod tests {
         let (done_tx, done_rx) = mpsc::channel();
         std::thread::scope(|scope| {
             let worker = scope.spawn(|| {
-                let result = find_with_cancel(&folder, &lookup, &|| !owns_load(&key, &owner));
+                let release_checks = std::sync::atomic::AtomicUsize::new(0);
+                let result = find_with_cancel(&folder, &lookup, &|| {
+                    !owns_load(&key, &owner)
+                        // After the fake gh has exited, the old loop can check once before
+                        // try_wait and once before draining. Let both checks race the release.
+                        && (stage != "github-output"
+                            || release_checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 2)
+                });
                 let canceled = result
                     .as_ref()
                     .is_err_and(|error| error == "git command canceled");
                 complete(&key, &owner, 0, result);
                 done_tx.send(canceled).unwrap();
             });
-            let mut socket = runtime
-                .block_on(async { tokio::time::timeout(limit, listener.accept()).await })
-                .unwrap()
-                .unwrap()
-                .0
-                .into_std()
-                .unwrap();
-            socket.set_nonblocking(false).unwrap();
-            socket.set_read_timeout(Some(limit)).unwrap();
+            let accept = || {
+                let socket = runtime
+                    .block_on(async { tokio::time::timeout(limit, listener.accept()).await })
+                    .unwrap()
+                    .unwrap()
+                    .0
+                    .into_std()
+                    .unwrap();
+                socket.set_nonblocking(false).unwrap();
+                socket.set_read_timeout(Some(limit)).unwrap();
+                socket
+            };
+            #[cfg(windows)]
+            if stage == "github-output" {
+                use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+                use windows_sys::Win32::{
+                    Foundation::WAIT_OBJECT_0,
+                    System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+                };
+                let mut parent = accept();
+                let mut pid = [0; 4];
+                parent.read_exact(&mut pid).unwrap();
+                let handle =
+                    unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, u32::from_le_bytes(pid)) };
+                assert!(!handle.is_null());
+                let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+                parent.write_all(b"x").unwrap();
+                assert_eq!(
+                    unsafe {
+                        WaitForSingleObject(handle.as_raw_handle(), limit.as_millis() as u32)
+                    },
+                    WAIT_OBJECT_0
+                );
+            }
+            let mut socket = accept();
             let mut started = [0; 7];
             socket.read_exact(&mut started).unwrap();
             assert_eq!(&started, b"started");
@@ -2377,8 +2428,9 @@ mod tests {
         }
         std::fs::write(folder.join("retry"), "denied").unwrap();
         assert_eq!(find(&folder, &lookup).err().as_deref(), Some(auth_failure));
-        if stage == "origin-output" {
-            assert!(folder.join("origin-retried").exists());
+        if matches!(stage, "github-output" | "origin-output") {
+            let forge = stage.strip_suffix("-output").unwrap();
+            assert!(folder.join(format!("{forge}-retried")).exists());
             return;
         }
         std::fs::write(folder.join("retry"), "success").unwrap();

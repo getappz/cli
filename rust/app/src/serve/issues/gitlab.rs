@@ -183,19 +183,37 @@ pub(in crate::serve) fn spawn_read_with_cancel(
 }
 
 pub(in crate::serve) fn spawn_read_with_input(
-    mut command: Command,
+    command: Command,
     input: Option<&str>,
     timeout: Duration,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Output, bool> {
+    spawn_read(command, input, timeout, cancelled)
+        .map_err(|error| matches!(error, ReadCommandError::Spawn(_)))
+}
+
+pub(in crate::serve) enum ReadCommandError {
+    Input(std::io::Error),
+    Spawn(std::io::Error),
+    Wait(std::io::Error),
+    Cancelled,
+    Timeout,
+}
+
+pub(in crate::serve) fn spawn_read(
+    mut command: Command,
+    input: Option<&str>,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Output, ReadCommandError> {
     if cancelled() {
-        return Err(false);
+        return Err(ReadCommandError::Cancelled);
     }
     command
-        .stdin(command_input(input).map_err(|_| false)?)
+        .stdin(command_input(input).map_err(ReadCommandError::Input)?)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut tree = Tree::new(&mut command).map_err(|_| true)?;
+    let mut tree = Tree::new(&mut command).map_err(ReadCommandError::Spawn)?;
     let child = tree.child_mut();
     let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
     let deadline = Instant::now() + timeout;
@@ -204,17 +222,17 @@ pub(in crate::serve) fn spawn_read_with_input(
             drop(tree);
             let _ = out.join();
             let _ = err.join();
-            return Err(false);
+            return Err(ReadCommandError::Cancelled);
         }
         // A helper can still hold the pipes after the CLI exits.
-        if let Some(status) = tree.try_wait().map_err(|_| false)?
+        if let Some(status) = tree.try_wait().map_err(ReadCommandError::Wait)?
             && out.is_finished()
             && err.is_finished()
         {
             break status;
         }
         if Instant::now() >= deadline {
-            return Err(false);
+            return Err(ReadCommandError::Timeout);
         }
         std::thread::sleep(Duration::from_millis(10));
     };

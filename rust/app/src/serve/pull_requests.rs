@@ -1,3 +1,4 @@
+use super::issues::gitlab::{ReadCommandError, spawn_read};
 use super::{pull_request_inbox, pull_request_merge, pull_request_options, pull_request_review};
 use serde_json::{Value, json};
 use std::{
@@ -266,93 +267,60 @@ pub(super) fn github_token_with_cancel(
 
     let mut cmd = Command::new("gh");
     cmd.args(["auth", "token", "--hostname", host]);
-    cmd.stdin(std::process::Stdio::null());
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::null());
     cmd.env("GH_ENTERPRISE_TOKEN", "");
     cmd.env("GITHUB_ENTERPRISE_TOKEN", "");
-    match cmd.spawn() {
-        Ok(mut child) => {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let status = loop {
-                if cancelled() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break Err(operation_error("resolveCredential", "git command canceled"));
-                }
-                match child.try_wait() {
-                    Ok(Some(status)) => break Ok(status),
-                    Ok(None) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                    Ok(None) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break Err(unavailable_error(
-                            "cli-unavailable",
-                            Some("github"),
-                            Some("Timed out waiting for `gh auth token`."),
-                        ));
-                    }
-                    Err(err) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break Err(unavailable_error(
-                            "cli-unavailable",
-                            Some("github"),
-                            Some(&format!("Failed waiting for `gh auth token`: {err}")),
-                        ));
-                    }
-                }
-            };
-            match status {
-                Ok(_) if cancelled() => {
-                    Err(operation_error("resolveCredential", "git command canceled"))
-                }
-                Ok(st) if st.success() => {
-                    let mut buf = Vec::new();
-                    if let Some(out) = child.stdout.take() {
-                        use std::io::Read;
-                        let _ = out.take(4096).read_to_end(&mut buf);
-                    }
-                    let token = String::from_utf8_lossy(&buf).trim().to_owned();
-                    if !token.is_empty() {
-                        if let Ok(mut guard) = token_cache().lock() {
-                            guard.retain(|_, (_, at)| at.elapsed() < TOKEN_TTL);
-                            if guard.len() >= 64 {
-                                guard.clear();
-                            }
-                            guard.insert(host.to_owned(), (token.clone(), Instant::now()));
-                        }
-                        return Ok(token);
-                    }
-                    Err(unavailable_error(
-                        "cli-unauthenticated",
-                        Some("github"),
-                        Some(&format!(
-                            "No GitHub credential for {host}: run `gh auth login --hostname {host}`."
-                        )),
-                    ))
-                }
-                Ok(_) => Err(unavailable_error(
-                    "cli-unauthenticated",
+    let output = spawn_read(cmd, None, Duration::from_secs(10), cancelled).map_err(|error| {
+        match error {
+            ReadCommandError::Spawn(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                unavailable_error(
+                    "cli-missing",
                     Some("github"),
                     Some(&format!(
-                        "No GitHub credential for {host}: run `gh auth login --hostname {host}`."
+                        "No GitHub credential for {host}: set GH_TOKEN, or install the GitHub CLI and run `gh auth login`."
                     )),
-                )),
-                Err(e) => Err(e),
+                )
             }
+            ReadCommandError::Timeout => unavailable_error(
+                "cli-unavailable",
+                Some("github"),
+                Some("Timed out waiting for `gh auth token`."),
+            ),
+            ReadCommandError::Wait(err) => unavailable_error(
+                "cli-unavailable",
+                Some("github"),
+                Some(&format!("Failed waiting for `gh auth token`: {err}")),
+            ),
+            ReadCommandError::Spawn(err) | ReadCommandError::Input(err) => {
+                operation_error("resolveCredential", &err.to_string())
+            }
+            ReadCommandError::Cancelled => operation_error("resolveCredential", "git command canceled"),
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(unavailable_error(
-            "cli-missing",
-            Some("github"),
-            Some(&format!(
-                "No GitHub credential for {host}: set GH_TOKEN, or install the GitHub CLI and run `gh auth login`."
-            )),
-        )),
-        Err(err) => Err(operation_error("resolveCredential", &err.to_string())),
+    })?;
+    if cancelled() {
+        return Err(operation_error("resolveCredential", "git command canceled"));
     }
+    if output.status.success() {
+        let token = String::from_utf8_lossy(&output.stdout[..output.stdout.len().min(4096)])
+            .trim()
+            .to_owned();
+        if !token.is_empty() {
+            if let Ok(mut guard) = token_cache().lock() {
+                guard.retain(|_, (_, at)| at.elapsed() < TOKEN_TTL);
+                if guard.len() >= 64 {
+                    guard.clear();
+                }
+                guard.insert(host.to_owned(), (token.clone(), Instant::now()));
+            }
+            return Ok(token);
+        }
+    }
+    Err(unavailable_error(
+        "cli-unauthenticated",
+        Some("github"),
+        Some(&format!(
+            "No GitHub credential for {host}: run `gh auth login --hostname {host}`."
+        )),
+    ))
 }
 
 /// Tests stand in a local forge. Only a loopback address is honored, so a credential cannot be

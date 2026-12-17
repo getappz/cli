@@ -190,7 +190,7 @@ fn main() {
     }
     if matches!(
         stage.as_str(),
-        "github-token" | "origin-token" | "origin-output"
+        "github-token" | "github-output" | "origin-token" | "origin-output"
     ) {
         let remote = if stage.starts_with("origin-") {
             "https://origin.cursor.com/fixture/repository.git"
@@ -224,9 +224,27 @@ fn main() {
             }
             std::process::exit(1);
         }
+        if stage == "github-output" && args == ["auth", "token", "--hostname", "github.com"] {
+            if folder.join("retry").exists() {
+                std::fs::write(folder.join("github-retried"), b"called").unwrap();
+                std::process::exit(1);
+            }
+            let mut parent = std::net::TcpStream::connect(
+                std::fs::read_to_string(folder.join("child-address")).unwrap(),
+            )
+            .unwrap();
+            parent.write_all(&std::process::id().to_le_bytes()).unwrap();
+            parent.read_exact(&mut [0]).unwrap();
+            let _helper = std::process::Command::new(&exe)
+                .arg("hold-output")
+                .spawn()
+                .unwrap();
+            println!("offline-fixture-token");
+            return;
+        }
         if args == ["auth", "token", "--hostname", "github.com"]
             || args == ["auth", "token"]
-            || (stage == "origin-output" && args == ["hold-output"])
+            || (stage.ends_with("-output") && args == ["hold-output"])
         {
             let mut socket = std::net::TcpStream::connect(
                 std::fs::read_to_string(folder.join("child-address")).unwrap(),

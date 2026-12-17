@@ -350,19 +350,23 @@ fn gt_logins_with_cancel(cwd: &Path, cancelled: &dyn Fn() -> bool) -> Result<Vec
     if status.code != Some(0) {
         // With --json gt exits 0 even signed out. One that also rejects `version` is another
         // program of that name, such as Graphite's CLI.
-        return Err(
-            if run_with_cancel("gt", cwd, &["version"], None, cancelled)?.code == Some(0) {
-                failure(
-                    "failed",
-                    "`gt auth status` failed. Run it on the T3 Code server to see what gt reports.",
-                )
-            } else {
-                failure(
-                    "missing-tool",
-                    "The `gt` on this server's PATH is not the Gitea CLI. Install Forgejo CLI (`fj` 0.6 or later) or Gitea CLI (`gt` 2.0 or later) and retry.",
-                )
-            },
-        );
+        let mut command = Command::new("gt");
+        command.arg("version").current_dir(cwd);
+        let version = read_output(
+            spawn_read_with_cancel(command, TIMEOUT, cancelled),
+            cancelled,
+        )?;
+        return Err(if version.code == Some(0) {
+            failure(
+                "failed",
+                "`gt auth status` failed. Run it on the T3 Code server to see what gt reports.",
+            )
+        } else {
+            failure(
+                "missing-tool",
+                "The `gt` on this server's PATH is not the Gitea CLI. Install Forgejo CLI (`fj` 0.6 or later) or Gitea CLI (`gt` 2.0 or later) and retry.",
+            )
+        });
     }
     Ok(parse_gt_logins(&status.stdout))
 }

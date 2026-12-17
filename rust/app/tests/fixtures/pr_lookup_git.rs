@@ -96,6 +96,13 @@ fn main() {
         } else if args == ["config", "--get", "branch.child.remote"] {
             println!("origin");
         } else if args == ["version"] {
+            if matches!(hold_output.as_deref(), Ok("gt-version")) {
+                assert_eq!(exe.file_stem().unwrap(), "gt");
+                start_output_holder();
+            }
+            if folder.join("gt-version-error").exists() {
+                std::process::exit(1);
+            }
             println!("fixture");
         } else if args == ["--host", &base, "whoami"] {
             assert_eq!(stage, "forgejo-fj");
@@ -110,7 +117,9 @@ fn main() {
             std::fs::write(folder.join("whoami"), b"called").unwrap();
         } else if args == ["auth", "status", "--json", "host,user,active"] {
             assert_eq!(stage, "forgejo-gt");
-            if folder.join("gt-auth-error").exists() {
+            if folder.join("gt-auth-error").exists()
+                || matches!(hold_output.as_deref(), Ok("gt-version"))
+            {
                 std::process::exit(1);
             }
             if matches!(hold_output.as_deref(), Ok("gt-auth")) {

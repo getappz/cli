@@ -1190,6 +1190,11 @@ mod tests {
     }
 
     #[test]
+    fn forgejo_gt_version_output_drain_cancels_on_final_release() {
+        run_hosted_lookup_fixtures(["gt-version-output-cancel"]);
+    }
+
+    #[test]
     fn forgejo_fj_auth_output_drain_cancels_on_final_release() {
         run_hosted_lookup_fixtures(["fj-auth-output-cancel"]);
     }
@@ -1303,6 +1308,7 @@ mod tests {
         let output_stage = match mode.as_str() {
             "fj-auth-output-cancel" => Some("fj-auth"),
             "gt-auth-output-cancel" => Some("gt-auth"),
+            "gt-version-output-cancel" => Some("gt-version"),
             "gt-output-cancel" => Some("gt-api"),
             "tanstack-auth-output-cancel" => Some("src-auth"),
             "cafe-auth-output-cancel" => Some("cafe-auth"),
@@ -1581,7 +1587,7 @@ mod tests {
                     );
                 }
             } else if let Some(stage) = output_stage {
-                let auth_output_held = stage == "gt-auth";
+                let auth_output_held = matches!(stage, "gt-auth" | "gt-version");
                 assert_eq!(folder.join("gt-api").exists(), !auth_output_held);
                 for file in ["hold-output", "child-address"] {
                     std::fs::remove_file(folder.join(file)).unwrap();
@@ -1610,6 +1616,15 @@ mod tests {
                         .as_deref(),
                     Some(error)
                 );
+                if stage == "gt-version" {
+                    std::fs::write(folder.join("gt-version-error"), b"expected").unwrap();
+                    assert_eq!(
+                        find(&folder, &lookup).err().as_deref(),
+                        Some(
+                            "The `gt` on this server's PATH is not the Gitea CLI. Install Forgejo CLI (`fj` 0.6 or later) or Gitea CLI (`gt` 2.0 or later) and retry."
+                        )
+                    );
+                }
             }
             return;
         }

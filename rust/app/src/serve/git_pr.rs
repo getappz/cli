@@ -1196,7 +1196,10 @@ mod tests {
 
     #[test]
     fn forgejo_fj_version_output_drain_cancels_on_final_release() {
-        run_hosted_lookup_fixtures(["fj-version-output-cancel"]);
+        run_hosted_lookup_fixtures([
+            "fj-version-output-cancel",
+            "fj-ambiguous-version-output-cancel",
+        ]);
     }
 
     #[test]
@@ -1310,9 +1313,10 @@ mod tests {
         }
         let cancel_final = mode.ends_with("-cancel");
         let credential = mode.contains("-auth-");
+        let ambiguous = mode == "fj-ambiguous-version-output-cancel";
         let output_stage = match mode.as_str() {
             "fj-auth-output-cancel" => Some("fj-auth"),
-            "fj-version-output-cancel" => Some("fj-version"),
+            "fj-version-output-cancel" | "fj-ambiguous-version-output-cancel" => Some("fj-version"),
             "gt-auth-output-cancel" => Some("gt-auth"),
             "gt-version-output-cancel" => Some("gt-version"),
             "gt-output-cancel" => Some("gt-api"),
@@ -1351,7 +1355,12 @@ mod tests {
             );
             return;
         }
-        let base = format!("http://{}", listener.local_addr().unwrap());
+        let address = listener.local_addr().unwrap();
+        let base = if ambiguous {
+            format!("http://localhost:{}", address.port())
+        } else {
+            format!("http://{address}")
+        };
         std::fs::write(
             folder.join("blocked-stage"),
             match mode {
@@ -1410,7 +1419,16 @@ mod tests {
             std::fs::write(folder.join("hold-output"), stage).unwrap();
         }
         if output_stage == Some("fj-version") {
-            std::fs::write(keys.as_ref().unwrap(), b"invalid").unwrap();
+            let keys = keys.as_ref().unwrap();
+            if ambiguous {
+                let mut stored: Value =
+                    serde_json::from_slice(&std::fs::read(keys).unwrap()).unwrap();
+                let alias = base.strip_prefix("http://").unwrap().to_ascii_uppercase();
+                stored["hosts"][alias] = json!({"token":"offline-fixture"});
+                std::fs::write(keys, stored.to_string()).unwrap();
+            } else {
+                std::fs::write(keys, b"invalid").unwrap();
+            }
         }
         if mutation {
             std::fs::write(folder.join("mutation"), b"expected").unwrap();
@@ -1576,13 +1594,21 @@ mod tests {
                 assert!(!folder.join("whoami").exists());
                 assert!(!folder.join("gt-api").exists());
                 std::fs::remove_file(folder.join("hold-output")).unwrap();
-                std::fs::write(folder.join("fj-version-error"), b"expected").unwrap();
+                std::fs::write(
+                    folder.join("fj-version-retry"),
+                    if ambiguous { b"0" } else { b"1" },
+                )
+                .unwrap();
                 assert_eq!(load(&folder, &lookup, &key).pr, json!({"number": 37}));
                 assert!(folder.join("fj-version-retried").exists());
                 assert_eq!(CACHE.lock().unwrap().entries[&key].failures, 3);
                 assert_eq!(
                     find(&folder, &lookup).err().as_deref(),
-                    Some("fj authentication storage is invalid. Authenticate again with fj.")
+                    Some(if ambiguous {
+                        "Multiple fj logins match this repository. Specify its full server URL."
+                    } else {
+                        "fj authentication storage is invalid. Authenticate again with fj."
+                    })
                 );
                 std::fs::remove_file(keys.unwrap()).unwrap();
                 std::fs::remove_file(folder.join("child-address")).unwrap();

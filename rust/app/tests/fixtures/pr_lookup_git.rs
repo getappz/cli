@@ -100,10 +100,10 @@ fn main() {
                 assert_eq!(exe.file_stem().unwrap(), "fj");
                 start_output_holder();
             }
-            if folder.join("fj-version-error").exists() {
+            if let Ok(code) = std::fs::read_to_string(folder.join("fj-version-retry")) {
                 assert_eq!(exe.file_stem().unwrap(), "fj");
                 std::fs::write(folder.join("fj-version-retried"), b"called").unwrap();
-                std::process::exit(1);
+                std::process::exit(code.parse().unwrap());
             }
             if matches!(hold_output.as_deref(), Ok("gt-version")) {
                 assert_eq!(exe.file_stem().unwrap(), "gt");

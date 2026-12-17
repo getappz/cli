@@ -391,6 +391,15 @@ fn fj_absent(cwd: &Path) -> bool {
     matches!(run("fj", cwd, &["version"], None), Err(gone) if gone.reason == "missing-tool")
 }
 
+fn fj_version_with_cancel(cwd: &Path, cancelled: &dyn Fn() -> bool) -> Result<Ran, Failure> {
+    let mut command = Command::new("fj");
+    command.arg("version").current_dir(cwd);
+    read_output(
+        spawn_read_with_cancel(command, TIMEOUT, cancelled),
+        cancelled,
+    )
+}
+
 fn hostname(url: &str) -> Option<String> {
     let url = Url::parse(url).ok()?;
     Some(url.host_str()?.to_ascii_lowercase())
@@ -539,12 +548,7 @@ fn resolve(
     let fj = match keys {
         Ok(keys) => fj_logins(&keys, remote_url.as_deref()),
         Err(unreadable) => {
-            let mut command = Command::new("fj");
-            command.arg("version").current_dir(cwd);
-            let version = read_output(
-                spawn_read_with_cancel(command, TIMEOUT, cancelled),
-                cancelled,
-            );
+            let version = fj_version_with_cancel(cwd, cancelled);
             if cancelled() {
                 return Err(failure("failed", "git command canceled"));
             }
@@ -560,7 +564,7 @@ fn resolve(
             .iter()
             .any(|one| match_login(std::slice::from_ref(one), &remote, host_only).is_some())
     {
-        match run_with_cancel("fj", cwd, &["version"], None, cancelled) {
+        match fj_version_with_cancel(cwd, cancelled) {
             Ok(_) => {
                 return Err(failure(
                     "unauthenticated",

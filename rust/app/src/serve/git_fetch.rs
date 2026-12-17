@@ -3,7 +3,7 @@
 
 use super::{
     auth::Authority,
-    git_vcs::{git_cmd, refs_digest, vcs_refresh_status},
+    git_vcs::{git_read_cancelled, refs_digest, vcs_refresh_status},
 };
 use std::{
     collections::HashMap,
@@ -176,14 +176,15 @@ fn cooldown(failures: u32) -> Duration {
 /// Fetches the upstream's remote unless that was just done or is backing off. How many times it
 /// has now failed in a row, or `None` without a remote upstream.
 fn fetch_if_stale(common: &Path, cwd: &Path, demand: Option<&Weak<()>>) -> Option<u32> {
-    let remote = upstream_remote(cwd)?;
+    let cancelled = || demand.is_some_and(|demand| demand.strong_count() == 0);
+    let remote = upstream_remote(cwd, &cancelled)?;
     let fetching = repositories()
         .entry(common.to_owned())
         .or_default()
         .fetching
         .clone();
     let mut remotes = fetching.lock().unwrap_or_else(|error| error.into_inner());
-    if demand.is_some_and(|demand| demand.strong_count() == 0) {
+    if cancelled() {
         return None;
     }
     let before = match remotes.get(&remote) {
@@ -314,12 +315,12 @@ fn quiet_git(cwd: &Path, args: &[&str]) -> Command {
 }
 
 /// The remote the current branch's upstream is on, unless that is a local branch.
-fn upstream_remote(cwd: &Path) -> Option<String> {
+fn upstream_remote(cwd: &Path, cancelled: &dyn Fn() -> bool) -> Option<String> {
     let read = |args: &[&str]| {
-        let (0, out, _) = git_cmd(cwd, args).ok()? else {
-            return None;
-        };
-        Some(out.trim().to_owned()).filter(|out| !out.is_empty())
+        let output = git_read_cancelled(cwd, args, cancelled).ok()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let value = stdout.trim();
+        (output.status.success() && !value.is_empty()).then(|| value.to_owned())
     };
     let head = read(&["symbolic-ref", "--quiet", "HEAD"])?;
     read(&["for-each-ref", "--format=%(upstream:remotename)", &head]).filter(|remote| remote != ".")
@@ -327,7 +328,7 @@ fn upstream_remote(cwd: &Path) -> Option<String> {
 
 /// `None` when the branch has no remote upstream, else whether the fetch worked.
 pub(super) fn fetch(cwd: &Path) -> Option<bool> {
-    upstream_remote(cwd).map(|remote| fetch_remote(cwd, &remote))
+    upstream_remote(cwd, &|| false).map(|remote| fetch_remote(cwd, &remote))
 }
 
 fn fetch_remote(cwd: &Path, remote: &str) -> bool {
@@ -388,7 +389,121 @@ fn wait_for_fetch_with_demand(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::serve::git_vcs::git_cmd;
     use serde_json::json;
+
+    #[test]
+    fn final_fetch_demand_cancels_upstream_discovery() {
+        let fixture = tempfile::tempdir().unwrap();
+        let fake_git = fixture
+            .path()
+            .join(format!("git{}", std::env::consts::EXE_SUFFIX));
+        assert!(
+            Command::new("rustc")
+                .args(["--edition", "2024"])
+                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pr_lookup_git.rs"))
+                .arg("-o")
+                .arg(fake_git)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.env_clear();
+        for name in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        let output = command
+            .args([
+                "--ignored",
+                "--exact",
+                "serve::git_fetch::tests::upstream_discovery_child_fixture",
+            ])
+            .env("PATH", fixture.path())
+            .env("T3_A2_FETCH_FIXTURE", "1")
+            .current_dir(fixture.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "process-isolated fixture for final_fetch_demand_cancels_upstream_discovery"]
+    async fn upstream_discovery_child_fixture() {
+        use std::io::{Read, Write};
+
+        if std::env::var_os("T3_A2_FETCH_FIXTURE").is_none() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path();
+        let stage = cwd.join("blocked-stage");
+        std::fs::write(&stage, "fetch-upstream-held").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        std::fs::write(
+            cwd.join("child-address"),
+            listener.local_addr().unwrap().to_string(),
+        )
+        .unwrap();
+        let first = retain(cwd);
+        let survivor = retain(cwd);
+        let demand = Arc::downgrade(&first);
+        let (done, result) = mpsc::channel();
+        let folder = cwd.to_owned();
+        let worker = std::thread::spawn(move || {
+            done.send(fetch_if_stale(&folder, &folder, Some(&demand)))
+                .unwrap();
+        });
+        let guard = Duration::from_secs(5);
+        let (socket, _) = tokio::time::timeout(guard, listener.accept())
+            .await
+            .expect("upstream discovery Git did not start")
+            .unwrap();
+        let mut socket = socket.into_std().unwrap();
+        socket.set_nonblocking(false).unwrap();
+        socket.set_read_timeout(Some(guard)).unwrap();
+        let mut started = [0; 7];
+        socket.read_exact(&mut started).unwrap();
+        assert_eq!(&started, b"started");
+        drop(first);
+        socket.write_all(b"p").unwrap();
+        let mut alive = [0; 5];
+        socket.read_exact(&mut alive).unwrap();
+        assert_eq!(&alive, b"alive");
+        drop(survivor);
+        let cancelled = result.recv_timeout(guard);
+        if cancelled.is_err() {
+            let _ = socket.write_all(b"x");
+        }
+        worker.join().unwrap();
+        assert_eq!(
+            cancelled.expect("upstream discovery survived final release"),
+            None
+        );
+        let closed = socket.read(&mut [0]);
+        assert!(
+            matches!(closed, Ok(0))
+                || closed.is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionReset)
+        );
+        let fetching = repositories().get(cwd).unwrap().fetching.clone();
+        assert!(fetching.lock().unwrap().is_empty());
+
+        let retry = retain(cwd);
+        let demand = Arc::downgrade(&retry);
+        std::fs::write(&stage, "fetch-upstream-error").unwrap();
+        assert_eq!(fetch_if_stale(cwd, cwd, Some(&demand)), None);
+        assert!(fetching.lock().unwrap().is_empty());
+        std::fs::write(&stage, "fetch-upstream-retry").unwrap();
+        assert_eq!(fetch_if_stale(cwd, cwd, Some(&demand)), Some(0));
+        assert_eq!(fetching.lock().unwrap()["origin"].failures, 0);
+    }
 
     #[test]
     fn new_fetch_demand_does_not_inherit_a_released_schedule() {

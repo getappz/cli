@@ -14,6 +14,47 @@ fn main() {
     };
     let args: Vec<_> = std::env::args().skip(1).collect();
     let stage = std::fs::read_to_string(folder.join("blocked-stage")).unwrap();
+    if stage.starts_with("fetch-upstream") {
+        if args == ["symbolic-ref", "--quiet", "HEAD"] {
+            println!("refs/heads/main");
+        } else if args
+            == [
+                "for-each-ref",
+                "--format=%(upstream:remotename)",
+                "refs/heads/main",
+            ]
+        {
+            if stage == "fetch-upstream-error" {
+                std::process::exit(1);
+            }
+            if stage == "fetch-upstream-held" {
+                let mut socket = std::net::TcpStream::connect(
+                    std::fs::read_to_string(folder.join("child-address")).unwrap(),
+                )
+                .unwrap();
+                socket.write_all(b"started").unwrap();
+                let mut release = [0];
+                socket.read_exact(&mut release).unwrap();
+                assert_eq!(&release, b"p");
+                socket.write_all(b"alive").unwrap();
+                socket.read_exact(&mut release).unwrap();
+            }
+            println!("origin");
+        } else {
+            assert_eq!(
+                args,
+                [
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    "--",
+                    "origin"
+                ]
+            );
+        }
+        return;
+    }
     if stage.starts_with("forgejo-") || matches!(stage.as_str(), "gitcafe" | "tanstack-source") {
         let base = match stage.as_str() {
             "gitcafe" => "https://git.cafe".to_owned(),

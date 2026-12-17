@@ -538,15 +538,20 @@ fn resolve(
     let keys = read_keys();
     let fj = match keys {
         Ok(keys) => fj_logins(&keys, remote_url.as_deref()),
-        Err(_) if matches!(run_with_cancel("fj", cwd, &["version"], None, cancelled), Err(gone) if gone.reason == "missing-tool") => {
-            Vec::new()
-        }
         Err(unreadable) => {
-            return Err(if cancelled() {
-                failure("failed", "git command canceled")
-            } else {
-                unreadable
-            });
+            let mut command = Command::new("fj");
+            command.arg("version").current_dir(cwd);
+            let version = read_output(
+                spawn_read_with_cancel(command, TIMEOUT, cancelled),
+                cancelled,
+            );
+            if cancelled() {
+                return Err(failure("failed", "git command canceled"));
+            }
+            if !version.is_err_and(|error| error.reason == "missing-tool") {
+                return Err(unreadable);
+            }
+            Vec::new()
         }
     };
     let mut login = match_login(&fj, &remote, host_only);

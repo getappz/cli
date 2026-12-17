@@ -1195,6 +1195,11 @@ mod tests {
     }
 
     #[test]
+    fn forgejo_fj_version_output_drain_cancels_on_final_release() {
+        run_hosted_lookup_fixtures(["fj-version-output-cancel"]);
+    }
+
+    #[test]
     fn forgejo_fj_auth_output_drain_cancels_on_final_release() {
         run_hosted_lookup_fixtures(["fj-auth-output-cancel"]);
     }
@@ -1307,6 +1312,7 @@ mod tests {
         let credential = mode.contains("-auth-");
         let output_stage = match mode.as_str() {
             "fj-auth-output-cancel" => Some("fj-auth"),
+            "fj-version-output-cancel" => Some("fj-version"),
             "gt-auth-output-cancel" => Some("gt-auth"),
             "gt-version-output-cancel" => Some("gt-version"),
             "gt-output-cancel" => Some("gt-api"),
@@ -1318,7 +1324,9 @@ mod tests {
         let http_held = mode.starts_with("fj-http-");
         let history_wait = mode == "fj-history-lock";
         let mutation = mode == "gt-mutation";
-        let held = credential || (mode.starts_with("gt-") && !mutation);
+        let held = credential
+            || output_stage == Some("fj-version")
+            || (mode.starts_with("gt-") && !mutation);
         let mode = if tanstack_auth {
             "tanstack-source"
         } else if mode.starts_with("cafe-") {
@@ -1354,7 +1362,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(folder.join("forgejo-base"), &base).unwrap();
-        if mode == "fj" {
+        let keys = if mode == "fj" {
             let relative = if cfg!(windows) {
                 "forgejo-cli/forgejo-cli/data"
             } else if cfg!(target_os = "macos") {
@@ -1362,10 +1370,14 @@ mod tests {
             } else {
                 "forgejo-cli"
             };
-            let keys = folder.join(relative);
-            std::fs::create_dir_all(&keys).unwrap();
-            std::fs::write(keys.join("keys.json"), json!({"hosts":{base.strip_prefix("http://").unwrap():{"token":"offline-fixture"}}}).to_string()).unwrap();
-        }
+            let directory = folder.join(relative);
+            std::fs::create_dir_all(&directory).unwrap();
+            let keys = directory.join("keys.json");
+            std::fs::write(&keys, json!({"hosts":{base.strip_prefix("http://").unwrap():{"token":"offline-fixture"}}}).to_string()).unwrap();
+            Some(keys)
+        } else {
+            None
+        };
         let (forge, origin) = match mode {
             "cafe" => ("gitcafe", "https://git.cafe"),
             "tanstack-source" => (mode, "https://source.tanstack.com"),
@@ -1396,6 +1408,9 @@ mod tests {
         }
         if let Some(stage) = output_stage {
             std::fs::write(folder.join("hold-output"), stage).unwrap();
+        }
+        if output_stage == Some("fj-version") {
+            std::fs::write(keys.as_ref().unwrap(), b"invalid").unwrap();
         }
         if mutation {
             std::fs::write(folder.join("mutation"), b"expected").unwrap();
@@ -1557,6 +1572,24 @@ mod tests {
                     find(&folder, &lookup).err().as_deref(),
                     Some("Forgejo CLI command failed.")
                 );
+            } else if output_stage == Some("fj-version") {
+                assert!(!folder.join("whoami").exists());
+                assert!(!folder.join("gt-api").exists());
+                std::fs::remove_file(folder.join("hold-output")).unwrap();
+                std::fs::write(folder.join("fj-version-error"), b"expected").unwrap();
+                assert_eq!(load(&folder, &lookup, &key).pr, json!({"number": 37}));
+                assert!(folder.join("fj-version-retried").exists());
+                assert_eq!(CACHE.lock().unwrap().entries[&key].failures, 3);
+                assert_eq!(
+                    find(&folder, &lookup).err().as_deref(),
+                    Some("fj authentication storage is invalid. Authenticate again with fj.")
+                );
+                std::fs::remove_file(keys.unwrap()).unwrap();
+                std::fs::remove_file(folder.join("child-address")).unwrap();
+                std::fs::write(folder.join("blocked-stage"), b"forgejo-gt").unwrap();
+                assert!(load(&folder, &lookup, &key).pr.is_null());
+                assert!(folder.join("gt-api").exists());
+                assert_eq!(CACHE.lock().unwrap().entries[&key].failures, 0);
             } else if output_stage == Some("cafe-auth") {
                 std::fs::remove_file(folder.join("hold-output")).unwrap();
                 assert_eq!(load(&folder, &lookup, &key).pr, json!({"number": 37}));

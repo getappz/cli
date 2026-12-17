@@ -96,6 +96,15 @@ fn main() {
         } else if args == ["config", "--get", "branch.child.remote"] {
             println!("origin");
         } else if args == ["version"] {
+            if matches!(hold_output.as_deref(), Ok("fj-version")) {
+                assert_eq!(exe.file_stem().unwrap(), "fj");
+                start_output_holder();
+            }
+            if folder.join("fj-version-error").exists() {
+                assert_eq!(exe.file_stem().unwrap(), "fj");
+                std::fs::write(folder.join("fj-version-retried"), b"called").unwrap();
+                std::process::exit(1);
+            }
             if matches!(hold_output.as_deref(), Ok("gt-version")) {
                 assert_eq!(exe.file_stem().unwrap(), "gt");
                 start_output_holder();

@@ -1190,6 +1190,11 @@ mod tests {
     }
 
     #[test]
+    fn origin_auth_output_drain_cancels_on_final_release() {
+        run_hosted_lookup_fixtures(["origin-auth-output-cancel"]);
+    }
+
+    #[test]
     fn forgejo_history_wait_cancels_on_final_release() {
         run_hosted_lookup_fixtures(["fj-history-lock"]);
     }
@@ -1215,7 +1220,7 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        for name in ["fj", "gt", "cafe", "src"] {
+        for name in ["fj", "gt", "cafe", "src", "origin"] {
             std::fs::copy(
                 &exe,
                 dir.path()
@@ -1276,6 +1281,13 @@ mod tests {
         let Ok(mode) = std::env::var("T3_A2_FORGEJO_FIXTURE") else {
             return;
         };
+        if mode == "origin-auth-output-cancel" {
+            output_drain_fixture(
+                "origin-output",
+                "Not signed in to Cursor Origin. Run `origin auth login`.",
+            );
+            return;
+        }
         let cancel_final = mode.ends_with("-cancel");
         let credential = mode.contains("-auth-");
         let output_stage = match mode.as_str() {
@@ -2348,6 +2360,10 @@ mod tests {
         }
         std::fs::write(folder.join("retry"), "denied").unwrap();
         assert_eq!(find(&folder, &lookup).err().as_deref(), Some(auth_failure));
+        if stage == "origin-output" {
+            assert!(folder.join("origin-retried").exists());
+            return;
+        }
         std::fs::write(folder.join("retry"), "success").unwrap();
         assert!(load(&folder, &lookup, &key).pr.is_null());
         assert_eq!(CACHE.lock().unwrap().entries[&key].failures, 0);

@@ -456,7 +456,7 @@ fn origin_token(cwd: &Path, cancelled: &dyn Fn() -> bool) -> Result<String, Stri
         .args(["auth", "token"])
         .current_dir(cwd)
         .env("NO_COLOR", "1");
-    let output = gitlab::spawn_with_cancel(command, None, Duration::from_secs(30), cancelled)
+    let output = gitlab::spawn_read_with_cancel(command, Duration::from_secs(30), cancelled)
         .map_err(|_| {
             if cancelled() {
                 "git command canceled"

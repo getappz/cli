@@ -177,8 +177,11 @@ fn main() {
         }
         std::process::exit(1);
     }
-    if matches!(stage.as_str(), "github-token" | "origin-token") {
-        let remote = if stage == "origin-token" {
+    if matches!(
+        stage.as_str(),
+        "github-token" | "origin-token" | "origin-output"
+    ) {
+        let remote = if stage.starts_with("origin-") {
             "https://origin.cursor.com/fixture/repository.git"
         } else {
             "https://github.com/fixture/repository.git"
@@ -199,7 +202,21 @@ fn main() {
             println!("origin");
             return;
         }
-        if args == ["auth", "token", "--hostname", "github.com"] || args == ["auth", "token"] {
+        if stage == "origin-output" && args == ["auth", "token"] {
+            if folder.join("retry").exists() {
+                std::fs::write(folder.join("origin-retried"), b"called").unwrap();
+            } else {
+                let _helper = std::process::Command::new(&exe)
+                    .arg("hold-output")
+                    .spawn()
+                    .unwrap();
+            }
+            std::process::exit(1);
+        }
+        if args == ["auth", "token", "--hostname", "github.com"]
+            || args == ["auth", "token"]
+            || (stage == "origin-output" && args == ["hold-output"])
+        {
             let mut socket = std::net::TcpStream::connect(
                 std::fs::read_to_string(folder.join("child-address")).unwrap(),
             )

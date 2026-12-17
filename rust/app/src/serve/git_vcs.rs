@@ -1,3 +1,4 @@
+use super::issues::gitlab::{ReadCommandError, spawn_read_with_limit};
 use super::{git_branch, git_pr};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
@@ -7,7 +8,7 @@ use std::{
     fs,
     io::{Read, Seek, Write},
     path::{Component, Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, Output, Stdio},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
 };
@@ -85,12 +86,34 @@ pub(super) fn git_run_cancelled(
             })
             .map_err(|e| format!("Failed to prepare git input: {e}"))?,
     };
+    let mut cmd = git_command(cwd, args);
+    cmd.stdin(input)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(index) = index {
+        cmd.env("GIT_INDEX_FILE", index);
+    }
+    command_output(&mut cmd, timeout, cancelled)
+}
+
+pub(super) fn git_read_cancelled(
+    cwd: &Path,
+    args: &[&str],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Output, ReadCommandError> {
+    spawn_read_with_limit(
+        git_command(cwd, args),
+        None,
+        GIT_CMD_TIMEOUT,
+        GIT_OUTPUT_LIMIT,
+        cancelled,
+    )
+}
+
+fn git_command(cwd: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
     cmd.args(args)
         .current_dir(cwd)
-        .stdin(input)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .env("GIT_TERMINAL_PROMPT", "0");
     for key in [
         "GIT_DIR",
@@ -100,10 +123,7 @@ pub(super) fn git_run_cancelled(
     ] {
         cmd.env_remove(key);
     }
-    if let Some(index) = index {
-        cmd.env("GIT_INDEX_FILE", index);
-    }
-    command_output(&mut cmd, timeout, cancelled)
+    cmd
 }
 
 pub(super) fn command_output(

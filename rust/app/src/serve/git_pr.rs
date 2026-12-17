@@ -4,7 +4,7 @@
 mod forges;
 mod hosted;
 
-use super::git_vcs::{git_cmd, remote_url};
+use super::git_vcs::{git_cmd, git_read_cancelled, remote_url};
 use super::pull_requests::{github_graphql, github_read, github_token_with_cancel};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
@@ -820,20 +820,12 @@ fn fetch_remotes_with_cancel(
     cwd: &Path,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<(String, String)>, String> {
-    let read = super::git_vcs::git_run_cancelled(
-        cwd,
-        &["remote", "-v"],
-        None,
-        None,
-        Duration::from_secs(60),
-        cancelled,
-    );
-    let out = match read {
-        Ok((0, out, _)) => out,
+    let out = match git_read_cancelled(cwd, &["remote", "-v"], cancelled) {
+        Ok(output) if output.status.success() => output.stdout,
         _ if cancelled() => return Err("git command canceled".into()),
         _ => return Ok(Vec::new()),
     };
-    Ok(out
+    Ok(String::from_utf8_lossy(&out)
         .lines()
         .filter_map(|line| {
             let mut parts = line.split_whitespace();
@@ -1190,6 +1182,11 @@ mod tests {
     }
 
     #[test]
+    fn pre_provider_remote_output_drain_cancels_on_final_release() {
+        run_hosted_lookup_fixtures(["gt-pre-provider-remote-output-cancel"]);
+    }
+
+    #[test]
     fn forgejo_gt_auth_output_drain_cancels_on_final_release() {
         run_hosted_lookup_fixtures(["gt-auth-output-cancel"]);
     }
@@ -1326,6 +1323,7 @@ mod tests {
             "gt-version-output-cancel" => Some("gt-version"),
             "gt-output-cancel" => Some("gt-api"),
             "gt-git-remote-output-cancel" => Some("git-remote"),
+            "gt-pre-provider-remote-output-cancel" => Some("pre-provider-remote"),
             "tanstack-auth-output-cancel" => Some("src-auth"),
             "cafe-auth-output-cancel" => Some("cafe-auth"),
             _ => None,

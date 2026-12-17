@@ -91,7 +91,9 @@ fn main() {
         }
         if args == ["remote", "-v"] {
             println!("origin {remote} (fetch)");
-            if matches!(hold_output.as_deref(), Ok("git-remote")) {
+            if matches!(hold_output.as_deref(), Ok("pre-provider-remote")) {
+                start_output_holder();
+            } else if matches!(hold_output.as_deref(), Ok("git-remote")) {
                 // Let initial PR discovery finish before holding Forgejo's own remote scan.
                 let listed = folder.join("remote-listed");
                 if listed.exists() {

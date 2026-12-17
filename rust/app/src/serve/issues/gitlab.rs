@@ -137,7 +137,10 @@ pub(in crate::serve) fn spawn_with_cancel(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|_| true)?;
-    let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    let (out, err) = (
+        drain(child.stdout.take(), OUTPUT_LIMIT),
+        drain(child.stderr.take(), OUTPUT_LIMIT),
+    );
     let deadline = Instant::now() + timeout;
     let status = loop {
         if cancelled() {
@@ -164,11 +167,11 @@ pub(in crate::serve) fn spawn_with_cancel(
     })
 }
 
-fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+fn drain(pipe: Option<impl Read + Send + 'static>, limit: u64) -> std::thread::JoinHandle<Vec<u8>> {
     std::thread::spawn(move || {
         let mut all = Vec::new();
         if let Some(pipe) = pipe {
-            let _ = pipe.take(OUTPUT_LIMIT).read_to_end(&mut all);
+            let _ = pipe.take(limit).read_to_end(&mut all);
         }
         all
     })
@@ -201,9 +204,19 @@ pub(in crate::serve) enum ReadCommandError {
 }
 
 pub(in crate::serve) fn spawn_read(
+    command: Command,
+    input: Option<&str>,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Output, ReadCommandError> {
+    spawn_read_with_limit(command, input, timeout, OUTPUT_LIMIT, cancelled)
+}
+
+pub(in crate::serve) fn spawn_read_with_limit(
     mut command: Command,
     input: Option<&str>,
     timeout: Duration,
+    limit: u64,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Output, ReadCommandError> {
     if cancelled() {
@@ -215,7 +228,10 @@ pub(in crate::serve) fn spawn_read(
         .stderr(Stdio::piped());
     let mut tree = Tree::new(&mut command).map_err(ReadCommandError::Spawn)?;
     let child = tree.child_mut();
-    let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    let (out, err) = (
+        drain(child.stdout.take(), limit),
+        drain(child.stderr.take(), limit),
+    );
     let deadline = Instant::now() + timeout;
     let status = loop {
         if cancelled() {

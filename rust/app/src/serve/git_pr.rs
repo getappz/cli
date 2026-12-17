@@ -1185,6 +1185,11 @@ mod tests {
     }
 
     #[test]
+    fn forgejo_git_remote_output_drain_cancels_on_final_release() {
+        run_hosted_lookup_fixtures(["gt-git-remote-output-cancel"]);
+    }
+
+    #[test]
     fn forgejo_gt_auth_output_drain_cancels_on_final_release() {
         run_hosted_lookup_fixtures(["gt-auth-output-cancel"]);
     }
@@ -1320,6 +1325,7 @@ mod tests {
             "gt-auth-output-cancel" => Some("gt-auth"),
             "gt-version-output-cancel" => Some("gt-version"),
             "gt-output-cancel" => Some("gt-api"),
+            "gt-git-remote-output-cancel" => Some("git-remote"),
             "tanstack-auth-output-cancel" => Some("src-auth"),
             "cafe-auth-output-cancel" => Some("cafe-auth"),
             _ => None,
@@ -1647,11 +1653,12 @@ mod tests {
                 }
             } else if let Some(stage) = output_stage {
                 let auth_output_held = matches!(stage, "gt-auth" | "gt-version");
-                assert_eq!(folder.join("gt-api").exists(), !auth_output_held);
+                let api_started = stage == "gt-api";
+                assert_eq!(folder.join("gt-api").exists(), api_started);
                 for file in ["hold-output", "child-address"] {
                     std::fs::remove_file(folder.join(file)).unwrap();
                 }
-                if !auth_output_held {
+                if api_started {
                     std::fs::remove_file(folder.join("gt-api")).unwrap();
                 }
                 assert!(load(&folder, &lookup, &key).pr.is_null());

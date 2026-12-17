@@ -532,7 +532,12 @@ fn resolve(
     host_only: bool,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Server, Failure> {
-    let listing = run_with_cancel("git", cwd, &["remote", "-v"], None, cancelled)?;
+    let mut command = Command::new("git");
+    command.args(["remote", "-v"]).current_dir(cwd);
+    let listing = read_output(
+        spawn_read_with_cancel(command, TIMEOUT, cancelled),
+        cancelled,
+    )?;
     let remote_url = remote_of(&listing.stdout, host);
     let mut remote = remote_url
         .as_deref()

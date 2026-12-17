@@ -91,6 +91,15 @@ fn main() {
         }
         if args == ["remote", "-v"] {
             println!("origin {remote} (fetch)");
+            if matches!(hold_output.as_deref(), Ok("git-remote")) {
+                // Let initial PR discovery finish before holding Forgejo's own remote scan.
+                let listed = folder.join("remote-listed");
+                if listed.exists() {
+                    start_output_holder();
+                } else {
+                    std::fs::write(listed, b"called").unwrap();
+                }
+            }
         } else if args == ["remote", "get-url", "origin"] {
             println!("{remote}");
         } else if args == ["config", "--get", "branch.child.remote"] {

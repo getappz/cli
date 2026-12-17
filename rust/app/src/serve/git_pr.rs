@@ -1175,6 +1175,11 @@ mod tests {
     }
 
     #[test]
+    fn gitcafe_auth_output_drain_cancels_on_final_release() {
+        run_hosted_lookup_fixtures(["cafe-auth-output-cancel"]);
+    }
+
+    #[test]
     fn forgejo_gt_output_drain_cancels_on_final_release() {
         run_hosted_lookup_fixtures(["gt-output-cancel"]);
     }
@@ -1294,6 +1299,7 @@ mod tests {
             "gt-auth-output-cancel" => Some("gt-auth"),
             "gt-output-cancel" => Some("gt-api"),
             "tanstack-auth-output-cancel" => Some("src-auth"),
+            "cafe-auth-output-cancel" => Some("cafe-auth"),
             _ => None,
         };
         let tanstack_auth = mode.starts_with("tanstack-auth-");
@@ -1529,7 +1535,18 @@ mod tests {
                 assert_eq!(entry.found.head_sha.as_deref(), Some("remembered"));
             }
             drop(cache);
-            if tanstack_auth && cancel_final {
+            if output_stage == Some("cafe-auth") {
+                std::fs::remove_file(folder.join("hold-output")).unwrap();
+                assert_eq!(load(&folder, &lookup, &key).pr, json!({"number": 37}));
+                assert!(folder.join("cafe-retried").exists());
+                assert_eq!(CACHE.lock().unwrap().entries[&key].failures, 3);
+                assert_eq!(
+                    find(&folder, &lookup).err().as_deref(),
+                    Some(
+                        "No GitCafe credential for git.cafe: run `cafe auth login --host https://git.cafe/api`."
+                    )
+                );
+            } else if tanstack_auth && cancel_final {
                 let marker = if output_stage.is_some() {
                     "hold-output"
                 } else {

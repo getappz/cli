@@ -1,6 +1,6 @@
 //! GitCafe's issues over its REST API, read-only, as `packages/source-control-gitcafe`'s
 //! `GitCafeIssueTracker`, `GitCafeApi` and `GitCafeCredentials` read them.
-use super::gitlab::spawn_with_cancel;
+use super::gitlab::spawn_read_with_input;
 use super::linear::{Api as Call, Failure};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -102,7 +102,7 @@ fn cli_token(program: &str, host: &str, cancelled: &dyn Fn() -> bool) -> Result<
         .args(["auth", "http", "credential", "--host", &api, "get"])
         .env("CAFE_NO_UPDATE_CHECK", "1");
     let input = format!("protocol=https\nhost={host}\n\n");
-    let output = spawn_with_cancel(command, Some(&input), Duration::from_secs(10), cancelled).map_err(|missing| {
+    let output = spawn_read_with_input(command, Some(&input), Duration::from_secs(10), cancelled).map_err(|missing| {
         if missing {
             failure(
                 "missing-tool",

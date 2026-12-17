@@ -46,8 +46,8 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        let hold_auth = folder.join("hold-auth").exists()
-            && (args
+        let cafe_auth = stage == "gitcafe"
+            && args
                 == [
                     "auth",
                     "http",
@@ -55,17 +55,28 @@ fn main() {
                     "--host",
                     "https://git.cafe/api",
                     "get",
-                ]
+                ];
+        let hold_auth = folder.join("hold-auth").exists();
+        if cafe_auth {
+            let mut input = String::new();
+            std::io::stdin().read_to_string(&mut input).unwrap();
+            assert_eq!(input, "protocol=https\nhost=git.cafe\n\n");
+            assert_eq!(std::env::var("CAFE_NO_UPDATE_CHECK").unwrap(), "1");
+            if matches!(hold_output.as_deref(), Ok("cafe-auth")) {
+                start_output_holder();
+                std::process::exit(1);
+            }
+            if !hold_auth {
+                std::fs::write(folder.join("cafe-retried"), b"called").unwrap();
+                std::process::exit(1);
+            }
+        }
+        let hold_auth = hold_auth
+            && (cafe_auth
                 || args == ["--host", &base, "whoami"]
                 || args == ["auth", "status", "--json", "host,user,active"]
                 || src_auth);
         if hold_auth || args == ["hold-output"] {
-            if hold_auth && stage == "gitcafe" {
-                let mut input = String::new();
-                std::io::stdin().read_to_string(&mut input).unwrap();
-                assert_eq!(input, "protocol=https\nhost=git.cafe\n\n");
-                assert_eq!(std::env::var("CAFE_NO_UPDATE_CHECK").unwrap(), "1");
-            }
             let mut socket = std::net::TcpStream::connect(
                 std::fs::read_to_string(folder.join("child-address")).unwrap(),
             )

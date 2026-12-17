@@ -107,6 +107,19 @@ fn command(host: &str, cwd: &Path, path: &str, options: &Value, default_host: &s
     command
 }
 
+fn command_input(input: Option<&str>) -> std::io::Result<Stdio> {
+    // A file, so that a large input cannot deadlock against the output pipes.
+    match input {
+        None => Ok(Stdio::null()),
+        Some(input) => {
+            let mut file = tempfile::tempfile()?;
+            file.write_all(input.as_bytes())?;
+            file.rewind()?;
+            Ok(file.into())
+        }
+    }
+}
+
 /// Runs a CLI with `input` on stdin, bounded in time and output. `Err(true)` means the program
 /// is not there to run.
 pub(in crate::serve) fn spawn_with_cancel(
@@ -118,19 +131,8 @@ pub(in crate::serve) fn spawn_with_cancel(
     if cancelled() {
         return Err(false);
     }
-    // A file, so that a large input cannot deadlock against the output pipes.
-    let input = match input {
-        None => Stdio::null(),
-        Some(input) => tempfile::tempfile()
-            .and_then(|mut file| {
-                file.write_all(input.as_bytes())?;
-                file.rewind()?;
-                Ok(file.into())
-            })
-            .map_err(|_| false)?,
-    };
     let mut child = command
-        .stdin(input)
+        .stdin(command_input(input).map_err(|_| false)?)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -173,7 +175,16 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Ve
 }
 
 pub(in crate::serve) fn spawn_read_with_cancel(
+    command: Command,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Output, bool> {
+    spawn_read_with_input(command, None, timeout, cancelled)
+}
+
+pub(in crate::serve) fn spawn_read_with_input(
     mut command: Command,
+    input: Option<&str>,
     timeout: Duration,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Output, bool> {
@@ -181,7 +192,7 @@ pub(in crate::serve) fn spawn_read_with_cancel(
         return Err(false);
     }
     command
-        .stdin(Stdio::null())
+        .stdin(command_input(input).map_err(|_| false)?)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut tree = Tree::new(&mut command).map_err(|_| true)?;

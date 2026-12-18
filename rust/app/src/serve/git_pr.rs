@@ -594,16 +594,16 @@ impl Checkout<'_> {
         let found = if exact.is_empty() {
             let mut behind = Vec::new();
             for (name, oid) in &pushed {
-                match super::git_vcs::git_run_cancelled(
+                let code = git_read_cancelled(
                     self.cwd,
                     &["merge-base", "--is-ancestor", oid, &local],
-                    None,
-                    None,
-                    Duration::from_secs(60),
                     cancelled,
-                ) {
-                    Ok((0, _, _)) => behind.push(*name),
-                    Ok((1, _, _)) => {}
+                )
+                .ok()
+                .and_then(|output| output.status.code());
+                match code {
+                    Some(0) => behind.push(*name),
+                    Some(1) => {}
                     _ if cancelled() => return Err("git command canceled".into()),
                     _ => return Ok(None),
                 }
@@ -1220,6 +1220,12 @@ mod tests {
         run_hosted_lookup_fixtures(["checkout-remote-url-output-cancel"]);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn published_ancestry_drain_cancels_on_final_release() {
+        run_hosted_lookup_fixtures(["published-ancestry-output-cancel"]);
+    }
+
     #[test]
     fn forgejo_history_wait_cancels_on_final_release() {
         run_hosted_lookup_fixtures(["fj-history-lock"]);
@@ -1255,7 +1261,10 @@ mod tests {
             .unwrap();
         }
         for mode in modes {
-            if mode == "checkout-remote-url-output-cancel" {
+            if matches!(
+                mode,
+                "checkout-remote-url-output-cancel" | "published-ancestry-output-cancel"
+            ) {
                 std::fs::copy(
                     &exe,
                     dir.path()
@@ -1315,9 +1324,16 @@ mod tests {
         let Ok(mode) = std::env::var("T3_A2_FORGEJO_FIXTURE") else {
             return;
         };
-        if mode == "checkout-remote-url-output-cancel" {
+        if matches!(
+            mode.as_str(),
+            "checkout-remote-url-output-cancel" | "published-ancestry-output-cancel"
+        ) {
             output_drain_fixture(
-                "gitlab-head-url-output",
+                if mode == "published-ancestry-output-cancel" {
+                    "gitlab-ancestry-output"
+                } else {
+                    "gitlab-head-url-output"
+                },
                 "GitLab CLI is not authenticated. Run `glab auth login` and retry.",
             );
             return;
@@ -2414,19 +2430,27 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let folder = std::fs::canonicalize(dir.path()).unwrap();
-        let wait_for_parent = matches!(stage, "github-output" | "gitlab-head-url-output");
+        let wait_for_parent = matches!(
+            stage,
+            "github-output" | "gitlab-head-url-output" | "gitlab-ancestry-output"
+        );
         if stage == "github-output" {
             let fixture_dir = std::env::split_paths(&std::env::var_os("PATH").unwrap())
                 .next()
                 .unwrap();
             std::fs::write(fixture_dir.join("fixture-target"), folder.to_str().unwrap()).unwrap();
         }
+        let upstream = (stage != "gitlab-ancestry-output").then(|| "origin/child".to_owned());
+        let key = format!(
+            "{}\0child\0{}\0",
+            folder.display(),
+            upstream.as_deref().unwrap_or_default()
+        );
         let lookup = Lookup {
             branch: "child".into(),
-            upstream: Some("origin/child".into()),
+            upstream,
             default: None,
         };
-        let key = format!("{}\0child\0origin/child\0", folder.display());
         let first = retain(&folder);
         let survivor = retain(&folder);
         let owner = Arc::new(());

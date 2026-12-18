@@ -360,7 +360,12 @@ fn main() {
     }
     if matches!(
         stage.as_str(),
-        "gitlab-list" | "gitlab-output" | "gitlab-head-url-output" | "azure-list" | "azure-output"
+        "gitlab-list"
+            | "gitlab-output"
+            | "gitlab-head-url-output"
+            | "gitlab-ancestry-output"
+            | "azure-list"
+            | "azure-output"
     ) {
         let azure = stage.starts_with("azure-");
         let remote = if azure {
@@ -372,25 +377,48 @@ fn main() {
             println!("origin {remote} (fetch)");
             return;
         }
-        if args == ["remote", "get-url", "origin"] {
-            if stage == "gitlab-head-url-output" {
-                match std::fs::read_to_string(folder.join("retry")).as_deref() {
-                    Ok("denied") => std::process::exit(1),
-                    Ok(_) => {}
-                    Err(_) => {
-                        let mut parent = std::net::TcpStream::connect(
-                            std::fs::read_to_string(folder.join("child-address")).unwrap(),
-                        )
+        let ancestry = stage == "gitlab-ancestry-output";
+        if ancestry && args == ["rev-parse", "--verify", "--quiet", "refs/heads/child"] {
+            println!("local");
+            return;
+        }
+        if ancestry
+            && args
+                == [
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    "refs/remotes/origin/child",
+                ]
+        {
+            println!("remote");
+            return;
+        }
+        let remote_url = args == ["remote", "get-url", "origin"];
+        if (stage == "gitlab-head-url-output" && remote_url)
+            || (ancestry && args == ["merge-base", "--is-ancestor", "remote", "local"])
+        {
+            match std::fs::read_to_string(folder.join("retry")).as_deref() {
+                Ok("denied") => std::process::exit(if ancestry { 128 } else { 1 }),
+                Ok(_) => {}
+                Err(_) => {
+                    let mut parent = std::net::TcpStream::connect(
+                        std::fs::read_to_string(folder.join("child-address")).unwrap(),
+                    )
+                    .unwrap();
+                    parent.write_all(&std::process::id().to_le_bytes()).unwrap();
+                    let _child = std::process::Command::new(&exe)
+                        .arg("hold-output")
+                        .spawn()
                         .unwrap();
-                        parent.write_all(&std::process::id().to_le_bytes()).unwrap();
-                        let _child = std::process::Command::new(&exe)
-                            .arg("hold-output")
-                            .spawn()
-                            .unwrap();
-                        parent.read_exact(&mut [0]).unwrap();
-                    }
+                    parent.read_exact(&mut [0]).unwrap();
                 }
             }
+            if ancestry {
+                return;
+            }
+        }
+        if remote_url {
             println!("{remote}");
             return;
         }

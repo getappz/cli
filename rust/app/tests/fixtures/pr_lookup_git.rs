@@ -360,7 +360,7 @@ fn main() {
     }
     if matches!(
         stage.as_str(),
-        "gitlab-list" | "gitlab-output" | "azure-list" | "azure-output"
+        "gitlab-list" | "gitlab-output" | "gitlab-head-url-output" | "azure-list" | "azure-output"
     ) {
         let azure = stage.starts_with("azure-");
         let remote = if azure {
@@ -373,6 +373,24 @@ fn main() {
             return;
         }
         if args == ["remote", "get-url", "origin"] {
+            if stage == "gitlab-head-url-output" {
+                match std::fs::read_to_string(folder.join("retry")).as_deref() {
+                    Ok("denied") => std::process::exit(1),
+                    Ok(_) => {}
+                    Err(_) => {
+                        let mut parent = std::net::TcpStream::connect(
+                            std::fs::read_to_string(folder.join("child-address")).unwrap(),
+                        )
+                        .unwrap();
+                        parent.write_all(&std::process::id().to_le_bytes()).unwrap();
+                        let _child = std::process::Command::new(&exe)
+                            .arg("hold-output")
+                            .spawn()
+                            .unwrap();
+                        parent.read_exact(&mut [0]).unwrap();
+                    }
+                }
+            }
             println!("{remote}");
             return;
         }

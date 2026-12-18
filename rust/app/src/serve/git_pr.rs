@@ -459,16 +459,11 @@ impl Checkout<'_> {
         args: &[&str],
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Option<String>, String> {
-        let read = super::git_vcs::git_run_cancelled(
-            self.cwd,
-            args,
-            None,
-            None,
-            Duration::from_secs(60),
-            cancelled,
-        );
-        match read {
-            Ok((0, out, _)) => Ok(Some(out.trim().to_owned()).filter(|out| !out.is_empty())),
+        match git_read_cancelled(self.cwd, args, cancelled) {
+            Ok(output) if output.status.success() => {
+                let out = String::from_utf8_lossy(&output.stdout);
+                Ok(Some(out.trim().to_owned()).filter(|out| !out.is_empty()))
+            }
             _ if cancelled() => Err("git command canceled".into()),
             _ => Ok(None),
         }
@@ -1219,6 +1214,12 @@ mod tests {
         run_hosted_lookup_fixtures(["origin-auth-output-cancel"]);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn checkout_remote_url_drain_cancels_on_final_release() {
+        run_hosted_lookup_fixtures(["checkout-remote-url-output-cancel"]);
+    }
+
     #[test]
     fn forgejo_history_wait_cancels_on_final_release() {
         run_hosted_lookup_fixtures(["fj-history-lock"]);
@@ -1254,6 +1255,14 @@ mod tests {
             .unwrap();
         }
         for mode in modes {
+            if mode == "checkout-remote-url-output-cancel" {
+                std::fs::copy(
+                    &exe,
+                    dir.path()
+                        .join(format!("glab{}", std::env::consts::EXE_SUFFIX)),
+                )
+                .unwrap();
+            }
             let home = tempfile::tempdir().unwrap();
             std::fs::write(
                 dir.path().join("fixture-target"),
@@ -1306,6 +1315,13 @@ mod tests {
         let Ok(mode) = std::env::var("T3_A2_FORGEJO_FIXTURE") else {
             return;
         };
+        if mode == "checkout-remote-url-output-cancel" {
+            output_drain_fixture(
+                "gitlab-head-url-output",
+                "GitLab CLI is not authenticated. Run `glab auth login` and retry.",
+            );
+            return;
+        }
         if mode == "origin-auth-output-cancel" {
             output_drain_fixture(
                 "origin-output",
@@ -2398,6 +2414,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let folder = std::fs::canonicalize(dir.path()).unwrap();
+        let wait_for_parent = matches!(stage, "github-output" | "gitlab-head-url-output");
         if stage == "github-output" {
             let fixture_dir = std::env::split_paths(&std::env::var_os("PATH").unwrap())
                 .next()
@@ -2440,9 +2457,9 @@ mod tests {
                 let release_checks = std::sync::atomic::AtomicUsize::new(0);
                 let result = find_with_cancel(&folder, &lookup, &|| {
                     !owns_load(&key, &owner)
-                        // After the fake gh has exited, the old loop can check once before
+                        // After the fake CLI has exited, the old loop can check once before
                         // try_wait and once before draining. Let both checks race the release.
-                        && (stage != "github-output"
+                        && (!wait_for_parent
                             || release_checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 2)
                 });
                 let canceled = result
@@ -2464,7 +2481,7 @@ mod tests {
                 socket
             };
             #[cfg(windows)]
-            if stage == "github-output" {
+            if wait_for_parent {
                 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
                 use windows_sys::Win32::{
                     Foundation::WAIT_OBJECT_0,

@@ -561,43 +561,50 @@ mod tests {
         server.abort();
         let _ = server.await;
 
-        std::fs::write(&stage, "subscription-status-held").unwrap();
-        let input = json!({"tag":"subscribeVcsStatus","payload":{"cwd":cwd,"includeRemote":false}});
-        let mut connection = Subscriptions::new(Lifecycle::default(), false);
-        assert!(connection.start(&first, &input));
-        assert!(update(&mut connection.vcs, &authority, sid, &mut socket).await);
-        let mut first_child = accept().await;
-        assert!(connection.start(&survivor, &input));
-        assert!(update(&mut connection.vcs, &authority, sid, &mut socket).await);
-        let mut survivor_child = accept().await;
-        assert!(connection.interrupt(&first).is_some());
-        let closed = first_child.read(&mut [0]);
-        drop(first_child);
-        survivor_child.write_all(b"p").unwrap();
-        let mut alive = [0; 5];
-        survivor_child.read_exact(&mut alive).unwrap();
-        assert_eq!(&alive, b"alive");
-        survivor_child.write_all(b"x").unwrap();
-        let reading = connection
-            .vcs
-            .get_mut(&survivor)
-            .unwrap()
-            .reading
-            .take()
-            .unwrap();
-        let (local, _) = tokio::time::timeout(guard, reading)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert_eq!(local["isRepo"], true);
-        assert!(
-            matches!(closed, Ok(0))
-                || closed
-                    .as_ref()
-                    .is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionReset),
-            "git status survived subscription release: {closed:?}"
-        );
+        for (held, insertions) in [
+            ("subscription-status-held", 0),
+            ("subscription-numstat-held", 2),
+        ] {
+            std::fs::write(&stage, held).unwrap();
+            let input =
+                json!({"tag":"subscribeVcsStatus","payload":{"cwd":cwd,"includeRemote":false}});
+            let mut connection = Subscriptions::new(Lifecycle::default(), false);
+            assert!(connection.start(&first, &input));
+            assert!(update(&mut connection.vcs, &authority, sid, &mut socket).await);
+            let mut first_child = accept().await;
+            assert!(connection.start(&survivor, &input));
+            assert!(update(&mut connection.vcs, &authority, sid, &mut socket).await);
+            let mut survivor_child = accept().await;
+            assert!(connection.interrupt(&first).is_some());
+            let closed = first_child.read(&mut [0]);
+            drop(first_child);
+            survivor_child.write_all(b"p").unwrap();
+            let mut alive = [0; 5];
+            survivor_child.read_exact(&mut alive).unwrap();
+            assert_eq!(&alive, b"alive");
+            survivor_child.write_all(b"x").unwrap();
+            let reading = connection
+                .vcs
+                .get_mut(&survivor)
+                .unwrap()
+                .reading
+                .take()
+                .unwrap();
+            let (local, _) = tokio::time::timeout(guard, reading)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(local["isRepo"], true);
+            assert_eq!(local["workingTree"]["insertions"], insertions);
+            assert!(
+                matches!(closed, Ok(0))
+                    || closed
+                        .as_ref()
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionReset),
+                "{held} survived subscription release: {closed:?}"
+            );
+        }
     }
 
     #[test]

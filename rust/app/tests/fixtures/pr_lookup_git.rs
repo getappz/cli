@@ -36,7 +36,10 @@ fn main() {
         println!("fixture-branch");
         return;
     }
-    if stage == "subscription-status-held" {
+    if matches!(
+        stage.as_str(),
+        "subscription-status-held" | "subscription-numstat-held"
+    ) {
         if args
             == [
                 "--no-optional-locks",
@@ -45,10 +48,21 @@ fn main() {
                 "--branch",
             ]
         {
-            hold_git_read();
+            if stage == "subscription-status-held" {
+                hold_git_read();
+            }
             println!("# branch.head (detached)");
+            if stage == "subscription-numstat-held" {
+                println!("1 .M N... 100644 100644 100644 0000 0000 tracked.txt");
+            }
         } else if args == ["rev-parse", "--show-toplevel"] {
             println!("{}", std::env::current_dir().unwrap().display());
+        } else if args == ["--no-optional-locks", "diff", "--numstat", "HEAD"] {
+            assert_eq!(stage, "subscription-numstat-held");
+            hold_git_read();
+            println!("2\t1\ttracked.txt");
+        } else if args == ["rev-parse", "--verify", "HEAD"] {
+            assert_eq!(stage, "subscription-numstat-held");
         } else if args != ["remote"] {
             std::process::exit(1);
         }

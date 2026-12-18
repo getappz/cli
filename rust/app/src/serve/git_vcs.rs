@@ -405,16 +405,16 @@ pub(super) fn vcs_refresh_status_with_cancel(
         "--porcelain=v2",
         "--branch",
     ];
-    let status_out = match cancelled {
-        Some(cancelled) => git_read_cancelled(cwd, &args, cancelled)
+    let read = |args: &[&str]| match cancelled {
+        Some(cancelled) => git_read_cancelled(cwd, args, cancelled)
             .ok()
             .filter(|out| out.status.success() && !cancelled())
             .map(|out| String::from_utf8_lossy(&out.stdout).into_owned()),
-        None => git_cmd(cwd, &args)
+        None => git_cmd(cwd, args)
             .ok()
             .and_then(|(code, out, _)| (code == 0).then_some(out)),
     };
-    let Some(status_out) = status_out else {
+    let Some(status_out) = read(&args) else {
         return Ok(json!({
             "isRepo": false,
             "hasPrimaryRemote": false,
@@ -489,7 +489,7 @@ pub(super) fn vcs_refresh_status_with_cancel(
         } else {
             &["--no-optional-locks", "diff", "--numstat", "--cached"]
         };
-        if let Ok((0, out, _)) = git_cmd(cwd, diff_args) {
+        if let Some(out) = read(diff_args) {
             for line in out.lines() {
                 let mut parts = line.splitn(3, '\t');
                 let ins = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);

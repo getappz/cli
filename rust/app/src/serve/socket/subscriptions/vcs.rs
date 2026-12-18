@@ -137,9 +137,14 @@ fn read_branch(cwd: &Path, cancelled: &dyn Fn() -> bool) -> Value {
 
 /// Splits one status read into the stream's local and remote halves. A `full`
 /// read also looks up the pull request.
-fn read_status(cwd: &Path, full: bool, with_changes: bool) -> Result<(Value, Value), Value> {
-    let mut local = git_vcs::vcs_refresh_status(cwd, with_changes)?;
-    if full {
+fn read_status(
+    cwd: &Path,
+    full: bool,
+    with_changes: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(Value, Value), Value> {
+    let mut local = git_vcs::vcs_refresh_status_with_cancel(cwd, with_changes, Some(cancelled))?;
+    if full && !cancelled() {
         let default = git_vcs::default_branch(cwd);
         crate::serve::git_pr::apply(cwd, &mut local, default, false);
     }
@@ -169,7 +174,7 @@ pub(super) struct Watch {
     cwd: PathBuf,
     /// `None` for the branch-only stream.
     include_remote: Option<bool>,
-    branch_demand: Option<Arc<()>>,
+    read_demand: Arc<()>,
     /// Held while a full status stream is open.
     _demand: Option<Demand>,
     fetch_demand: Option<Arc<()>>,
@@ -194,7 +199,10 @@ impl Drop for Watch {
 
 impl Watch {
     fn branch_reader(&self) -> Option<impl FnOnce() -> Value + use<>> {
-        let demand = Arc::downgrade(self.branch_demand.as_ref()?);
+        if self.include_remote.is_some() {
+            return None;
+        }
+        let demand = Arc::downgrade(&self.read_demand);
         let cwd = self.cwd.clone();
         Some(move || read_branch(&cwd, &|| demand.strong_count() == 0))
     }
@@ -225,7 +233,7 @@ impl Watch {
             folder,
             cwd,
             include_remote,
-            branch_demand: include_remote.is_none().then(|| Arc::new(())),
+            read_demand: Arc::new(()),
             seen: None,
             reading: None,
             sent: None,
@@ -336,6 +344,7 @@ pub(super) async fn update(
             let cwd = watch.cwd.clone();
             let full = watch.include_remote == Some(true);
             let branch = watch.branch_reader();
+            let demand = Arc::downgrade(&watch.read_demand);
             let fetch_demand = watch.fetch_demand.as_ref().map(Arc::downgrade);
             // Off the socket loop: a large repository takes a while to read.
             watch.reading = Some(tokio::task::spawn_blocking(move || {
@@ -348,7 +357,8 @@ pub(super) async fn update(
                     // of it gets the branch's change totals.
                     None => {
                         let (local, mut remote) =
-                            read_status(&cwd, full, full || totals).map_err(Some)?;
+                            read_status(&cwd, full, full || totals, &|| demand.strong_count() == 0)
+                                .map_err(Some)?;
                         if remote.is_object()
                             && let Some((common, demand)) = polled.zip(fetch_demand)
                         {
@@ -383,7 +393,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ending_a_branch_subscription_cancels_its_running_git_read() {
+    fn ending_a_vcs_subscription_cancels_its_running_git_read() {
         use std::process::Command;
 
         let fixture = tempfile::tempdir().unwrap();
@@ -411,7 +421,7 @@ mod tests {
             .args([
                 "--ignored",
                 "--exact",
-                "serve::socket::subscriptions::vcs::tests::branch_git_child_fixture",
+                "serve::socket::subscriptions::vcs::tests::subscription_git_child_fixture",
                 "--nocapture",
             ])
             .env("PATH", fixture.path())
@@ -427,8 +437,8 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "process-isolated fixture for ending_a_branch_subscription_cancels_its_running_git_read"]
-    async fn branch_git_child_fixture() {
+    #[ignore = "process-isolated fixture for ending_a_vcs_subscription_cancels_its_running_git_read"]
+    async fn subscription_git_child_fixture() {
         use std::io::{Read, Write};
         use std::time::Duration;
 
@@ -513,6 +523,80 @@ mod tests {
         assert_eq!(
             connection.vcs[&survivor].branch_reader().unwrap()(),
             snapshot
+        );
+
+        let state = tempfile::tempdir().unwrap();
+        crate::serve::bootstrap(state.path()).unwrap();
+        let authority = Arc::new(
+            auth::Authority::new(state.path(), "test".into(), "http://127.0.0.1:1".into()).unwrap(),
+        );
+        let (code, _) = auth::issue_code(
+            state.path(),
+            &[READ_SCOPE.to_owned()],
+            "one-time-token",
+            None,
+            60_000,
+        )
+        .unwrap();
+        let (_, token) = authority.redeem(&code, None, None).unwrap();
+        let session = authority.session(&token).unwrap();
+        let sid = session["sessionId"].as_str().unwrap();
+        let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = ws_listener.local_addr().unwrap();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let send = Arc::new(Mutex::new(Some(send)));
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(move |upgrade: axum::extract::WebSocketUpgrade| async move {
+                upgrade.on_upgrade(move |socket| async move {
+                    let _ = send.lock().unwrap().take().unwrap().send(socket);
+                })
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(ws_listener, app).await.unwrap() });
+        let (_client, _) = tokio_tungstenite::connect_async(format!("ws://{address}/"))
+            .await
+            .unwrap();
+        let mut socket = tokio::time::timeout(guard, receive).await.unwrap().unwrap();
+        server.abort();
+        let _ = server.await;
+
+        std::fs::write(&stage, "subscription-status-held").unwrap();
+        let input = json!({"tag":"subscribeVcsStatus","payload":{"cwd":cwd,"includeRemote":false}});
+        let mut connection = Subscriptions::new(Lifecycle::default(), false);
+        assert!(connection.start(&first, &input));
+        assert!(update(&mut connection.vcs, &authority, sid, &mut socket).await);
+        let mut first_child = accept().await;
+        assert!(connection.start(&survivor, &input));
+        assert!(update(&mut connection.vcs, &authority, sid, &mut socket).await);
+        let mut survivor_child = accept().await;
+        assert!(connection.interrupt(&first).is_some());
+        let closed = first_child.read(&mut [0]);
+        drop(first_child);
+        survivor_child.write_all(b"p").unwrap();
+        let mut alive = [0; 5];
+        survivor_child.read_exact(&mut alive).unwrap();
+        assert_eq!(&alive, b"alive");
+        survivor_child.write_all(b"x").unwrap();
+        let reading = connection
+            .vcs
+            .get_mut(&survivor)
+            .unwrap()
+            .reading
+            .take()
+            .unwrap();
+        let (local, _) = tokio::time::timeout(guard, reading)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(local["isRepo"], true);
+        assert!(
+            matches!(closed, Ok(0))
+                || closed
+                    .as_ref()
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionReset),
+            "git status survived subscription release: {closed:?}"
         );
     }
 

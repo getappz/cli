@@ -386,17 +386,35 @@ pub(super) fn refs_digest(cwd: &Path, cancelled: &dyn Fn() -> bool) -> Option<St
 }
 
 /// `with_changes` adds the branch's totals since its base, which costs more Git processes.
-pub(super) fn vcs_refresh_status(cwd: &Path, with_changes: bool) -> std::result::Result<Value, Value> {
+pub(super) fn vcs_refresh_status(
+    cwd: &Path,
+    with_changes: bool,
+) -> std::result::Result<Value, Value> {
+    vcs_refresh_status_with_cancel(cwd, with_changes, None)
+}
+
+pub(super) fn vcs_refresh_status_with_cancel(
+    cwd: &Path,
+    with_changes: bool,
+    cancelled: Option<&dyn Fn() -> bool>,
+) -> std::result::Result<Value, Value> {
     // No optional locks: rewriting the index would look like a change to a status stream.
-    let Ok((0, status_out, _)) = git_cmd(
-        cwd,
-        &[
-            "--no-optional-locks",
-            "status",
-            "--porcelain=v2",
-            "--branch",
-        ],
-    ) else {
+    let args = [
+        "--no-optional-locks",
+        "status",
+        "--porcelain=v2",
+        "--branch",
+    ];
+    let status_out = match cancelled {
+        Some(cancelled) => git_read_cancelled(cwd, &args, cancelled)
+            .ok()
+            .filter(|out| out.status.success() && !cancelled())
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned()),
+        None => git_cmd(cwd, &args)
+            .ok()
+            .and_then(|(code, out, _)| (code == 0).then_some(out)),
+    };
+    let Some(status_out) = status_out else {
         return Ok(json!({
             "isRepo": false,
             "hasPrimaryRemote": false,

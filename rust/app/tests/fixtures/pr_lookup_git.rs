@@ -36,6 +36,24 @@ fn main() {
         println!("fixture-branch");
         return;
     }
+    if stage == "subscription-status-held" {
+        if args
+            == [
+                "--no-optional-locks",
+                "status",
+                "--porcelain=v2",
+                "--branch",
+            ]
+        {
+            hold_git_read();
+            println!("# branch.head (detached)");
+        } else if args == ["rev-parse", "--show-toplevel"] {
+            println!("{}", std::env::current_dir().unwrap().display());
+        } else if args != ["remote"] {
+            std::process::exit(1);
+        }
+        return;
+    }
     if stage.starts_with("refs-revision-") {
         if args == ["show-ref", "--head"] {
             if stage == "refs-revision-held" {

@@ -923,8 +923,8 @@ fn deployment_params(query: &DeploymentQuery) -> DeployResult<Vec<(String, Strin
     if let Some(e) = &query.environment {
         params.push(("environment".into(), e.clone()));
     }
-    for s in &query.status {
-        params.push(("status".into(), s.clone()));
+    if !query.status.is_empty() {
+        params.push(("status".into(), query.status.join(",")));
     }
     if let Some(t) = query.since {
         params.push(("since".into(), t.to_string()));
@@ -3322,8 +3322,7 @@ SPACED=hello world
             [
                 ("type", "production"),
                 ("environment", "staging"),
-                ("status", "ready"),
-                ("status", "error"),
+                ("status", "ready,error"),
                 ("since", "10"),
                 ("until", "20"),
                 ("meta.a", "b=c"),

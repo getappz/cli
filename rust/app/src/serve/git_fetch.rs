@@ -192,7 +192,7 @@ fn fetch_if_stale(common: &Path, cwd: &Path, demand: Option<&Weak<()>>) -> Optio
         Some(last) if last.until > Instant::now() => return Some(last.failures),
         last => last.map_or(0, |last| last.failures),
     };
-    let failures = if fetch_remote_with_demand(cwd, &remote, demand)? {
+    let failures = if fetch_remote(cwd, &remote, demand)? {
         0
     } else {
         before + 1
@@ -329,14 +329,10 @@ fn upstream_remote(cwd: &Path, cancelled: &dyn Fn() -> bool) -> Option<String> {
 
 /// `None` when the branch has no remote upstream, else whether the fetch worked.
 pub(super) fn fetch(cwd: &Path) -> Option<bool> {
-    upstream_remote(cwd, &|| false).map(|remote| fetch_remote(cwd, &remote))
+    upstream_remote(cwd, &|| false).and_then(|remote| fetch_remote(cwd, &remote, None))
 }
 
-fn fetch_remote(cwd: &Path, remote: &str) -> bool {
-    fetch_remote_with_demand(cwd, remote, None).unwrap_or(false)
-}
-
-fn fetch_remote_with_demand(cwd: &Path, remote: &str, demand: Option<&Weak<()>>) -> Option<bool> {
+fn fetch_remote(cwd: &Path, remote: &str, demand: Option<&Weak<()>>) -> Option<bool> {
     if demand.is_some_and(|demand| demand.strong_count() == 0) {
         return None;
     }
@@ -355,33 +351,20 @@ fn fetch_remote_with_demand(cwd: &Path, remote: &str, demand: Option<&Weak<()>>)
     let Ok(mut child) = command.spawn() else {
         return Some(false);
     };
-    wait_for_fetch_with_demand(&mut child, TIMEOUT, demand)
+    // Once Git can write objects and refs, losing subscribers must not interrupt it.
+    Some(wait_for_fetch(&mut child, TIMEOUT))
 }
 
-#[cfg(test)]
 fn wait_for_fetch(child: &mut std::process::Child, timeout: Duration) -> bool {
-    wait_for_fetch_with_demand(child, timeout, None).unwrap_or(false)
-}
-
-fn wait_for_fetch_with_demand(
-    child: &mut std::process::Child,
-    timeout: Duration,
-    demand: Option<&Weak<()>>,
-) -> Option<bool> {
     let deadline = Instant::now() + timeout;
     loop {
-        if demand.is_some_and(|demand| demand.strong_count() == 0) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
         match child.try_wait() {
-            Ok(Some(status)) => return Some(status.success()),
+            Ok(Some(status)) => return status.success(),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Some(false);
+                return false;
             }
         }
     }
@@ -653,26 +636,18 @@ mod tests {
     }
 
     #[test]
-    fn final_fetch_demand_cancels_without_backoff_and_reaps_the_child() {
+    fn started_fetch_finishes_after_final_demand_leaves() {
         let root = tempfile::tempdir().unwrap();
         let first = retain(root.path());
         let peer = retain(root.path());
         let demand = Arc::downgrade(&first);
-        drop(first);
-        assert_eq!(demand.strong_count(), 1, "a peer still needs the fetch");
-        let mut shared = quiet_git(root.path(), &["hash-object", "--stdin"])
+        let mut child = quiet_git(root.path(), &["hash-object", "--stdin"])
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
-        assert!(shared.try_wait().unwrap().is_none());
-        drop(shared.stdin.take());
-        let fetched = wait_for_fetch_with_demand(&mut shared, TIMEOUT, Some(&demand));
-        assert_eq!(
-            fetched,
-            Some(true),
-            "releasing one subscriber must let the peer's fetch finish"
-        );
-        assert!(shared.try_wait().unwrap().is_some());
+        assert!(child.try_wait().unwrap().is_none());
+        drop(first);
+        assert_eq!(demand.strong_count(), 1, "a peer still needs the fetch");
         drop(peer);
         assert_eq!(demand.strong_count(), 0);
         let restarted = retain(root.path());
@@ -681,22 +656,19 @@ mod tests {
             0,
             "new demand cannot revive an old fetch"
         );
-        let mut child = quiet_git(root.path(), &["hash-object", "--stdin"])
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
         assert!(child.try_wait().unwrap().is_none());
-        let fetched = wait_for_fetch_with_demand(&mut child, TIMEOUT, Some(&demand));
+        drop(child.stdin.take());
+        let fetched = wait_for_fetch(&mut child, TIMEOUT);
         let status = child.try_wait().unwrap();
         if status.is_none() {
             let _ = child.kill();
             let _ = child.wait();
         }
-        assert_eq!(
-            fetched, None,
-            "cancellation must not become a failed fetch/backoff"
+        assert!(
+            fetched,
+            "a started fetch must finish after the last subscriber leaves"
         );
-        assert!(status.is_some(), "cancelled fetch child must be reaped");
+        assert!(status.is_some(), "finished fetch child must be reaped");
         drop(restarted);
         repositories().remove(root.path());
     }

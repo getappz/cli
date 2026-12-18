@@ -101,9 +101,23 @@ pub(super) fn git_read_cancelled(
     args: &[&str],
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Output, ReadCommandError> {
+    git_read_env_cancelled(cwd, args, None, None, cancelled)
+}
+
+pub(super) fn git_read_env_cancelled(
+    cwd: &Path,
+    args: &[&str],
+    input: Option<&str>,
+    index: Option<&Path>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Output, ReadCommandError> {
+    let mut command = git_command(cwd, args);
+    if let Some(index) = index {
+        command.env("GIT_INDEX_FILE", index);
+    }
     spawn_read_with_limit(
-        git_command(cwd, args),
-        None,
+        command,
+        input,
         GIT_CMD_TIMEOUT,
         GIT_OUTPUT_LIMIT,
         cancelled,
@@ -260,14 +274,13 @@ pub(super) fn default_branch(cwd: &Path) -> Option<String> {
 }
 
 /// Commits on `branch` since the base it was most likely cut from.
-fn ahead_of_base(cwd: &Path, branch: &str) -> u64 {
-    git_branch::base(cwd, branch, false)
+fn ahead_of_base(read: &dyn Fn(&[&str]) -> Option<String>, branch: &str) -> u64 {
+    git_branch::base_with_read(read, branch, false)
         .and_then(|base| {
             let range = format!("{}..HEAD", base.reference);
-            git_cmd(cwd, &["rev-list", "--count", "--end-of-options", &range]).ok()
+            read(&["rev-list", "--count", "--end-of-options", &range])
         })
-        .filter(|(code, _, _)| *code == 0)
-        .and_then(|(_, out, _)| out.trim().parse().ok())
+        .and_then(|out| out.trim().parse().ok())
         .unwrap_or(0)
 }
 
@@ -471,11 +484,11 @@ pub(super) fn vcs_refresh_status_with_cancel(
     let mut ahead_of_default = 0;
     if let Some(branch) = &branch {
         if !has_upstream {
-            ahead = ahead_of_base(cwd, branch);
+            ahead = ahead_of_base(&read, branch);
         }
         if !is_default {
             ahead_of_default = if has_upstream {
-                ahead_of_base(cwd, branch)
+                ahead_of_base(&read, branch)
             } else {
                 ahead
             };
@@ -521,7 +534,7 @@ pub(super) fn vcs_refresh_status_with_cancel(
                 .join("\n")
         };
         let (head, untracked) = (lines("# branch.oid "), lines("? "));
-        git_branch::changes(Path::new(root), branch.as_deref(), &head, &untracked)
+        git_branch::changes(Path::new(root), branch.as_deref(), &head, &untracked, cancelled)
     });
 
     let mut working_tree = json!({

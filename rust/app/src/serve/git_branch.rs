@@ -1,7 +1,7 @@
 //! The base a branch was cut from, and the branch's changes since then, as Node's
 //! `GitVcsDriverCore` reads them.
 
-use super::git_vcs::{git_cmd, git_cmd_env};
+use super::git_vcs::{git_cmd_env, git_read_env_cancelled};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -22,19 +22,35 @@ pub(super) struct Base {
     pub reference: String,
 }
 
-fn output(cwd: &Path, args: &[&str]) -> Option<String> {
-    git_cmd(cwd, args)
-        .ok()
-        .filter(|(code, _, _)| *code == 0)
-        .map(|(_, out, _)| out.trim().to_owned())
+fn run(
+    cwd: &Path,
+    args: &[&str],
+    input: Option<&str>,
+    index: Option<&Path>,
+    cancelled: Option<&dyn Fn() -> bool>,
+) -> Option<(i32, String)> {
+    match cancelled {
+        Some(cancelled) => {
+            let output = git_read_env_cancelled(cwd, args, input, index, cancelled).ok()?;
+            (!cancelled()).then(|| {
+                (
+                    output.status.code().unwrap_or(-1),
+                    String::from_utf8_lossy(&output.stdout).into_owned(),
+                )
+            })
+        }
+        None => git_cmd_env(cwd, args, input.map(str::as_bytes), index)
+            .ok()
+            .map(|(code, stdout, _)| (code, stdout)),
+    }
 }
 
-fn exists(cwd: &Path, reference: &str) -> bool {
-    output(cwd, &["show-ref", "--verify", "--quiet", reference]).is_some()
+fn exists(read: &dyn Fn(&[&str]) -> Option<String>, reference: &str) -> bool {
+    read(&["show-ref", "--verify", "--quiet", reference]).is_some()
 }
 
 /// `name` as a full ref, when it is one or names a remote's branch.
-fn comparison(cwd: &Path, name: &str) -> Option<Base> {
+fn comparison(read: &dyn Fn(&[&str]) -> Option<String>, name: &str) -> Option<Base> {
     let reference = if name.starts_with("refs/heads/") || name.starts_with("refs/remotes/") {
         name.to_owned()
     } else if name.contains('/') && !name.starts_with("refs/") {
@@ -42,34 +58,52 @@ fn comparison(cwd: &Path, name: &str) -> Option<Base> {
     } else {
         return None;
     };
-    exists(cwd, &reference).then(|| Base {
+    exists(read, &reference).then(|| Base {
         name: name.to_owned(),
         reference,
     })
 }
 
-fn upstream(cwd: &Path, branch: &str) -> Option<Base> {
-    let reference = output(
-        cwd,
-        &["rev-parse", "--symbolic-full-name", &format!("{branch}@{{upstream}}")],
-    )?;
+fn upstream(read: &dyn Fn(&[&str]) -> Option<String>, branch: &str) -> Option<Base> {
+    let reference = read(&[
+        "rev-parse",
+        "--symbolic-full-name",
+        &format!("{branch}@{{upstream}}"),
+    ])?;
+    let reference = reference.trim();
     Some(Base {
         name: reference.strip_prefix("refs/remotes/")?.to_owned(),
-        reference,
+        reference: reference.to_owned(),
     })
 }
 
 /// `branch`'s base: the one recorded for it, else the default branch. With
 /// `allow_remote_of_current` the default branch compares with its own remote copy.
 pub(super) fn base(cwd: &Path, branch: &str, allow_remote_of_current: bool) -> Option<Base> {
+    base_with_read(
+        &|args| {
+            let (code, stdout) = run(cwd, args, None, None, None)?;
+            (code == 0).then_some(stdout)
+        },
+        branch,
+        allow_remote_of_current,
+    )
+}
+
+pub(super) fn base_with_read(
+    read: &dyn Fn(&[&str]) -> Option<String>,
+    branch: &str,
+    allow_remote_of_current: bool,
+) -> Option<Base> {
     let config = |key: &str| {
-        output(cwd, &["config", "--get", &format!("branch.{branch}.{key}")])
+        read(&["config", "--get", &format!("branch.{branch}.{key}")])
+            .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
     };
-    let local = |name: &str| exists(cwd, &format!("refs/heads/{name}"));
+    let local = |name: &str| exists(read, &format!("refs/heads/{name}"));
     if let Some(recorded) = config("t3-merge-base-ref")
         && (recorded.starts_with("refs/heads/") || recorded.starts_with("refs/remotes/"))
-        && let Some(found) = comparison(cwd, &recorded)
+        && let Some(found) = comparison(read, &recorded)
     {
         let short = recorded.strip_prefix("refs/remotes/").unwrap_or(&recorded);
         let name = if local(short) { &recorded } else { short };
@@ -81,7 +115,7 @@ pub(super) fn base(cwd: &Path, branch: &str, allow_remote_of_current: bool) -> O
     let configured = config("t3-merge-base")
         .or_else(|| config("gh-merge-base"))
         .unwrap_or_default();
-    if let Some(found) = comparison(cwd, &configured) {
+    if let Some(found) = comparison(read, &configured) {
         // A local branch with a slash in its name is not a remote's branch.
         if !configured.starts_with("refs/") && local(&configured) {
             let reference = format!("refs/heads/{configured}");
@@ -94,30 +128,33 @@ pub(super) fn base(cwd: &Path, branch: &str, allow_remote_of_current: bool) -> O
     }
     if !configured.is_empty()
         && configured != branch
-        && let Some(found) = upstream(cwd, &configured)
+        && let Some(found) = upstream(read, &configured)
     {
         return Some(found);
     }
-    let remotes = output(cwd, &["remote"]).unwrap_or_default();
+    let remotes = read(&["remote"]).unwrap_or_default();
     let primary = remotes
+        .trim()
         .lines()
         .find(|name| *name == "origin")
-        .or_else(|| remotes.lines().next());
+        .or_else(|| remotes.trim().lines().next());
     let default = primary.and_then(|remote| {
         let prefix = format!("refs/remotes/{remote}/");
-        let head = output(
-            cwd,
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                "--symbolic-full-name",
-                &format!("{prefix}HEAD"),
-            ],
-        )?;
-        head.strip_prefix(&prefix).map(str::to_owned)
+        let head = read(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--symbolic-full-name",
+            &format!("{prefix}HEAD"),
+        ])?;
+        head.trim().strip_prefix(&prefix).map(str::to_owned)
     });
-    for candidate in [configured, default.unwrap_or_default(), "main".into(), "master".into()] {
+    for candidate in [
+        configured,
+        default.unwrap_or_default(),
+        "main".into(),
+        "master".into(),
+    ] {
         let stripped = candidate.strip_prefix("origin/").unwrap_or_else(|| {
             primary
                 .and_then(|remote| candidate.strip_prefix(remote)?.strip_prefix('/'))
@@ -131,9 +168,9 @@ pub(super) fn base(cwd: &Path, branch: &str, allow_remote_of_current: bool) -> O
                 name: format!("{remote}/{stripped}"),
                 reference: format!("refs/remotes/{remote}/{stripped}"),
             })
-            .filter(|found| exists(cwd, &found.reference));
+            .filter(|found| exists(read, &found.reference));
         if stripped == branch {
-            if allow_remote_of_current && let Some(found) = upstream(cwd, branch).or(remote) {
+            if allow_remote_of_current && let Some(found) = upstream(read, branch).or(remote) {
                 return Some(found);
             }
             continue;
@@ -152,16 +189,38 @@ pub(super) fn base(cwd: &Path, branch: &str, allow_remote_of_current: bool) -> O
 }
 
 /// A copy of the index that also lists the untracked files, so a diff counts their lines.
-fn index_with_untracked(root: &Path, scratch: &Path) -> Option<Option<PathBuf>> {
-    let (code, listed, _) = git_cmd(root, &["ls-files", "--others", "--exclude-standard", "-z"]).ok()?;
+fn index_with_untracked(
+    root: &Path,
+    scratch: &Path,
+    cancelled: Option<&dyn Fn() -> bool>,
+) -> Option<Option<PathBuf>> {
+    let (code, listed) = run(
+        root,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+        None,
+        None,
+        cancelled,
+    )?;
     if code != 0 {
         return None;
     }
-    let staged_deletions = git_cmd(
+    let staged_deletions = run(
         root,
-        &["diff", "--cached", "--no-renames", "--name-only", "--diff-filter=D", "-z", "HEAD", "--"],
+        &[
+            "diff",
+            "--cached",
+            "--no-renames",
+            "--name-only",
+            "--diff-filter=D",
+            "-z",
+            "HEAD",
+            "--",
+        ],
+        None,
+        None,
+        cancelled,
     )
-    .map(|(_, out, _)| out)
+    .map(|(_, out)| out)
     .unwrap_or_default();
     let deleted: std::collections::HashSet<&str> = staged_deletions.split('\0').collect();
     // A nested repository is listed with a trailing slash and cannot be indexed.
@@ -180,19 +239,34 @@ fn index_with_untracked(root: &Path, scratch: &Path) -> Option<Option<PathBuf>> 
     if paths.len() > UNTRACKED_MAX_FILES || size > UNTRACKED_MAX_BYTES {
         return None;
     }
-    let real = root.join(output(root, &["rev-parse", "--git-path", "index"])?);
+    let (code, real) = run(
+        root,
+        &["rev-parse", "--git-path", "index"],
+        None,
+        None,
+        cancelled,
+    )?;
+    if code != 0 {
+        return None;
+    }
+    let real = root.join(real.trim());
     let copy = scratch.join("index");
     match fs::copy(real, &copy) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => return None,
         _ => {}
     }
-    let (code, _, _) = git_cmd_env(
+    let (code, _) = run(
         root,
-        &["add", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul"],
-        Some(paths.join("\0").as_bytes()),
+        &[
+            "add",
+            "--intent-to-add",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ],
+        Some(&paths.join("\0")),
         Some(&copy),
-    )
-    .ok()?;
+        cancelled,
+    )?;
     (code == 0).then_some(Some(copy))
 }
 
@@ -215,6 +289,7 @@ fn backed_off<T>(
     root: &Path,
     step: &'static str,
     key: String,
+    cancelled: &dyn Fn() -> bool,
     count: impl FnOnce() -> Option<T>,
 ) -> Option<T> {
     let at = (root.to_owned(), step);
@@ -226,6 +301,9 @@ fn backed_off<T>(
     };
     let counted = count();
     let mut failed = failed();
+    if cancelled() {
+        return None;
+    }
     if counted.is_some() {
         failed.remove(&at);
     } else {
@@ -254,7 +332,7 @@ mod tests {
         let root = Path::new("a-failed-count-waits");
         let ran = std::cell::Cell::new(0);
         let attempt = |key: &str, value: Option<u8>| {
-            backed_off(root, "diff", key.to_owned(), || {
+            backed_off(root, "diff", key.to_owned(), &|| false, || {
                 ran.set(ran.get() + 1);
                 value
             })
@@ -266,6 +344,23 @@ mod tests {
         assert_eq!(attempt("one", Some(1)), Some(1));
         assert_eq!(ran.get(), 3);
     }
+
+    #[test]
+    fn cancellation_does_not_back_off_the_next_count() {
+        let root = Path::new("a-cancelled-count");
+        let cancelled = std::cell::Cell::new(false);
+        assert_eq!(
+            backed_off(root, "diff", "one".into(), &|| cancelled.get(), || {
+                cancelled.set(true);
+                None::<u8>
+            }),
+            None
+        );
+        assert_eq!(
+            backed_off(root, "diff", "one".into(), &|| false, || Some(1)),
+            Some(1)
+        );
+    }
 }
 
 /// Lines added and removed since the branch left its base, uncommitted files included.
@@ -275,47 +370,65 @@ pub(super) fn changes(
     branch: Option<&str>,
     head: &str,
     untracked: &str,
+    cancelled: Option<&dyn Fn() -> bool>,
 ) -> Option<Value> {
+    let read = |args: &[&str]| {
+        let (code, stdout) = run(root, args, None, None, cancelled)?;
+        (code == 0).then_some(stdout)
+    };
     // An unborn branch has nothing to compare with.
     let found = branch
-        .filter(|branch| exists(root, &format!("refs/heads/{branch}")))
-        .and_then(|branch| base(root, branch, true));
+        .filter(|branch| exists(&read, &format!("refs/heads/{branch}")))
+        .and_then(|branch| base_with_read(&read, branch, true));
     let merge_base = match &found {
         None => "HEAD".to_owned(),
-        Some(found) => output(
-            root,
-            &["merge-base", "--end-of-options", &found.reference, "HEAD"],
-        )
-        .filter(|commit| !commit.is_empty())?,
+        Some(found) => read(&["merge-base", "--end-of-options", &found.reference, "HEAD"])
+            .map(|commit| commit.trim().to_owned())
+            .filter(|commit| !commit.is_empty())?,
     };
-    let (insertions, deletions) = count(root, &merge_base, head, untracked)?;
+    let (insertions, deletions) = count(root, &read, &merge_base, head, untracked, cancelled)?;
     Some(
         json!({"baseRef":found.map(|found| found.name),"insertions":insertions,"deletions":deletions}),
     )
 }
 
 /// The lines the working tree adds to and removes from `merge_base`.
-fn count(root: &Path, merge_base: &str, head: &str, untracked: &str) -> Option<(u64, u64)> {
+fn count(
+    root: &Path,
+    read: &dyn Fn(&[&str]) -> Option<String>,
+    merge_base: &str,
+    head: &str,
+    untracked: &str,
+    cancelled: Option<&dyn Fn() -> bool>,
+) -> Option<(u64, u64)> {
+    let is_cancelled = cancelled.unwrap_or(&|| false);
+    if is_cancelled() {
+        return None;
+    }
     let scratch = tempfile::tempdir().ok()?;
     // As Node: files that cannot be indexed wait until their names change.
-    let index = backed_off(root, "untracked", untracked.to_owned(), || {
-        index_with_untracked(root, scratch.path())
-    })?;
+    let index = backed_off(
+        root,
+        "untracked",
+        untracked.to_owned(),
+        is_cancelled,
+        || index_with_untracked(root, scratch.path(), cancelled),
+    )?;
     let numstat = |tree: &str| {
-        git_cmd_env(
+        run(
             root,
             &["diff-index", "-M", "--numstat", "-z", tree, "--"],
             None,
             index.as_deref(),
+            cancelled,
         )
-        .ok()
     };
     // Only a diff that could not run waits; one Git refused is tried again at once.
     let key = format!("{head}\0{merge_base}");
-    let (mut code, mut out, _) = backed_off(root, "diff", key, || numstat(merge_base))?;
-    if code != 0 && output(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_none() {
-        let empty = output(root, &["hash-object", "-t", "tree", "--stdin"])?;
-        (code, out, _) = numstat(&empty)?;
+    let (mut code, mut out) = backed_off(root, "diff", key, is_cancelled, || numstat(merge_base))?;
+    if code != 0 && read(&["rev-parse", "--verify", "--quiet", "HEAD"]).is_none() {
+        let empty = read(&["hash-object", "-t", "tree", "--stdin"])?;
+        (code, out) = numstat(empty.trim())?;
     }
     if code != 0 {
         return None;
@@ -324,7 +437,8 @@ fn count(root: &Path, merge_base: &str, head: &str, untracked: &str) -> Option<(
     // A rename's two paths follow its counts as fields of their own, which have no tab.
     for record in out.split('\0') {
         let mut fields = record.splitn(3, '\t');
-        if let (Some(added), Some(removed), Some(_)) = (fields.next(), fields.next(), fields.next()) {
+        if let (Some(added), Some(removed), Some(_)) = (fields.next(), fields.next(), fields.next())
+        {
             insertions += added.parse::<u64>().unwrap_or(0);
             deletions += removed.parse::<u64>().unwrap_or(0);
         }

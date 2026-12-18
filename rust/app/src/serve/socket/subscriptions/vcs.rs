@@ -561,10 +561,14 @@ mod tests {
         server.abort();
         let _ = server.await;
 
-        for (held, insertions) in [
-            ("subscription-status-held", 0),
-            ("subscription-numstat-held", 2),
+        for (held, insertions, branch_insertions) in [
+            ("subscription-status-held", 0, Value::Null),
+            ("subscription-numstat-held", 2, Value::Null),
+            ("subscription-branch-totals-held", 0, json!(3)),
         ] {
+            let _totals = branch_insertions
+                .is_number()
+                .then(|| Demand::new(std::fs::canonicalize(cwd).unwrap()));
             std::fs::write(&stage, held).unwrap();
             let input =
                 json!({"tag":"subscribeVcsStatus","payload":{"cwd":cwd,"includeRemote":false}});
@@ -597,6 +601,7 @@ mod tests {
                 .unwrap();
             assert_eq!(local["isRepo"], true);
             assert_eq!(local["workingTree"]["insertions"], insertions);
+            assert_eq!(local["branchChanges"]["insertions"], branch_insertions);
             assert!(
                 matches!(closed, Ok(0))
                     || closed

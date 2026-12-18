@@ -38,7 +38,7 @@ fn main() {
     }
     if matches!(
         stage.as_str(),
-        "subscription-status-held" | "subscription-numstat-held"
+        "subscription-status-held" | "subscription-numstat-held" | "subscription-branch-totals-held"
     ) {
         if args
             == [
@@ -63,6 +63,12 @@ fn main() {
             println!("2\t1\ttracked.txt");
         } else if args == ["rev-parse", "--verify", "HEAD"] {
             assert_eq!(stage, "subscription-numstat-held");
+        } else if args == ["diff-index", "-M", "--numstat", "-z", "HEAD", "--"] {
+            assert_eq!(stage, "subscription-branch-totals-held");
+            hold_git_read();
+            print!("3\t1\ttracked.txt\0");
+        } else if args == ["ls-files", "--others", "--exclude-standard", "-z"] {
+            assert_eq!(stage, "subscription-branch-totals-held");
         } else if args != ["remote"] {
             std::process::exit(1);
         }

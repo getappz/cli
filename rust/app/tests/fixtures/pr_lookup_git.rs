@@ -26,6 +26,16 @@ fn main() {
         socket.write_all(b"alive").unwrap();
         socket.read_exact(&mut release).unwrap();
     };
+    if stage.starts_with("reftable-branch-") {
+        assert_eq!(args, ["branch", "--show-current"]);
+        if stage == "reftable-branch-held" {
+            hold_git_read();
+        } else if stage == "reftable-branch-error" {
+            std::process::exit(1);
+        }
+        println!("fixture-branch");
+        return;
+    }
     if stage.starts_with("refs-revision-") {
         if args == ["show-ref", "--head"] {
             if stage == "refs-revision-held" {

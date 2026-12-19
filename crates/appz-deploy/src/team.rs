@@ -68,12 +68,9 @@ fn lookup(q: &str) -> String {
     crate::providers::appzdev::auth_token(None)
         .0
         .and_then(|t| {
-            ureq::get(&format!("{base}/api/auth/organization/list"))
-                .set("Authorization", &format!("Bearer {t}"))
-                .call()
-                .ok()?
-                .into_json()
-                .ok()
+            let req = ureq::get(&format!("{base}/api/auth/organization/list"))
+                .set("Authorization", &format!("Bearer {t}"));
+            crate::saved::call(req).ok()?.into_json().ok()
         })
         .and_then(|list| match_org(&list, q))
         .unwrap_or_else(|| q.to_string())
@@ -94,6 +91,12 @@ fn resolved() -> Option<(String, bool)> {
         Some((if explicit { lookup(&v) } else { v }, explicit))
     })
     .clone()
+}
+
+/// Whether `--scope` or `APPZ_TEAM_ID` names the team.
+pub fn is_explicit() -> bool {
+    let set = |v: Option<String>| v.is_some_and(|s| !s.is_empty());
+    set(SCOPE.get().cloned().flatten()) || set(std::env::var("APPZ_TEAM_ID").ok())
 }
 
 /// The team id for this run, if any.
@@ -127,6 +130,9 @@ pub fn scoped(req: ureq::Request) -> ureq::Request {
 }
 
 pub fn request(method: &str, url: &str) -> ureq::Request {
+    if method != "GET" {
+        crate::saved::note_change();
+    }
     scoped(ureq::request(method, url))
 }
 

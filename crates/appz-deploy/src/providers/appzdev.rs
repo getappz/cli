@@ -143,6 +143,7 @@ pub fn save_stored_auth(auth: &StoredAuth) -> Result<(), std::io::Error> {
     restrict_auth_file_to_current_user(tmp.path());
 
     tmp.persist(&p).map_err(|e| e.error)?;
+    crate::saved::clear();
     Ok(())
 }
 
@@ -161,6 +162,7 @@ fn restrict_auth_file_to_current_user(path: &Path) {
 }
 
 pub fn clear_stored_auth() -> Result<(), std::io::Error> {
+    crate::saved::clear();
     let p = auth_file_path();
     if p.is_file() {
         std::fs::remove_file(p)?;
@@ -888,6 +890,7 @@ pub fn list_project_domains(
 }
 
 /// GET `{api_base}{path}` with query params, decoded as a `{ items, next }` page.
+/// Replies are kept for `crate::saved`.
 fn get_page<T: serde::de::DeserializeOwned>(
     api_base: &str,
     path: &str,
@@ -902,7 +905,7 @@ fn get_page<T: serde::de::DeserializeOwned>(
     if let Some(tok) = token {
         req = req.set("Authorization", &format!("Bearer {tok}"));
     }
-    req.call()
+    crate::saved::call(req)
         .map_err(|e| parse_api_error(e, "AppzDev", operation))?
         .into_json()
         .map_err(|e| DeployError::Api {
@@ -1012,7 +1015,7 @@ pub fn get_usage_report(api_base: &str, token: Option<&str>) -> DeployResult<Usa
         if let Some(tok) = token {
             req = req.set("Authorization", &format!("Bearer {tok}"));
         }
-        req.call()
+        crate::saved::call(req)
             .map_err(|e| parse_api_error(e, "AppzDev", operation))?
             .into_json()
             .map_err(|e| DeployError::Api {
@@ -1316,7 +1319,7 @@ pub fn list_project_aliases(
     if let Some(tok) = token {
         req = req.set("Authorization", &format!("Bearer {tok}"));
     }
-    req.call()
+    crate::saved::call(req)
         .map_err(|e| parse_api_error(e, "AppzDev", "List aliases"))?
         .into_json()
         .map_err(|e| DeployError::Api {
@@ -1363,8 +1366,7 @@ pub fn list_projects(api_base: &str, token: Option<&str>) -> DeployResult<Vec<Pr
     if let Some(tok) = token {
         req = req.set("Authorization", &format!("Bearer {tok}"));
     }
-    let resp: serde_json::Value = req
-        .call()
+    let resp: serde_json::Value = crate::saved::call(req)
         .map_err(|e| parse_api_error(e, "AppzDev", "List projects"))?
         .into_json()
         .map_err(|e| DeployError::Api {

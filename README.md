@@ -54,6 +54,11 @@ appz skills add  # install the appz agent skill into detected AI agents (--globa
 appz webhooks  # ls/add/inspect/rm/deliveries/test appz.dev webhooks; verify checks a signature locally
 ```
 
+In a terminal, `appz ls`, `projects ls`, `domains ls`, `alias ls` and `usage` show the
+last saved answer at once, marked with its age, while the live one loads and replaces it.
+Pipes and `--json` always get live data. Without a connection, add `--offline` to read the
+saved copy. Copies live in `~/.appz/saved` and are deleted on login and logout.
+
 Hosted Appz projects have versioned URL redirects. `appz redirects add|rm|import`
 stage a new version, and nothing changes live until `appz redirects promote <version>`.
 Use `ls`, `versions` and `restore <version>` to inspect and roll back. `import`

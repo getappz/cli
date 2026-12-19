@@ -8,7 +8,7 @@
 //!
 //! The project/stored team belongs to the `appz login` session, so it is only
 //! sent when that session token authenticates the request. A token from
-//! `APPZ_TOKEN` (env or vault) is bound to its own team (an org API key), and
+//! `--token` / `APPZ_TOKEN` is bound to its own team (an org API key), and
 //! sending the login's team with it is rejected; only an explicit `--scope` /
 //! `APPZ_TEAM_ID` is sent with such a token.
 
@@ -16,6 +16,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static SCOPE: OnceLock<Option<String>> = OnceLock::new();
+static TOKEN: OnceLock<Option<String>> = OnceLock::new();
 /// The resolved team and whether it was asked for explicitly (`--scope`/env).
 static TEAM: OnceLock<Option<(String, bool)>> = OnceLock::new();
 /// Set by `resolve_auth_token`: the token in use is the `appz login` session.
@@ -34,6 +35,15 @@ pub fn uses_login_token() -> bool {
 /// Record `--scope` (call once at startup, before any request).
 pub fn set_scope(scope: Option<String>) {
     let _ = SCOPE.set(scope.filter(|s| !s.is_empty()));
+}
+
+/// Record `--token` (call once at startup, before any request).
+pub fn set_token(token: Option<String>) {
+    let _ = TOKEN.set(token.filter(|t| !t.is_empty()));
+}
+
+pub(crate) fn token_flag() -> Option<String> {
+    TOKEN.get().cloned().flatten()
 }
 
 /// Pick the team source. The flag is `(value, needs_lookup)`: `--scope` and
@@ -71,7 +81,7 @@ fn project_org() -> Option<String> {
 /// and the server's membership check reports a bad one.
 fn lookup(q: &str) -> String {
     let base = std::env::var("APPZ_API_URL").unwrap_or_else(|_| "https://api.appz.dev".to_string());
-    crate::providers::appzdev::auth_token(None)
+    crate::providers::appzdev::auth_token()
         .0
         .and_then(|t| {
             appz_core::http::get(&format!("{base}/api/auth/organization/list"))

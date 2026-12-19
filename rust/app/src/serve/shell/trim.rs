@@ -49,6 +49,7 @@ pub(super) fn apply(db: &Connection, snapshot: &Value, trims: Trims, now: &str) 
     let maybe_working = ids(
         db,
         "SELECT thread_id FROM orchestration_v2_projection_turn_items
+           INDEXED BY orchestration_v2_projection_turn_items_shell_pending_idx
            WHERE type IN ('command_execution','dynamic_tool','subagent')
              AND status NOT IN ('completed','interrupted','failed','cancelled')
          UNION SELECT thread_id FROM orchestration_v2_projection_subagents
@@ -99,7 +100,17 @@ pub(super) fn apply(db: &Connection, snapshot: &Value, trims: Trims, now: &str) 
         }
     }
 
-    let mut next = snapshot.clone();
+    let mut next = Value::Object(
+        snapshot
+            .as_object()
+            .ok_or("Invalid shell snapshot")?
+            .iter()
+            .map(|(key, value)| {
+                let value = if key == "threads" { Value::Null } else { value.clone() };
+                (key.clone(), value)
+            })
+            .collect(),
+    );
     if trims.older_settled {
         // The cut and the counts read every row, sent or not.
         let mut settled: Vec<&str> = rows

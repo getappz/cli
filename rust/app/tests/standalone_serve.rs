@@ -696,10 +696,13 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
         INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json,application_event_version) VALUES ('shell-test-2','thread','shell-thread',1,'thread.updated','2026-12-05T01:02:04.000Z','user','{}','{}',2); COMMIT;").unwrap();
     ws.send(Message::Text(r#"{"_tag":"Ack","requestId":"101"}"#.into())).unwrap();
     let updated: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
-    assert_eq!(updated["values"][0]["snapshot"]["threads"][0]["title"], "Renamed");
-    assert_eq!(updated["values"][0]["snapshot"]["threads"][0]["activeRunId"], "shell-run");
-    assert_eq!(updated["values"][0]["snapshot"]["threads"][0]["status"], "running");
-    assert!(updated["values"][0]["snapshot"]["snapshotSequence"].as_u64() > shell["snapshotSequence"].as_u64());
+    let (_, _, reloaded) = auth_request(port, "/api/orchestration/shell", "GET", &header, "");
+    assert_eq!(reloaded["threads"][0]["title"], "Renamed");
+    assert_eq!(reloaded["threads"][0]["activeRunId"], "shell-run");
+    assert_eq!(reloaded["threads"][0]["status"], "running");
+    assert!(reloaded["snapshotSequence"].as_u64() > shell["snapshotSequence"].as_u64());
+    assert_eq!(updated["values"], serde_json::json!([{"kind":"thread.updated","location":"active",
+        "thread":reloaded["threads"][0],"sequence":reloaded["snapshotSequence"]}]));
 
     // Automations a Node server saved are listed as Node lists them.
     shell_db.execute_batch("INSERT INTO scheduled_tasks (task_id,title,prompt,enabled,schedule_json,project_id,thread_id,

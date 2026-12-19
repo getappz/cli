@@ -1191,6 +1191,13 @@ fn auto_launch_checks_quota_before_selecting_the_provider() {
         wait(&db, output["runId"].as_str().unwrap(), "completed");
     }
 
+    settings["fallbackModelSelection"] = json!({"instanceId":"claudeAgent","model":"auto"});
+    save(&settings);
+    let routed: Value = serde_json::from_str(&command(&home, &bin, &start)).unwrap();
+    assert_eq!(routed["modelSelection"], json!({"instanceId":"claudeAgent","model":"sonnet",
+        "options":[{"id":"effort","value":"medium"}]}));
+    wait(&db, routed["runId"].as_str().unwrap(), "completed");
+
     settings["fallbackModelSelection"] = json!({"instanceId":"codex-secondary","model":"gpt-6-luna",
         "options":[{"id":"reasoningEffort","value":"low"}]});
     save(&settings);

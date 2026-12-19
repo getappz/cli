@@ -118,6 +118,7 @@ pub(super) fn search(
         .split(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
         .filter(|term| !term.is_empty())
         .collect();
+    let explicit_term_count = terms.len();
     let proxy = mode == Some(Mode::Proxy);
     if proxy
         && terms
@@ -126,11 +127,25 @@ pub(super) fn search(
     {
         terms.push("schedule_task");
     }
-    let mut found: Vec<(u32, &Value)> = tools
+    let mut found: Vec<_> = tools
         .iter()
         .filter_map(|tool| {
             let name = tool["name"].as_str()?.to_lowercase();
             let description = tool["description"].as_str()?.to_lowercase();
+            let parameters = tool["inputSchema"]["properties"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .flat_map(|(name, property)| {
+                    [
+                        name.as_str(),
+                        property["description"].as_str().unwrap_or_default(),
+                    ]
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                .to_lowercase();
+            let exact = terms[..explicit_term_count].contains(&name.as_str());
             let score: u32 = terms
                 .iter()
                 .map(|term| {
@@ -143,7 +158,12 @@ pub(super) fn search(
                     }
                 })
                 .sum();
-            (score > 0).then_some((score, tool))
+            let parameter_matches = terms
+                .iter()
+                .filter(|term| parameters.contains(**term))
+                .count();
+            (score > 0 || parameter_matches > 0)
+                .then_some(((exact, score, parameter_matches), tool))
         })
         .collect();
     found.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
@@ -210,6 +230,11 @@ mod tests {
             tool("t3_thread_read", "Read a thread.", json!({})),
             tool("t3_thread_send", "Send a message to a thread.", json!({})),
             tool("t3_queue", "Queued messages.", json!({})),
+            tool(
+                "t3_thread_search",
+                "Find threads.",
+                json!({"properties":{"cursor":{"description":"Resume pagination here."}}}),
+            ),
         ];
         let loaded = Loaded::default();
         assert!(!loaded.is_listed("s", "t3_queue", Mode::Deferred));
@@ -227,6 +252,20 @@ mod tests {
         assert!(!loaded.is_listed("s", "t3_queue", Mode::Proxy));
         assert!(loaded.is_listed("s", CALL, Mode::Proxy));
         assert!(!loaded.is_listed("s", CALL, Mode::Deferred));
+
+        for query in ["cursor", "pagination"] {
+            let result = search(&loaded, "s", Some(Mode::Deferred), query, &tools);
+            assert_eq!(names(&result), ["t3_thread_search"]);
+        }
+        let result = search(
+            &loaded,
+            "s",
+            Some(Mode::Deferred),
+            "t3_queue thread cursor",
+            &tools,
+        );
+        assert_eq!(names(&result)[..2], ["t3_queue", "t3_thread_search"]);
+        assert!(loaded.is_listed("s", "t3_thread_search", Mode::Deferred));
     }
 
     #[test]
@@ -242,6 +281,9 @@ mod tests {
         assert_eq!(result["tools"][0]["inputSchema"], json!({"type":"object"}));
         assert!(result["tools"][1].get("inputSchema").is_none());
         assert!(!loaded.is_listed("s", "schedule_task", Mode::Deferred));
+
+        let result = search(&loaded, "s", Some(Mode::Proxy), "big_later remind", &tools);
+        assert_eq!(names(&result)[0], "big_later");
     }
 
     #[test]

@@ -68,9 +68,12 @@ fn lookup(q: &str) -> String {
     crate::providers::appzdev::auth_token(None)
         .0
         .and_then(|t| {
-            let req = ureq::get(&format!("{base}/api/auth/organization/list"))
-                .set("Authorization", &format!("Bearer {t}"));
-            crate::saved::call(req).ok()?.into_json().ok()
+            ureq::get(&format!("{base}/api/auth/organization/list"))
+                .set("Authorization", &format!("Bearer {t}"))
+                .call()
+                .ok()?
+                .into_json()
+                .ok()
         })
         .and_then(|list| match_org(&list, q))
         .unwrap_or_else(|| q.to_string())

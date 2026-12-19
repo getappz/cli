@@ -47,9 +47,6 @@ struct AppzCli {
     /// Team slug or id to act as (default: the `appz switch` choice, then the account's active team)
     #[arg(short = 'S', long, global = true, value_name = "TEAM")]
     scope: Option<String>,
-    /// Show the last saved copy without using the network (ls, projects ls, domains ls, alias ls, usage, whoami)
-    #[arg(long, global = true)]
-    offline: bool,
     #[command(subcommand)]
     command: AppzCmd,
 }
@@ -1860,14 +1857,6 @@ fn main() {
     ui::init(json);
     ASSUME_YES.store(cli.yes, std::sync::atomic::Ordering::Relaxed);
     appz_deploy::team::set_scope(cli.scope);
-    if cli.offline {
-        if !works_offline(&cli.command) {
-            error(
-                "--offline only works with `ls`, `projects ls`, `domains ls`, `alias ls`, `usage` and `whoami`",
-            );
-        }
-        live::set_offline();
-    }
     match cli.command {
         AppzCmd::Init(a) => run_init(a, json),
         AppzCmd::Install(a) => run_install(a, json),
@@ -1924,17 +1913,6 @@ fn main() {
         AppzCmd::Agents(a) => run_agents(a, json),
         AppzCmd::Update(a) => update::run(a.version, a.check, a.quiet),
         AppzCmd::Toolchain(a) => run_toolchain(a),
-    }
-}
-
-/// Commands that only read, and whose last answer is kept (or is stored locally).
-fn works_offline(cmd: &AppzCmd) -> bool {
-    match cmd {
-        AppzCmd::List(_) | AppzCmd::Usage(_) | AppzCmd::Whoami => true,
-        AppzCmd::Projects(a) => matches!(a.command, ProjectsCmd::List),
-        AppzCmd::Domains(a) => matches!(a.command, DomainsCmd::List { .. }),
-        AppzCmd::Alias(a) => matches!(a.command, Some(AliasCmd::Ls { .. })),
-        _ => false,
     }
 }
 
@@ -3149,9 +3127,6 @@ fn run_list(args: ListArgs, json: bool) {
                     "project names, --all, --prod, --environment, --status, --since, --until, --meta, --limit and --next are only supported for appz.dev projects",
                 );
             }
-            if live::offline() {
-                error("--offline is only supported for appz.dev projects");
-            }
             return run_list_legacy(&canonical, args.target, json);
         }
         Err(e) => error(&e),
@@ -4075,13 +4050,15 @@ fn run_whoami(json: bool) {
         }
         return;
     };
-    let stored = appz_deploy::load_stored_auth();
+    // APPZ_TOKEN may belong to another account than the stored login.
+    let stored = appz_deploy::load_stored_auth().filter(|s| s.token == t);
     let api_base =
         std::env::var("APPZ_API_URL").unwrap_or_else(|_| "https://api.appz.dev".to_string());
     let session_url = format!("{api_base}/api/auth/get-session");
-    let session = (!live::offline())
-        .then(|| ureq::get(&session_url).set("Authorization", &format!("Bearer {t}")))
-        .and_then(|r| r.call().ok())
+    let session = ureq::get(&session_url)
+        .set("Authorization", &format!("Bearer {t}"))
+        .call()
+        .ok()
         .and_then(|r| r.into_json::<serde_json::Value>().ok());
     let (email, org) = match session {
         Some(v) => (

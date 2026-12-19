@@ -56,8 +56,9 @@ appz webhooks  # ls/add/inspect/rm/deliveries/test appz.dev webhooks; verify che
 
 In a terminal, `appz ls`, `projects ls`, `domains ls`, `alias ls` and `usage` show the
 last saved answer at once, marked with its age, while the live one loads and replaces it.
-Pipes and `--json` always get live data. Without a connection, add `--offline` to read the
-saved copy. Copies live in `~/.appz/saved` and are deleted on login and logout.
+Without a connection the saved copy stays, with a warning. Pipes and `--json` only ever get
+live data. Copies live in `~/.appz/saved` and are deleted on login and logout. Replies the
+API marks `no-store` are not saved; today that includes `usage`.
 
 Hosted Appz projects have versioned URL redirects. `appz redirects add|rm|import`
 stage a new version, and nothing changes live until `appz redirects promote <version>`.

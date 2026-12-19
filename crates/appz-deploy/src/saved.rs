@@ -1,5 +1,5 @@
 //! Last live reply of each read-only listing, kept beside `auth.json` so it can
-//! be shown before the network answers, or with `--offline`.
+//! be shown before the network answers, or when it doesn't.
 //!
 //! A saved copy never stands in for a live answer on its own: callers opt in
 //! through [`replay`], and they show its age. Only requests sent with [`call`]
@@ -60,6 +60,7 @@ pub fn call(req: ureq::Request) -> Result<ureq::Response, ureq::Error> {
             )),
         };
     }
+    let started = SystemTime::now();
     let resp = match req.call() {
         Ok(r) => r,
         Err(e) => {
@@ -80,11 +81,14 @@ pub fn call(req: ureq::Request) -> Result<ureq::Response, ureq::Error> {
         return Ok(resp);
     }
     let mut body = Vec::new();
-    std::io::Read::read_to_end(&mut resp.into_reader(), &mut body)?;
+    if let Err(e) = std::io::Read::read_to_end(&mut resp.into_reader(), &mut body) {
+        UNREACHABLE.store(true, Ordering::SeqCst);
+        return Err(e.into());
+    }
     let body = String::from_utf8_lossy(&body);
     // A captive portal answers 200 with HTML.
     if serde_json::from_str::<serde::de::IgnoredAny>(&body).is_ok() {
-        let _ = write(&path, &body);
+        let _ = write(&path, &body, started);
     }
     ureq::Response::new(200, "OK", &body)
 }
@@ -110,13 +114,17 @@ fn create(dir: &Path) -> std::io::Result<()> {
     b.create(dir)
 }
 
+/// `at` is when the request began: a change made while it was in flight may be
+/// missing from the reply, so it must count as older than that change.
+///
 /// Atomic, so a concurrent `appz` never reads half a reply. Temp files are
 /// created owner-only on Unix and keep that mode when renamed.
-fn write(path: &Path, body: &str) -> std::io::Result<()> {
+fn write(path: &Path, body: &str, at: SystemTime) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     create(dir)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     std::io::Write::write_all(&mut tmp, body.as_bytes())?;
+    tmp.as_file().set_modified(at)?;
     tmp.persist(path).map_err(|e| e.error)?;
     prune(dir, MAX_ENTRIES)
 }
@@ -139,15 +147,10 @@ fn prune(dir: &Path, max: usize) -> std::io::Result<()> {
 /// and the age of the oldest copy used, or `None` if any copy was missing.
 pub fn replay<T, E>(f: impl FnOnce() -> Result<T, E>) -> Option<(T, SystemTime)> {
     *OLDEST.lock().unwrap() = None;
-    let before = REPLAYING.swap(true, Ordering::SeqCst);
-    let out = f();
-    REPLAYING.store(before, Ordering::SeqCst);
-    out.ok().zip(*OLDEST.lock().unwrap())
-}
-
-/// `--offline`: every [`call`] for the rest of this process is a replay.
-pub fn set_offline() {
     REPLAYING.store(true, Ordering::SeqCst);
+    let out = f();
+    REPLAYING.store(false, Ordering::SeqCst);
+    out.ok().zip(*OLDEST.lock().unwrap())
 }
 
 /// Whether the last failed [`call`] got no answer at all (as opposed to being
@@ -207,6 +210,15 @@ mod tests {
         assert!(may_keep(Some("private, no-cache")));
         assert!(!may_keep(Some("private, no-store")));
         assert!(!may_keep(Some("No-Store")));
+    }
+
+    #[test]
+    fn a_copy_is_as_old_as_its_request() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("a.json");
+        let at = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000);
+        write(&path, "[]", at).unwrap();
+        assert_eq!(read(&path), Some(("[]".to_string(), at)));
     }
 
     #[test]

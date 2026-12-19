@@ -5,7 +5,9 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{LazyLock, mpsc};
 use std::time::{Duration, Instant};
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Finding an address counts towards ureq's connect timeout (10 s or more
+/// everywhere in the CLI), so leave at least half of it for the connection.
+const RACE_LIMIT: Duration = Duration::from_secs(5);
 /// How long an address gets before the next one is tried alongside it.
 const HEAD_START: Duration = Duration::from_millis(250);
 
@@ -26,31 +28,34 @@ fn order(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
 /// Connect to each address in turn, starting the next one when the last has
 /// not answered within `HEAD_START`, and return the first that connects.
 fn race(addrs: &[SocketAddr]) -> Option<SocketAddr> {
+    let deadline = Instant::now() + RACE_LIMIT;
     let (tx, rx) = mpsc::channel();
-    let deadline = Instant::now() + CONNECT_TIMEOUT;
-    let mut failed = 0;
-    for (started, &addr) in (1..).zip(addrs) {
+    let mut waiting = addrs.iter().copied();
+    let mut running = 0;
+    while let Some(addr) = waiting.next() {
         let tx = tx.clone();
         // Not joined: an attempt that loses ends by itself at its timeout.
-        std::thread::spawn(move || {
-            let connected = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).is_ok();
+        // `thread::spawn` would panic where no more threads can be started.
+        let attempt = std::thread::Builder::new().spawn(move || {
+            let connected = TcpStream::connect_timeout(&addr, RACE_LIMIT).is_ok();
             let _ = tx.send(connected.then_some(addr));
         });
-        let next = Instant::now() + HEAD_START;
+        running += usize::from(attempt.is_ok());
+        let until = if waiting.len() == 0 {
+            deadline
+        } else {
+            deadline.min(Instant::now() + HEAD_START)
+        };
         // When every attempt so far has failed, start the next one at once.
-        while failed < started {
-            match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
+        while running > 0 {
+            match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
                 Ok(Some(winner)) => return Some(winner),
-                Ok(None) => failed += 1,
+                Ok(None) => running -= 1,
                 Err(_) => break,
             }
         }
-    }
-    while failed < addrs.len() {
-        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(Some(winner)) => return Some(winner),
-            Ok(None) => failed += 1,
-            Err(_) => break,
+        if Instant::now() >= deadline {
+            break;
         }
     }
     None
@@ -59,27 +64,22 @@ fn race(addrs: &[SocketAddr]) -> Option<SocketAddr> {
 /// ureq tries addresses one at a time and gives each half of the connect time
 /// that is left. Where IPv6 packets vanish, a host with three IPv6 addresses
 /// listed first cost 15 + 7.5 + 3.75 s on every request. So find an address
-/// that connects first (RFC 8305, "Happy Eyeballs"), and have ureq use that.
+/// that connects first (RFC 8305, "Happy Eyeballs"), and give ureq only that
+/// one: it then gets all of the time that is left.
 fn resolve(netloc: &str) -> io::Result<Vec<SocketAddr>> {
     let addrs: Vec<_> = netloc.to_socket_addrs()?.collect();
     let mixed = addrs.iter().any(SocketAddr::is_ipv4) && addrs.iter().any(SocketAddr::is_ipv6);
     if !mixed {
         return Ok(addrs);
     }
-    let mut addrs = order(addrs);
-    if let Some(winner) = race(&addrs) {
-        addrs.retain(|a| *a != winner);
-        addrs.insert(0, winner);
-    }
-    Ok(addrs)
+    let addrs = order(addrs);
+    Ok(race(&addrs).map_or(addrs, |winner| vec![winner]))
 }
 
 /// Use instead of `ureq::builder()`.
 #[must_use]
 pub fn builder() -> ureq::AgentBuilder {
-    ureq::builder()
-        .resolver(resolve)
-        .timeout_connect(CONNECT_TIMEOUT)
+    ureq::builder().resolver(resolve)
 }
 
 /// Use instead of `ureq::request()`.
@@ -154,6 +154,16 @@ mod tests {
             }
         }
         assert_eq!(race(&[]), None);
+    }
+
+    #[test]
+    fn many_dead_addresses_stop_at_the_limit() {
+        let dead: Vec<SocketAddr> = (1..=40)
+            .map(|i| SocketAddr::from(([192, 0, 2, i], 443)))
+            .collect();
+        let started = Instant::now();
+        assert_eq!(race(&dead), None);
+        assert!(started.elapsed() < RACE_LIMIT + Duration::from_secs(1));
     }
 
     /// Answers two requests and returns how many connections they used.

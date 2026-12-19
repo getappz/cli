@@ -100,7 +100,7 @@ fn search_api(query: &str) -> Vec<ApiSkill> {
         return Vec::new();
     }
     let url = format!("{SKILLS_API}?q={}&limit=10", percent_encode(query));
-    let agent = ureq::AgentBuilder::new()
+    let agent = appz_core::http::builder()
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(10))
         .build();
@@ -141,7 +141,7 @@ struct TreeResponse {
 /// network or parse error.
 fn fetch_tree(owner_repo: &str) -> Option<TreeResponse> {
     let url = format!("https://api.github.com/repos/{owner_repo}/git/trees/HEAD?recursive=1");
-    let agent = ureq::AgentBuilder::new()
+    let agent = appz_core::http::builder()
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(15))
         .build();

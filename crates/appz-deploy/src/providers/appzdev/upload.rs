@@ -168,7 +168,7 @@ pub(super) fn upload_missing(
     let stop = AtomicBool::new(false);
     let first_error = Mutex::new(None::<String>);
     let uploader = Uploader {
-        agent: ureq::builder()
+        agent: appz_core::http::builder()
             .middleware(crate::team::middleware)
             .user_agent(super::DEPLOY_USER_AGENT)
             // The wait for a reply includes sending what the system still has buffered.

@@ -166,9 +166,11 @@ impl Api {
     ) -> Result<Value, String> {
         let url = format!("{}{path}", self.base);
         let method = if body.is_some() { "POST" } else { "GET" };
-        let mut req =
-            appz_deploy::team::scoped_with(ureq::request(method, &url), self.team.as_deref())
-                .set("Authorization", &format!("Bearer {}", self.token));
+        let mut req = appz_deploy::team::scoped_with(
+            appz_core::http::request(method, &url),
+            self.team.as_deref(),
+        )
+        .set("Authorization", &format!("Bearer {}", self.token));
         for (k, v) in query {
             req = req.query(k, v);
         }

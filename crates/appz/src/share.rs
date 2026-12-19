@@ -243,7 +243,7 @@ fn wait_for_dns(url: &str) {
     let query = format!("https://1.1.1.1/dns-query?name={host}&type=A");
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
-        let reply = ureq::get(&query)
+        let reply = appz_core::http::get(&query)
             .set("accept", "application/dns-json")
             .timeout(Duration::from_secs(3))
             .call()

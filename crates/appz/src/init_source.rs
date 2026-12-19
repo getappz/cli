@@ -116,7 +116,7 @@ fn candidate_refs(remote: &appz_core::RemoteSource) -> Vec<String> {
 }
 
 fn github_default_branch(owner: &str, repo: &str) -> Option<String> {
-    let agent = ureq::AgentBuilder::new()
+    let agent = appz_core::http::builder()
         .timeout_connect(std::time::Duration::from_secs(10))
         .timeout_read(std::time::Duration::from_secs(10))
         .build();
@@ -131,7 +131,7 @@ fn github_default_branch(owner: &str, repo: &str) -> Option<String> {
 
 fn download_zip(url: &str) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    let agent = ureq::AgentBuilder::new()
+    let agent = appz_core::http::builder()
         .timeout_connect(std::time::Duration::from_secs(30))
         .timeout_read(std::time::Duration::from_secs(60))
         .build();

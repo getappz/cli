@@ -179,7 +179,7 @@ impl HttpMarkdownConverter {
             endpoint: format!("{base}{MARKDOWN_CONVERT_PATH}"),
             batch_endpoint: format!("{base}{MARKDOWN_CONVERT_BATCH_PATH}"),
             auth_header: token.map(|t| format!("Bearer {t}")),
-            agent: ureq::builder()
+            agent: appz_core::http::builder()
                 .middleware(crate::team::middleware)
                 .timeout_read(Duration::from_secs(30))
                 .timeout_write(Duration::from_secs(30))

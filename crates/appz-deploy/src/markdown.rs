@@ -945,6 +945,7 @@ fn stage_siblings(
             .or_insert_with_key(|hash| LocalBlob {
                 hash: hash.clone(),
                 path,
+                range: None,
             });
         tree.files.push(file);
     }

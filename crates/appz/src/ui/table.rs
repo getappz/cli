@@ -93,7 +93,10 @@ impl Table {
             .then(|| console::Term::stdout().size_checked())
             .flatten()
             .map(|(_, cols)| cols as usize);
-        print!("{}", self.render(width));
+        let text = self.render(width);
+        if !super::captured(&text) {
+            print!("{text}");
+        }
         // A following heading() separates itself with a blank line.
         super::HEADING_SHOWN.store(true, std::sync::atomic::Ordering::Relaxed);
     }

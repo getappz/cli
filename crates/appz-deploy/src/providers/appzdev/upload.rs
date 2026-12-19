@@ -1,14 +1,13 @@
 //! Sends the file contents the server asked for: small files many to a request, large files alone.
 
 use std::io::Read;
-use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use super::interrupt;
-use super::parse_api_error;
-use crate::static_cas::{MAX_FILE_SIZE, blob_id};
+use super::{parse_api_error, send_blobs};
+use crate::static_cas::{LocalBlob, MAX_FILE_SIZE, blob_id};
 
 /// The server takes 250 files and 8 MiB in one request. The byte limit here is lower so that all workers together
 /// hold little in memory and a retry is cheap.
@@ -25,8 +24,7 @@ const WORKERS: usize = 32;
 const LARGE_WORKERS: usize = 8;
 
 pub(super) struct MissingBlob<'a> {
-    pub hash: &'a str,
-    pub path: &'a Path,
+    pub blob: &'a LocalBlob,
     pub size: usize,
 }
 
@@ -55,13 +53,11 @@ fn plan<'a, 'b>(blobs: &'b [MissingBlob<'a>]) -> (Vec<Job<'a, 'b>>, Vec<Job<'a, 
 }
 
 /// Reads one file again and checks that it is still the content the server was told about.
-fn read_unchanged(blob: &MissingBlob) -> Result<Vec<u8>, String> {
+fn read_unchanged(blob: &LocalBlob) -> Result<Vec<u8>, String> {
     let path = blob.path.display();
-    let file = std::fs::File::open(blob.path).map_err(|e| format!("cannot open {path}: {e}"))?;
-    // One byte past the limit is enough to notice a file that grew after the scan.
     let mut data = Vec::new();
-    file.take((MAX_FILE_SIZE + 1) as u64)
-        .read_to_end(&mut data)
+    blob.open()
+        .and_then(|mut file| file.read_to_end(&mut data))
         .map_err(|e| format!("cannot read {path}: {e}"))?;
     if data.len() > MAX_FILE_SIZE {
         return Err(format!(
@@ -102,19 +98,8 @@ impl Uploader<'_> {
                 std::thread::sleep(Duration::from_millis(200 * (1 << attempt)));
             }
             interrupt::check_interrupted();
-            let mut req = self
-                .agent
-                .request(method, url)
-                .set("Content-Type", "application/octet-stream");
-            if let Some(auth) = &self.auth {
-                req = req.set("Authorization", auth);
-            }
-            match req.send_bytes(data) {
-                Ok(response) => {
-                    // Reading the reply to its end returns the connection to the pool.
-                    let _ = response.into_string();
-                    return Ok(());
-                }
+            match send_blobs(&self.agent, method, url, self.auth.as_deref(), data) {
+                Ok(()) => return Ok(()),
                 Err(ureq::Error::Status(code, _)) if code == 429 || code >= 500 => {
                     last = format!("HTTP {code} uploading {what}");
                 }
@@ -132,7 +117,7 @@ impl Uploader<'_> {
         Err(SendError::Failed(last))
     }
 
-    fn one(&self, blob: &MissingBlob) -> Result<(), String> {
+    fn one(&self, blob: &LocalBlob) -> Result<(), String> {
         let data = read_unchanged(blob)?;
         let url = format!("{}/{}", self.files_url, blob.hash);
         self.send("PUT", &url, &format!("blob {}", blob.hash), &data)
@@ -141,11 +126,11 @@ impl Uploader<'_> {
 
     fn job(&self, blobs: &[&MissingBlob]) -> Result<(), String> {
         if blobs.len() > 1 && self.batches.load(Ordering::Relaxed) {
-            let hashes: Vec<&str> = blobs.iter().map(|b| b.hash).collect();
+            let hashes: Vec<&str> = blobs.iter().map(|b| b.blob.hash.as_str()).collect();
             let mut body = serde_json::to_vec(&hashes).map_err(|e| e.to_string())?;
             body.push(b'\n');
             for blob in blobs {
-                body.extend_from_slice(&read_unchanged(blob)?);
+                body.extend_from_slice(&read_unchanged(blob.blob)?);
             }
             let what = format!("{} files", blobs.len());
             match self.send("POST", &self.files_url, &what, &body) {
@@ -162,7 +147,7 @@ impl Uploader<'_> {
             if self.stop.load(Ordering::Relaxed) {
                 return Ok(());
             }
-            self.one(blob)?;
+            self.one(blob.blob)?;
         }
         Ok(())
     }
@@ -226,7 +211,7 @@ mod tests {
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
-    use std::path::PathBuf;
+    use std::path::Path;
     use std::sync::Arc;
 
     type Seen = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
@@ -281,27 +266,28 @@ mod tests {
         (base, seen)
     }
 
-    /// Writes files and returns `(hash, path, size)` for each.
-    fn files(dir: &Path, contents: &[Vec<u8>]) -> Vec<(String, PathBuf, usize)> {
+    /// Writes files and returns each with its size.
+    fn files(dir: &Path, contents: &[Vec<u8>]) -> Vec<(LocalBlob, usize)> {
         contents
             .iter()
             .enumerate()
             .map(|(i, data)| {
                 let path = dir.join(format!("f{i}"));
                 std::fs::write(&path, data).unwrap();
-                (blob_id(data), path, data.len())
+                let blob = LocalBlob {
+                    hash: blob_id(data),
+                    path,
+                    range: None,
+                };
+                (blob, data.len())
             })
             .collect()
     }
 
-    fn missing(files: &[(String, PathBuf, usize)]) -> Vec<MissingBlob<'_>> {
+    fn missing(files: &[(LocalBlob, usize)]) -> Vec<MissingBlob<'_>> {
         files
             .iter()
-            .map(|(hash, path, size)| MissingBlob {
-                hash,
-                path,
-                size: *size,
-            })
+            .map(|(blob, size)| MissingBlob { blob, size: *size })
             .collect()
     }
 
@@ -330,10 +316,13 @@ mod tests {
         out
     }
 
-    fn expected(files: &[(String, PathBuf, usize)]) -> (Vec<String>, HashMap<String, usize>) {
-        let mut hashes: Vec<String> = files.iter().map(|f| f.0.clone()).collect();
+    fn expected(files: &[(LocalBlob, usize)]) -> (Vec<String>, HashMap<String, usize>) {
+        let mut hashes: Vec<String> = files.iter().map(|f| f.0.hash.clone()).collect();
         hashes.sort();
-        (hashes, files.iter().map(|f| (f.0.clone(), f.2)).collect())
+        (
+            hashes,
+            files.iter().map(|f| (f.0.hash.clone(), f.1)).collect(),
+        )
     }
 
     #[test]
@@ -359,14 +348,14 @@ mod tests {
 
     #[test]
     fn batches_stay_within_the_server_limits() {
-        let path = Path::new("unused");
+        let blob = LocalBlob {
+            hash: String::new(),
+            path: "unused".into(),
+            range: None,
+        };
         let blobs = |count, size| -> Vec<_> {
             (0..count)
-                .map(|_| MissingBlob {
-                    hash: "",
-                    path,
-                    size,
-                })
+                .map(|_| MissingBlob { blob: &blob, size })
                 .collect()
         };
         for (count, size) in [
@@ -425,9 +414,38 @@ mod tests {
     fn refuses_a_file_that_changed_after_the_scan() {
         let dir = tempfile::tempdir().unwrap();
         let files = files(dir.path(), &(0..20).map(|i| vec![i; 5]).collect::<Vec<_>>());
-        std::fs::write(&files[3].1, "edited").unwrap();
+        std::fs::write(&files[3].0.path, "edited").unwrap();
         let (base, _) = serve(|_, _| 200);
         let err = upload_missing(&base, "dpl_1", None, &missing(&files)).unwrap_err();
         assert!(err.contains("changed during deploy"), "{err}");
+    }
+
+    /// Rewritten pages share one staging file, so each blob must send only its own slice.
+    #[test]
+    fn sends_each_slice_of_a_shared_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("staging");
+        let pages: Vec<String> = (0..70).map(|i| format!("<p>{}</p>", i * i)).collect();
+        std::fs::write(&path, pages.concat()).unwrap();
+        let mut offset = 0;
+        let files: Vec<(LocalBlob, usize)> = pages
+            .iter()
+            .map(|page| {
+                let range = Some((offset, page.len() as u64));
+                offset += page.len() as u64;
+                let hash = blob_id(page.as_bytes());
+                let path = path.clone();
+                (LocalBlob { hash, path, range }, page.len())
+            })
+            .collect();
+        let (hashes, sizes) = expected(&files);
+        for status in [200, 404] {
+            let (base, seen) = serve(move |r, _| if r.starts_with("POST") { status } else { 200 });
+            upload_missing(&base, "dpl_1", None, &missing(&files)).unwrap();
+            if status == 404 {
+                seen.lock().unwrap().retain(|r| r.0.starts_with("PUT"));
+            }
+            assert_eq!(received(&seen, &sizes), hashes);
+        }
     }
 }

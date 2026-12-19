@@ -4056,12 +4056,11 @@ fn identify(api_base: &str, token: &str) -> Identity {
     let get = |path: &str| {
         appz_core::http::get(&format!("{api_base}{path}"))
             .set("Authorization", &format!("Bearer {token}"))
-            .call()
     };
     let rejected = |e| {
         Identity::Rejected(appz_deploy::parse_api_error(e, "AppzDev", "Check login").to_string())
     };
-    let session = match get("/api/auth/get-session") {
+    let session = match get("/api/auth/get-session").call() {
         Ok(r) => r.into_json::<serde_json::Value>().ok(),
         Err(e @ ureq::Error::Status(401, _)) => return rejected(e),
         Err(_) => None,
@@ -4083,7 +4082,7 @@ fn identify(api_base: &str, token: &str) -> Identity {
     }
     // No session: an API key, or a token that is no longer valid. Only an
     // endpoint that takes both can tell them apart.
-    match get("/v0/projects") {
+    match get("/v0/projects").call() {
         Ok(_) | Err(ureq::Error::Status(403, _)) => Identity::Key,
         Err(e @ ureq::Error::Status(401, _)) => rejected(e),
         Err(_) => Identity::Unreachable,

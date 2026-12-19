@@ -4040,59 +4040,107 @@ fn run_login(args: LoginArgs, json: bool) {
     }
 }
 
+/// What the API says about a token.
+enum Identity {
+    User {
+        email: Option<String>,
+        org: Option<String>,
+    },
+    /// Accepted, but acts for a team rather than a person (an API key).
+    Key,
+    Rejected(String),
+    Unreachable,
+}
+
+fn identify(api_base: &str, token: &str) -> Identity {
+    let get = |path: &str| {
+        appz_core::http::get(&format!("{api_base}{path}"))
+            .set("Authorization", &format!("Bearer {token}"))
+            .call()
+    };
+    let rejected = |e| {
+        Identity::Rejected(appz_deploy::parse_api_error(e, "AppzDev", "Check login").to_string())
+    };
+    let session = match get("/api/auth/get-session") {
+        Ok(r) => r.into_json::<serde_json::Value>().ok(),
+        Err(e @ ureq::Error::Status(401, _)) => return rejected(e),
+        Err(_) => None,
+    };
+    let Some(session) = session else {
+        return Identity::Unreachable;
+    };
+    let text = |p: &str| {
+        session
+            .pointer(p)
+            .and_then(|v| v.as_str())
+            .map(String::from)
+    };
+    if session.get("user").is_some_and(|u| !u.is_null()) {
+        return Identity::User {
+            email: text("/user/email"),
+            org: text("/session/activeOrganizationId"),
+        };
+    }
+    // No session: an API key, or a token that is no longer valid. Only an
+    // endpoint that takes both can tell them apart.
+    match get("/v0/projects") {
+        Ok(_) | Err(ureq::Error::Status(403, _)) => Identity::Key,
+        Err(e @ ureq::Error::Status(401, _)) => rejected(e),
+        Err(_) => Identity::Unreachable,
+    }
+}
+
 fn run_whoami(json: bool) {
     let token = appz_deploy::resolve_auth_token(None);
-    let Some(t) = token else {
-        if json {
-            println!("{}", serde_json::json!({ "authenticated": false }));
-        } else {
-            ui::hint("Not logged in. Run `appz login` or set APPZ_TOKEN");
-        }
-        return;
-    };
-    // APPZ_TOKEN may belong to another account than the stored login.
-    let stored = appz_deploy::load_stored_auth().filter(|s| s.token == t);
+    // Project and deploy commands prefer this one, so they can work while the login is dead.
+    let vault_token = appz_deploy::team::uses_login_token()
+        && crate::secrets::deploy_env(&resolve_root(Path::new(".")), &["APPZ_TOKEN".to_string()])
+            .is_ok_and(|v| v.vars.get("APPZ_TOKEN").is_some_and(|t| !t.is_empty()));
     let api_base =
         std::env::var("APPZ_API_URL").unwrap_or_else(|_| "https://api.appz.dev".to_string());
-    let session_url = format!("{api_base}/api/auth/get-session");
-    let session = appz_core::http::get(&session_url)
-        .set("Authorization", &format!("Bearer {t}"))
-        .call()
-        .ok()
-        .and_then(|r| r.into_json::<serde_json::Value>().ok());
-    let (email, org) = match session {
-        Some(v) => (
-            v.get("user")
-                .and_then(|u| u.get("email"))
-                .and_then(|s| s.as_str())
-                .map(String::from),
-            v.get("session")
-                .and_then(|s| s.get("activeOrganizationId"))
-                .and_then(|s| s.as_str())
-                .map(String::from),
-        ),
-        None => (
-            stored.as_ref().and_then(|s| s.email.clone()),
-            stored.as_ref().and_then(|s| s.organization_id.clone()),
-        ),
+    let identity = match &token {
+        Some(t) => identify(&api_base, t),
+        None => Identity::Rejected("Not logged in. Run `appz login` or set APPZ_TOKEN".into()),
+    };
+    let (authenticated, email, org) = match &identity {
+        Identity::User { email, org } => (true, email.clone(), org.clone()),
+        Identity::Key => (true, None, None),
+        Identity::Rejected(_) => (false, None, None),
+        Identity::Unreachable => {
+            // APPZ_TOKEN may belong to another account than the stored login.
+            let stored =
+                appz_deploy::load_stored_auth().filter(|s| Some(&s.token) == token.as_ref());
+            let (email, org) = stored.map_or((None, None), |s| (s.email, s.organization_id));
+            (true, email, org)
+        }
     };
     if json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "authenticated": true,
-                "email": email,
-                "organizationId": org,
-            })
-        );
+        let mut out = serde_json::json!({ "authenticated": authenticated });
+        if authenticated {
+            out["email"] = email.into();
+            out["organizationId"] = org.into();
+        }
+        out["vaultToken"] = vault_token.into();
+        println!("{out}");
+        return;
+    }
+    if let Identity::Rejected(reason) = &identity {
+        ui::hint(reason);
     } else {
-        ui::print_kv(&[
-            (
-                "User",
-                email.unwrap_or_else(|| "authenticated via token".into()),
-            ),
-            ("Organization", org.unwrap_or_default()),
-        ]);
+        let user = email.unwrap_or_else(|| {
+            match identity {
+                Identity::Key => "none (APPZ_TOKEN acts for a team, not a user)",
+                _ => "unknown",
+            }
+            .into()
+        });
+        ui::print_kv(&[("User", user), ("Organization", org.unwrap_or_default())]);
+        if matches!(identity, Identity::Unreachable) {
+            ui::warning("Could not reach the API to check this login");
+        }
+    }
+    if vault_token {
+        ui::hint("Project and deploy commands use APPZ_TOKEN from the vault instead of your login");
     }
 }
 

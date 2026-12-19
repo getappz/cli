@@ -19,12 +19,9 @@ pub enum DeployError {
         reason: String,
     },
 
-    #[error("{provider}: not authenticated. Set {env_var} or run: {login_hint}")]
-    AuthMissing {
-        provider: &'static str,
-        env_var: &'static str,
-        login_hint: String,
-    },
+    /// The API answered 401; `reason` names the credential it refused.
+    #[error("{reason}")]
+    AuthMissing { reason: &'static str },
 
     #[error("{provider}: deploy failed: {reason}")]
     DeployFailed {

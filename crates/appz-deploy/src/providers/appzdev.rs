@@ -228,6 +228,14 @@ fn post_promote(
     }
 }
 
+fn auth_rejected(login_token: bool) -> &'static str {
+    if login_token {
+        "not logged in, or your login has expired. Run `appz login`"
+    } else {
+        "APPZ_TOKEN was rejected. Replace it, or remove it (from the environment or `appz vault`) and run `appz login`"
+    }
+}
+
 pub fn parse_api_error(
     err: ureq::Error,
     provider_name: &'static str,
@@ -249,9 +257,7 @@ pub fn parse_api_error(
                     };
                 }
                 return DeployError::AuthMissing {
-                    provider: provider_name,
-                    env_var: "APPZ_TOKEN",
-                    login_hint: "run `appz login` or set APPZ_TOKEN".to_string(),
+                    reason: auth_rejected(crate::team::uses_login_token()),
                 };
             }
             if code == 409 && operation.contains("Verify") {
@@ -3746,6 +3752,13 @@ Connection: close
             DeployError::Api { reason, .. } => assert!(reason.contains("browser")),
             other => panic!("expected Api, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn rejected_credentials_are_named() {
+        let login = auth_rejected(true);
+        assert!(login.contains("appz login") && !login.contains("APPZ_TOKEN"));
+        assert!(auth_rejected(false).starts_with("APPZ_TOKEN was rejected"));
     }
 
     #[test]

@@ -191,7 +191,18 @@ impl Api {
                     .find_map(|k| j.get(k).and_then(|m| m.as_str()))
                     .map_or_else(|| format!("HTTP {code}"), String::from))
             }
-            Err(e) => Err(appz_deploy::parse_api_error(e, "AppzDev", "Team request").to_string()),
+            Err(e) => Err(
+                match appz_deploy::parse_api_error(e, "AppzDev", "Team request") {
+                    // These routes only take a user session, so a valid API key fails too.
+                    appz_deploy::DeployError::AuthMissing { .. }
+                        if path.starts_with("/api/auth/")
+                            && !appz_deploy::team::uses_login_token() =>
+                    {
+                        "APPZ_TOKEN was not accepted: team commands need your login session. Unset APPZ_TOKEN and run `appz login`".into()
+                    }
+                    e => e.to_string(),
+                },
+            ),
         }
     }
 

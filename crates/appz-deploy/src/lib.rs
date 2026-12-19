@@ -7,6 +7,7 @@ mod output;
 mod provider;
 mod providers;
 pub mod redirects;
+pub mod saved;
 pub mod static_cas;
 pub mod team;
 pub mod tunnel;

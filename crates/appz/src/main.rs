@@ -14,6 +14,7 @@ mod deploy_state;
 mod dev_install;
 mod init_source;
 mod list_filters;
+mod live;
 mod mcp;
 mod project_ops;
 mod redirects;
@@ -2861,11 +2862,12 @@ fn usage_row(u: &appz_deploy::UsageEntry) -> Vec<String> {
 }
 
 fn run_usage(args: UsageArgs, json: bool) {
-    let fetch = ui::fetching("usage");
-    let report = match deploy::usage_report(Path::new("."), args.target) {
-        Ok(r) => r,
-        Err(e) => error(&e),
-    };
+    let (report, fetch) = live::fetch(
+        "usage",
+        json,
+        || deploy::usage_report(Path::new("."), args.target.clone()),
+        show_usage,
+    );
     if json {
         println!("{}", serde_json::to_string_pretty(&report).unwrap());
         return;
@@ -2874,6 +2876,10 @@ fn run_usage(args: UsageArgs, json: bool) {
         "Usage against plan limits ({})",
         ui::fmt::plural(report.usage.len(), "resource")
     ));
+    show_usage(&report);
+}
+
+fn show_usage(report: &appz_deploy::UsageReport) {
     if report.usage.is_empty() {
         ui::empty("usage", None);
     } else {
@@ -2893,36 +2899,43 @@ fn run_usage(args: UsageArgs, json: bool) {
 
 fn run_alias_ls(dir: &Path, target: Option<String>, json: bool) {
     let canonical = resolve_root(dir);
-    let fetch = ui::fetching("aliases");
-    match deploy::list_aliases(&canonical, target) {
-        Ok(aliases) if json => println!("{}", serde_json::to_string_pretty(&aliases).unwrap()),
-        Ok(aliases) => {
-            fetch.done(&format!(
-                "{} found",
-                ui::fmt::plural(aliases.len(), "alias")
-            ));
-            if aliases.is_empty() {
-                ui::empty("aliases", Some("Run `appz alias set <domain>` to add one"));
-                return;
-            }
-            let now = ui::fmt::now_ms();
-            let mut t = ui::Table::new(&["Host", "Deployment", "Age", "Production"]);
-            for a in &aliases {
-                t.row(vec![
-                    ui::theme::out::link(&a.host),
-                    a.deployment_id.clone(),
-                    ui::fmt::age(a.created_at, now),
-                    if a.is_production {
-                        ui::theme::out::green("✓")
-                    } else {
-                        String::new()
-                    },
-                ]);
-            }
-            t.print();
-        }
-        Err(e) => error(&e),
+    let (aliases, fetch) = live::fetch(
+        "aliases",
+        json,
+        || deploy::list_aliases(&canonical, target.clone()),
+        |a| show_aliases(a),
+    );
+    if json {
+        println!("{}", serde_json::to_string_pretty(&aliases).unwrap());
+        return;
     }
+    fetch.done(&format!(
+        "{} found",
+        ui::fmt::plural(aliases.len(), "alias")
+    ));
+    show_aliases(&aliases);
+}
+
+fn show_aliases(aliases: &[appz_deploy::AliasInfo]) {
+    if aliases.is_empty() {
+        ui::empty("aliases", Some("Run `appz alias set <domain>` to add one"));
+        return;
+    }
+    let now = ui::fmt::now_ms();
+    let mut t = ui::Table::new(&["Host", "Deployment", "Age", "Production"]);
+    for a in aliases {
+        t.row(vec![
+            ui::theme::out::link(&a.host),
+            a.deployment_id.clone(),
+            ui::fmt::age(a.created_at, now),
+            if a.is_production {
+                ui::theme::out::green("✓")
+            } else {
+                String::new()
+            },
+        ]);
+    }
+    t.print();
 }
 
 fn run_alias_rm(dir: &Path, target: Option<String>, host: &str, json: bool) {
@@ -3130,67 +3143,71 @@ fn run_list(args: ListArgs, json: bool) {
         Ok(q) => q,
         Err(e) => error(&e),
     };
-    let fetch = ui::fetching("deployments");
-    match deploy::list_page(&canonical, args.target, &query) {
-        Ok(page) => {
-            if json {
-                let mut out = serde_json::to_value(&page).unwrap();
-                out["filters"] = list_filters_json(&query);
-                println!("{}", serde_json::to_string_pretty(&out).unwrap());
-                return;
-            }
-            let scope = query
-                .project
-                .as_deref()
-                .map_or_else(|| "this team".to_string(), |p| p.to_string());
-            fetch.done(&format!(
-                "{} found for {scope}",
-                ui::fmt::plural(page.items.len(), "deployment")
-            ));
-            if page.items.is_empty() {
-                ui::empty("deployments", Some("Run `appz deploy` to create one"));
-                return;
-            }
-            let now = ui::fmt::now_ms();
-            let mut headers = vec!["Age"];
-            if team_wide {
-                headers.push("Project");
-            }
-            headers.extend(["ID", "Status", "URL"]);
-            let mut t = ui::Table::new(&headers);
-            for d in &page.items {
-                let mut row = vec![
-                    d.created_at
-                        .map(|c| ui::fmt::age(c, now))
-                        .unwrap_or_default(),
-                ];
-                if team_wide {
-                    row.push(
-                        d.project_slug
-                            .clone()
-                            .or_else(|| d.project_name.clone())
-                            .or_else(|| d.project_id.clone())
-                            .unwrap_or_default(),
-                    );
-                }
-                row.push(d.id.clone());
-                row.push(deployment_status(
-                    d.status.as_deref().unwrap_or("unknown"),
-                    d.is_current,
-                ));
-                row.push(
-                    d.url
-                        .as_deref()
-                        .map(ui::theme::out::link)
-                        .unwrap_or_default(),
-                );
-                t.row(row);
-            }
-            t.print();
-            print_next_hint(&page.next, "appz ls");
-        }
-        Err(e) => error(&e),
+    let (page, fetch) = live::fetch(
+        "deployments",
+        json,
+        || deploy::list_page(&canonical, args.target.clone(), &query),
+        |p| show_deployments(p, team_wide),
+    );
+    if json {
+        let mut out = serde_json::to_value(&page).unwrap();
+        out["filters"] = list_filters_json(&query);
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+        return;
     }
+    let scope = query
+        .project
+        .as_deref()
+        .map_or_else(|| "this team".to_string(), |p| p.to_string());
+    fetch.done(&format!(
+        "{} found for {scope}",
+        ui::fmt::plural(page.items.len(), "deployment")
+    ));
+    show_deployments(&page, team_wide);
+}
+
+fn show_deployments(page: &appz_deploy::Page<appz_deploy::TeamDeployment>, team_wide: bool) {
+    if page.items.is_empty() {
+        ui::empty("deployments", Some("Run `appz deploy` to create one"));
+        return;
+    }
+    let now = ui::fmt::now_ms();
+    let mut headers = vec!["Age"];
+    if team_wide {
+        headers.push("Project");
+    }
+    headers.extend(["ID", "Status", "URL"]);
+    let mut t = ui::Table::new(&headers);
+    for d in &page.items {
+        let mut row = vec![
+            d.created_at
+                .map(|c| ui::fmt::age(c, now))
+                .unwrap_or_default(),
+        ];
+        if team_wide {
+            row.push(
+                d.project_slug
+                    .clone()
+                    .or_else(|| d.project_name.clone())
+                    .or_else(|| d.project_id.clone())
+                    .unwrap_or_default(),
+            );
+        }
+        row.push(d.id.clone());
+        row.push(deployment_status(
+            d.status.as_deref().unwrap_or("unknown"),
+            d.is_current,
+        ));
+        row.push(
+            d.url
+                .as_deref()
+                .map(ui::theme::out::link)
+                .unwrap_or_default(),
+        );
+        t.row(row);
+    }
+    t.print();
+    print_next_hint(&page.next, "appz ls");
 }
 
 /// Open `url` in the default browser (best effort).
@@ -3475,6 +3492,33 @@ fn domain_project(t: &appz_deploy::TeamDomain) -> String {
         .unwrap_or_default()
 }
 
+fn show_domains(page: &appz_deploy::Page<appz_deploy::TeamDomain>) {
+    if page.items.is_empty() {
+        ui::empty(
+            "custom domains",
+            Some("Run `appz domains add <domain>` to connect one"),
+        );
+        return;
+    }
+    let mut t = ui::Table::new(&["Domain", "Project", "Status", "SSL", "Verified"]);
+    for item in &page.items {
+        let d = &item.domain;
+        t.row(vec![
+            d.domain.clone(),
+            domain_project(item),
+            ui::fmt::status(d.display_status()),
+            ui::fmt::status(d.ssl_status.as_deref().unwrap_or("")),
+            if d.verified {
+                ui::theme::out::green("✓")
+            } else {
+                String::new()
+            },
+        ]);
+    }
+    t.print();
+    print_next_hint(&page.next, "appz domains ls");
+}
+
 fn run_domains(args: DomainsArgs, json: bool) {
     let canonical = resolve_root(&args.dir);
     match args.command {
@@ -3511,44 +3555,21 @@ fn run_domains(args: DomainsArgs, json: bool) {
                 limit: None,
                 cursor: next,
             };
-            let fetch = ui::fetching("domains");
-            match deploy::list_domains_page(&canonical, args.target, &query) {
-                Ok(page) => {
-                    if json {
-                        println!("{}", serde_json::to_string_pretty(&page).unwrap());
-                        return;
-                    }
-                    fetch.done(&format!(
-                        "{} found",
-                        ui::fmt::plural(page.items.len(), "domain")
-                    ));
-                    if page.items.is_empty() {
-                        ui::empty(
-                            "custom domains",
-                            Some("Run `appz domains add <domain>` to connect one"),
-                        );
-                        return;
-                    }
-                    let mut t = ui::Table::new(&["Domain", "Project", "Status", "SSL", "Verified"]);
-                    for item in &page.items {
-                        let d = &item.domain;
-                        t.row(vec![
-                            d.domain.clone(),
-                            domain_project(item),
-                            ui::fmt::status(d.display_status()),
-                            ui::fmt::status(d.ssl_status.as_deref().unwrap_or("")),
-                            if d.verified {
-                                ui::theme::out::green("✓")
-                            } else {
-                                String::new()
-                            },
-                        ]);
-                    }
-                    t.print();
-                    print_next_hint(&page.next, "appz domains ls");
-                }
-                Err(e) => error(&e),
+            let (page, fetch) = live::fetch(
+                "domains",
+                json,
+                || deploy::list_domains_page(&canonical, args.target.clone(), &query),
+                show_domains,
+            );
+            if json {
+                println!("{}", serde_json::to_string_pretty(&page).unwrap());
+                return;
             }
+            fetch.done(&format!(
+                "{} found",
+                ui::fmt::plural(page.items.len(), "domain")
+            ));
+            show_domains(&page);
         }
         DomainsCmd::Verify { domain } => {
             match deploy::verify_domain(&canonical, args.target, &domain) {
@@ -3701,46 +3722,50 @@ fn project_restore_command(dir: &Path, name: &str) -> String {
     format!("appz projects '{quoted}' --target appzdev restore {name}")
 }
 
+fn show_projects(projects: &[appz_deploy::ProjectInfo]) {
+    if projects.is_empty() {
+        ui::empty(
+            "projects",
+            Some("Run `appz projects add <name>` to create one"),
+        );
+        return;
+    }
+    // The API returns neither framework nor an update time
+    // (only createdAt and productionUrl).
+    let mut t = ui::Table::new(&["Name", "ID", "Production URL", "Created"]);
+    for p in projects {
+        t.row(vec![
+            p.name.clone(),
+            p.id.clone(),
+            p.production_url
+                .as_deref()
+                .map(ui::theme::out::link)
+                .unwrap_or_default(),
+            p.created_at.map(ui::fmt::ago).unwrap_or_default(),
+        ]);
+    }
+    t.print();
+}
+
 fn run_projects(args: ProjectsArgs, json: bool) {
     let canonical = resolve_root(&args.dir);
     match args.command {
         ProjectsCmd::List => {
-            let fetch = ui::fetching("projects");
-            match deploy::list_projects(&canonical, args.target) {
-                Ok(projects) => {
-                    if json {
-                        println!("{}", serde_json::to_string_pretty(&projects).unwrap());
-                        return;
-                    }
-                    fetch.done(&format!(
-                        "{} found",
-                        ui::fmt::plural(projects.len(), "project")
-                    ));
-                    if projects.is_empty() {
-                        ui::empty(
-                            "projects",
-                            Some("Run `appz projects add <name>` to create one"),
-                        );
-                        return;
-                    }
-                    // The API returns neither framework nor an update time
-                    // (only createdAt and productionUrl).
-                    let mut t = ui::Table::new(&["Name", "ID", "Production URL", "Created"]);
-                    for p in &projects {
-                        t.row(vec![
-                            p.name.clone(),
-                            p.id.clone(),
-                            p.production_url
-                                .as_deref()
-                                .map(ui::theme::out::link)
-                                .unwrap_or_default(),
-                            p.created_at.map(ui::fmt::ago).unwrap_or_default(),
-                        ]);
-                    }
-                    t.print();
-                }
-                Err(e) => error(&e),
+            let (projects, fetch) = live::fetch(
+                "projects",
+                json,
+                || deploy::list_projects(&canonical, args.target.clone()),
+                |p| show_projects(p),
+            );
+            if json {
+                println!("{}", serde_json::to_string_pretty(&projects).unwrap());
+                return;
             }
+            fetch.done(&format!(
+                "{} found",
+                ui::fmt::plural(projects.len(), "project")
+            ));
+            show_projects(&projects);
         }
         ProjectsCmd::Add { name } => match deploy::add_project(&canonical, args.target, &name) {
             Ok(p) => {
@@ -4025,7 +4050,8 @@ fn run_whoami(json: bool) {
         }
         return;
     };
-    let stored = appz_deploy::load_stored_auth();
+    // APPZ_TOKEN may belong to another account than the stored login.
+    let stored = appz_deploy::load_stored_auth().filter(|s| s.token == t);
     let api_base =
         std::env::var("APPZ_API_URL").unwrap_or_else(|_| "https://api.appz.dev".to_string());
     let session_url = format!("{api_base}/api/auth/get-session");

@@ -96,6 +96,12 @@ fn resolved() -> Option<(String, bool)> {
     .clone()
 }
 
+/// Whether `--scope` or `APPZ_TEAM_ID` names the team.
+pub fn is_explicit() -> bool {
+    let set = |v: Option<String>| v.is_some_and(|s| !s.is_empty());
+    set(SCOPE.get().cloned().flatten()) || set(std::env::var("APPZ_TEAM_ID").ok())
+}
+
 /// The team id for this run, if any.
 pub fn current_team() -> Option<String> {
     resolved().map(|(id, _)| id)
@@ -127,6 +133,9 @@ pub fn scoped(req: ureq::Request) -> ureq::Request {
 }
 
 pub fn request(method: &str, url: &str) -> ureq::Request {
+    if method != "GET" {
+        crate::saved::note_change();
+    }
     scoped(ureq::request(method, url))
 }
 

@@ -1,65 +1,88 @@
 //! Build appz.dev's public asset URLs from the bytes in its upload manifest.
 use crate::static_cas::{
-    LocalBlob, MAX_FILE_SIZE, ScannedFileEntry, ScannedTree, blob_id, has_content_hash,
+    LocalBlob, MAX_FILE_SIZE, ScannedFileEntry, ScannedTree, blob_id, has_content_hash, par_map,
     scan_output_dir,
 };
 use lol_html::{RewriteStrSettings, element, rewrite_str};
 use percent_encoding::percent_decode_str;
 use regex::{Captures, Regex};
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
-use std::path::Path;
-use std::sync::LazyLock;
+use std::io::{Read, Seek, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 use tempfile::TempDir;
 use url::Url;
 
 type Aliases = HashMap<String, String>;
 
+/// Aliases as one page sees them: URLs it pins keep their original name.
+#[derive(Clone, Copy)]
+struct PageAliases<'a> {
+    all: &'a Aliases,
+    pinned: &'a HashSet<String>,
+}
+
+impl PageAliases<'_> {
+    fn get(&self, path: &str) -> Option<&String> {
+        self.all.get(path).filter(|_| !self.pinned.contains(path))
+    }
+}
+
 // Keep the original paths for runtime imports, SRI, service workers and incoming links.
 // The aliases share CAS blobs with their originals unless a stylesheet was rewritten.
 pub(crate) fn prepare_upload(root: &Path) -> Result<(ScannedTree, TempDir), String> {
     let mut tree = scan_output_dir(root)?;
-    let stage = tempfile::tempdir().map_err(|e| format!("cannot stage upload: {e}"))?;
+    let dir = tempfile::tempdir().map_err(|e| format!("cannot stage upload: {e}"))?;
+    let stage = Stage::create(&dir).map_err(|e| format!("cannot stage upload: {e}"))?;
     let mut occupied: HashSet<_> = tree.files.iter().map(|f| f.path.clone()).collect();
     let mut aliases = Aliases::new();
     let mut additions = Vec::new();
-    for file in &tree.files {
-        if eligible(file)
-            && !file.r#type.starts_with("text/css")
-            && !may_import_modules(file, &tree.blobs_by_hash)?
-        {
+    let candidates: Vec<_> = tree
+        .files
+        .iter()
+        .filter(|f| eligible(f) && !f.r#type.starts_with("text/css"))
+        .collect();
+    let imports = par_map(&candidates, |f| may_import_modules(f, &tree.blobs_by_hash));
+    for (file, may_import) in candidates.into_iter().zip(imports) {
+        if !may_import? {
             add_alias(file, &mut occupied, &mut aliases, &mut additions);
         }
     }
     // All stylesheets see the same map. CSS imports can still use their original URL.
     let mut css_aliases = Aliases::new();
-    for file in &tree.files {
-        if eligible(file) && file.r#type.starts_with("text/css") {
-            let mut css = file.clone();
-            if !aliases.is_empty() {
-                rewrite_blob(&mut css, &mut tree.blobs_by_hash, &stage, |source| {
-                    Ok(rewrite_css(source, &file_url(&file.path), &aliases))
-                })?;
-            }
-            add_alias(&css, &mut occupied, &mut css_aliases, &mut additions);
-        }
+    let mut sheets: Vec<_> = tree
+        .files
+        .iter()
+        .filter(|f| eligible(f) && f.r#type.starts_with("text/css"))
+        .cloned()
+        .collect();
+    if !aliases.is_empty() {
+        rewrite_blobs(
+            sheets.iter_mut().collect(),
+            &mut tree.blobs_by_hash,
+            &stage,
+            |source, base| Ok(rewrite_css(source, &base, &aliases)),
+        )?;
+    }
+    for css in &sheets {
+        add_alias(css, &mut occupied, &mut css_aliases, &mut additions);
     }
     aliases.extend(css_aliases);
     if !aliases.is_empty() {
-        for file in &mut tree.files {
-            if file.r#type.starts_with("text/html") && file.immutable != Some(true) {
-                let base = file_url(&file.path);
-                rewrite_blob(file, &mut tree.blobs_by_hash, &stage, |source| {
-                    rewrite_html(source, base, &aliases)
-                })?;
-            }
-        }
+        let pages = tree
+            .files
+            .iter_mut()
+            .filter(|f| f.r#type.starts_with("text/html") && f.immutable != Some(true))
+            .collect();
+        rewrite_blobs(pages, &mut tree.blobs_by_hash, &stage, |source, base| {
+            rewrite_html(source, base, &aliases)
+        })?;
     }
     tree.files.extend(additions);
     tree.total_bytes = tree.files.iter().map(|f| f.size).sum();
     let live: HashSet<_> = tree.files.iter().map(|f| &f.hash).collect();
     tree.blobs_by_hash.retain(|hash, _| live.contains(hash));
-    Ok((tree, stage))
+    Ok((tree, dir))
 }
 
 fn eligible(file: &ScannedFileEntry) -> bool {
@@ -125,8 +148,9 @@ fn read_blob(
     blobs: &HashMap<String, LocalBlob>,
 ) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::with_capacity(file.size);
-    std::fs::File::open(&blobs[&file.hash].path)
-        .and_then(|f| f.take((MAX_FILE_SIZE + 1) as u64).read_to_end(&mut bytes))
+    blobs[&file.hash]
+        .open()
+        .and_then(|mut f| f.read_to_end(&mut bytes))
         .map_err(|e| format!("cannot read {}: {e}", file.path))?;
     if bytes.len() != file.size || blob_id(&bytes) != file.hash {
         return Err(format!(
@@ -137,39 +161,89 @@ fn read_blob(
     Ok(bytes)
 }
 
-fn rewrite_blob(
-    file: &mut ScannedFileEntry,
+/// Rewrite every file in parallel, then apply the results in file order so
+/// warnings, errors and the manifest do not depend on thread timing.
+fn rewrite_blobs(
+    files: Vec<&mut ScannedFileEntry>,
     blobs: &mut HashMap<String, LocalBlob>,
-    stage: &TempDir,
-    rewrite: impl FnOnce(&str) -> Result<String, String>,
+    stage: &Stage,
+    rewrite: impl Fn(&str, Url) -> Result<String, String> + Sync,
 ) -> Result<(), String> {
+    let results = par_map(&files, |file| rewrite_blob(file, blobs, stage, &rewrite));
+    for (file, result) in files.into_iter().zip(results) {
+        match result? {
+            Rewrite::Unchanged => {}
+            Rewrite::NotUtf8 => eprintln!(
+                "warning: {} is not UTF-8; its asset references are not fingerprinted",
+                file.path
+            ),
+            Rewrite::Staged { blob, size } => {
+                file.size = size;
+                file.hash.clone_from(&blob.hash);
+                blobs.insert(blob.hash.clone(), blob);
+            }
+        }
+    }
+    Ok(())
+}
+
+enum Rewrite {
+    Unchanged,
+    NotUtf8,
+    Staged { blob: LocalBlob, size: usize },
+}
+
+fn rewrite_blob(
+    file: &ScannedFileEntry,
+    blobs: &HashMap<String, LocalBlob>,
+    stage: &Stage,
+    rewrite: impl Fn(&str, Url) -> Result<String, String>,
+) -> Result<Rewrite, String> {
     let bytes = read_blob(file, blobs)?;
     let Ok(source) = std::str::from_utf8(&bytes) else {
-        eprintln!(
-            "warning: {} is not UTF-8; its asset references are not fingerprinted",
-            file.path
-        );
-        return Ok(());
+        return Ok(Rewrite::NotUtf8);
     };
-    let updated = rewrite(source)?;
+    let updated = rewrite(source, file_url(&file.path))?;
     if updated == source {
-        return Ok(());
+        return Ok(Rewrite::Unchanged);
     }
     if updated.len() > MAX_FILE_SIZE {
         return Err(format!("{} exceeds 25 MB after fingerprinting", file.path));
     }
-    file.size = updated.len();
-    file.hash = blob_id(updated.as_bytes());
-    let path = stage.path().join(file.hash.trim_start_matches("b3:"));
-    std::fs::write(&path, updated).map_err(|e| format!("cannot stage {}: {e}", file.path))?;
-    blobs.insert(
-        file.hash.clone(),
-        LocalBlob {
-            hash: file.hash.clone(),
-            path,
+    let range = stage
+        .append(updated.as_bytes())
+        .map_err(|e| format!("cannot stage {}: {e}", file.path))?;
+    Ok(Rewrite::Staged {
+        blob: LocalBlob {
+            hash: blob_id(updated.as_bytes()),
+            path: stage.path.clone(),
+            range: Some(range),
         },
-    );
-    Ok(())
+        size: updated.len(),
+    })
+}
+
+/// Rewritten content, all in one file: creating a file per page costs several
+/// times more than rewriting the page, mostly in virus scanners.
+struct Stage {
+    path: PathBuf,
+    file: Mutex<std::fs::File>,
+}
+
+impl Stage {
+    fn create(dir: &TempDir) -> std::io::Result<Self> {
+        let path = dir.path().join("rewritten");
+        let file = Mutex::new(std::fs::File::create_new(&path)?);
+        Ok(Self { path, file })
+    }
+
+    /// Returns the `(offset, length)` of `bytes` in the file.
+    fn append(&self, bytes: &[u8]) -> std::io::Result<(u64, u64)> {
+        let mut file = self.file.lock().unwrap();
+        let offset = file.stream_position()?;
+        file.write_all(bytes)?;
+        Ok((offset, bytes.len() as u64))
+    }
 }
 
 fn file_url(path: &str) -> Url {
@@ -199,7 +273,7 @@ fn site_path(raw: &str, base: &Url) -> Option<String> {
     )
 }
 
-fn rewrite_url(raw: &str, base: &Url, aliases: &Aliases) -> Option<String> {
+fn rewrite_url(raw: &str, base: &Url, aliases: PageAliases) -> Option<String> {
     let end = raw.find(['?', '#']).unwrap_or(raw.len());
     let path = &raw[..end];
     let key = site_path(raw, base)?;
@@ -212,6 +286,11 @@ fn rewrite_url(raw: &str, base: &Url, aliases: &Aliases) -> Option<String> {
 }
 
 fn rewrite_css(source: &str, base: &Url, aliases: &Aliases) -> String {
+    let pinned = HashSet::new();
+    let aliases = PageAliases {
+        all: aliases,
+        pinned: &pinned,
+    };
     // Consume comments and ordinary strings so their URL-like text stays literal.
     static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -235,7 +314,7 @@ fn rewrite_css(source: &str, base: &Url, aliases: &Aliases) -> String {
         .into_owned()
 }
 
-fn rewrite_srcset(raw: &str, base: &Url, aliases: &Aliases) -> String {
+fn rewrite_srcset(raw: &str, base: &Url, aliases: PageAliases) -> String {
     let mut rest = raw;
     let mut result = String::with_capacity(raw.len());
     while !rest.is_empty() {
@@ -312,16 +391,9 @@ fn rewrite_html(source: &str, mut base: Url, aliases: &Aliases) -> Result<String
         },
     )
     .map_err(|e| e.to_string())?;
-    let filtered;
-    let aliases = if pinned.is_empty() {
-        aliases
-    } else {
-        filtered = aliases
-            .iter()
-            .filter(|(path, _)| !pinned.contains(*path))
-            .map(|(path, suffix)| (path.clone(), suffix.clone()))
-            .collect();
-        &filtered
+    let aliases = PageAliases {
+        all: aliases,
+        pinned: &pinned,
     };
     rewrite_str(source, RewriteStrSettings {
         element_content_handlers: vec![element!(
@@ -387,7 +459,9 @@ mod tests {
             let mut seen = HashSet::new();
             for entry in &tree.files {
                 assert!(seen.insert(entry.path.clone()));
-                let bytes = fs::read(&tree.blobs_by_hash[&entry.hash].path).unwrap();
+                let mut bytes = Vec::new();
+                let mut blob = tree.blobs_by_hash[&entry.hash].open().unwrap();
+                blob.read_to_end(&mut bytes).unwrap();
                 assert_eq!(blob_id(&bytes), entry.hash);
                 assert_eq!(bytes.len(), entry.size);
                 if entry.path == "/pages/index.html" {
@@ -511,5 +585,35 @@ mod tests {
                 "background:url(\"hero image-1234567890.png"
             )
         );
+    }
+
+    #[test]
+    fn every_page_rewritten_in_parallel_keeps_its_own_bytes() {
+        let site = tempfile::tempdir().unwrap();
+        let root = site.path();
+        fs::write(root.join("logo.png"), "logo").unwrap();
+        fs::write(root.join("app.js"), "console.log(1)").unwrap();
+        for i in 0..64 {
+            // Every fourth page pins app.js; pages 60.. share one content.
+            let module = if i % 4 == 0 { "type=module" } else { "" };
+            let text = "x".repeat(i.min(60));
+            fs::write(
+                root.join(format!("p{i}.html")),
+                format!("<script {module} src=/app.js></script><img src=/logo.png>{text}"),
+            )
+            .unwrap();
+        }
+        let (tree, _stage) = prepare_upload(root).unwrap();
+        let order: Vec<_> = tree.files.iter().map(|f| f.path.clone()).collect();
+        for i in 0..64 {
+            let path = format!("/p{i}.html");
+            let entry = tree.files.iter().find(|f| f.path == path).unwrap();
+            let html = String::from_utf8(read_blob(entry, &tree.blobs_by_hash).unwrap()).unwrap();
+            assert!(html.contains("src=\"/logo-"), "{path}: {html}");
+            assert_eq!(html.contains("/app.js"), i % 4 == 0, "{path}: {html}");
+            assert_eq!(html.matches('x').count(), i.min(60), "{path}");
+        }
+        let (again, _stage) = prepare_upload(root).unwrap();
+        assert!(again.files.iter().map(|f| &f.path).eq(&order));
     }
 }

@@ -2,6 +2,7 @@
 //!
 //! New manifests use tagged BLAKE3 blob IDs; legacy manifests have untagged SHA-256 IDs.
 use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -141,6 +142,22 @@ pub struct ScannedFileEntry {
 pub struct LocalBlob {
     pub hash: String,
     pub path: PathBuf,
+    /// `(offset, length)` when the content is one slice of a shared file.
+    pub range: Option<(u64, u64)>,
+}
+
+impl LocalBlob {
+    /// Reads at most one byte past [`MAX_FILE_SIZE`], so a file that grew after
+    /// the scan cannot exhaust memory.
+    pub fn open(&self) -> std::io::Result<std::io::Take<std::fs::File>> {
+        let mut file = std::fs::File::open(&self.path)?;
+        let mut limit = (MAX_FILE_SIZE + 1) as u64;
+        if let Some((offset, len)) = self.range {
+            file.seek(SeekFrom::Start(offset))?;
+            limit = len;
+        }
+        Ok(file.take(limit))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -148,6 +165,35 @@ pub struct ScannedTree {
     pub files: Vec<ScannedFileEntry>,
     pub blobs_by_hash: HashMap<String, LocalBlob>,
     pub total_bytes: usize,
+}
+
+/// Map `items` on up to 8 threads; results keep the order of `items`.
+pub(crate) fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .min(8)
+        .min(items.len());
+    if threads <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let results: Vec<_> = items.iter().map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(i) else { break };
+                    let result = f(item);
+                    *results[i].lock().unwrap() = Some(result);
+                }
+            });
+        }
+    });
+    results
+        .into_iter()
+        .map(|r| r.into_inner().unwrap().unwrap())
+        .collect()
 }
 
 pub(crate) fn blob_id(data: &[u8]) -> String {
@@ -404,6 +450,7 @@ pub fn scan_output_dir(output_dir: &Path) -> Result<ScannedTree, String> {
             LocalBlob {
                 hash,
                 path: c.abs_path.clone(),
+                range: None,
             },
         );
         return Ok(ScannedTree {
@@ -479,6 +526,7 @@ pub fn scan_output_dir(output_dir: &Path) -> Result<ScannedTree, String> {
             .or_insert_with(|| LocalBlob {
                 hash,
                 path: c.abs_path,
+                range: None,
             });
     }
 

@@ -143,6 +143,7 @@ pub fn save_stored_auth(auth: &StoredAuth) -> Result<(), std::io::Error> {
     restrict_auth_file_to_current_user(tmp.path());
 
     tmp.persist(&p).map_err(|e| e.error)?;
+    crate::saved::clear();
     Ok(())
 }
 
@@ -161,6 +162,7 @@ fn restrict_auth_file_to_current_user(path: &Path) {
 }
 
 pub fn clear_stored_auth() -> Result<(), std::io::Error> {
+    crate::saved::clear();
     let p = auth_file_path();
     if p.is_file() {
         std::fs::remove_file(p)?;
@@ -888,6 +890,7 @@ pub fn list_project_domains(
 }
 
 /// GET `{api_base}{path}` with query params, decoded as a `{ items, next }` page.
+/// Replies are kept for `crate::saved`.
 fn get_page<T: serde::de::DeserializeOwned>(
     api_base: &str,
     path: &str,
@@ -902,7 +905,7 @@ fn get_page<T: serde::de::DeserializeOwned>(
     if let Some(tok) = token {
         req = req.set("Authorization", &format!("Bearer {tok}"));
     }
-    req.call()
+    crate::saved::call(req)
         .map_err(|e| parse_api_error(e, "AppzDev", operation))?
         .into_json()
         .map_err(|e| DeployError::Api {
@@ -1012,7 +1015,7 @@ pub fn get_usage_report(api_base: &str, token: Option<&str>) -> DeployResult<Usa
         if let Some(tok) = token {
             req = req.set("Authorization", &format!("Bearer {tok}"));
         }
-        req.call()
+        crate::saved::call(req)
             .map_err(|e| parse_api_error(e, "AppzDev", operation))?
             .into_json()
             .map_err(|e| DeployError::Api {
@@ -1024,10 +1027,15 @@ pub fn get_usage_report(api_base: &str, token: Option<&str>) -> DeployResult<Usa
     struct Entitlements {
         entitlements: Vec<String>,
     }
+    let (usage, entitlements) = std::thread::scope(|s| {
+        let entitlements = s
+            .spawn(|| get::<Entitlements>(api_base, "/v0/entitlements", token, "Get entitlements"));
+        let usage = get(api_base, "/v0/usage", token, "Get usage");
+        (usage, entitlements.join().unwrap())
+    });
     Ok(UsageReport {
-        usage: get(api_base, "/v0/usage", token, "Get usage")?,
-        entitlements: get::<Entitlements>(api_base, "/v0/entitlements", token, "Get entitlements")?
-            .entitlements,
+        usage: usage?,
+        entitlements: entitlements?.entitlements,
     })
 }
 
@@ -1311,7 +1319,7 @@ pub fn list_project_aliases(
     if let Some(tok) = token {
         req = req.set("Authorization", &format!("Bearer {tok}"));
     }
-    req.call()
+    crate::saved::call(req)
         .map_err(|e| parse_api_error(e, "AppzDev", "List aliases"))?
         .into_json()
         .map_err(|e| DeployError::Api {
@@ -1358,8 +1366,7 @@ pub fn list_projects(api_base: &str, token: Option<&str>) -> DeployResult<Vec<Pr
     if let Some(tok) = token {
         req = req.set("Authorization", &format!("Bearer {tok}"));
     }
-    let resp: serde_json::Value = req
-        .call()
+    let resp: serde_json::Value = crate::saved::call(req)
         .map_err(|e| parse_api_error(e, "AppzDev", "List projects"))?
         .into_json()
         .map_err(|e| DeployError::Api {
@@ -1734,13 +1741,13 @@ impl AppzdevProvider {
         if !missing.is_empty() {
             // A hash we never sent can't be uploaded; committing without it
             // would publish an incomplete site, so stop here instead.
-            let missing_blobs: Vec<(&str, &std::path::Path)> = missing
+            let missing_blobs: Vec<(&str, &crate::static_cas::LocalBlob)> = missing
                 .iter()
                 .map(|h| {
                     scanned
                         .blobs_by_hash
                         .get(h)
-                        .map(|b| (h.as_str(), b.path.as_path()))
+                        .map(|b| (h.as_str(), b))
                         .ok_or_else(|| DeployError::Api {
                             provider: self.name(),
                             reason: format!("server asked for unknown file content {h}"),
@@ -1773,12 +1780,11 @@ impl AppzdevProvider {
                                 break;
                             }
                             interrupt::check_interrupted();
-                            let (hash, path) = missing_blobs[idx];
+                            let (hash, blob) = missing_blobs[idx];
+                            let path = &blob.path;
                             // Read only now, so at most one file per worker is
                             // in memory instead of the whole output directory.
-                            // Cap read to MAX_FILE_SIZE + 1 bytes to prevent memory exhaustion
-                            // if a file grows after initial scan.
-                            let mut file = match std::fs::File::open(path) {
+                            let mut file = match blob.open() {
                                 Ok(f) => f,
                                 Err(e) => {
                                     let mut lock = upload_error.lock().unwrap();
@@ -1790,10 +1796,7 @@ impl AppzdevProvider {
                                 }
                             };
                             let mut data = Vec::new();
-                            if let Err(e) = (&mut file)
-                                .take((crate::static_cas::MAX_FILE_SIZE + 1) as u64)
-                                .read_to_end(&mut data)
-                            {
+                            if let Err(e) = file.read_to_end(&mut data) {
                                 let mut lock = upload_error.lock().unwrap();
                                 if lock.is_none() {
                                     *lock =
@@ -1836,14 +1839,8 @@ impl AppzdevProvider {
                                     std::thread::sleep(Duration::from_millis(200 * (1 << attempt)));
                                 }
                                 interrupt::check_interrupted();
-                                let mut up_req = agent
-                                    .put(&upload_url)
-                                    .set("Content-Type", "application/octet-stream");
-                                if let Some(auth) = &auth_header {
-                                    up_req = up_req.set("Authorization", auth);
-                                }
-                                match up_req.send_bytes(&data) {
-                                    Ok(_) => {
+                                match put_blob(&agent, &upload_url, auth_header.as_deref(), &data) {
+                                    Ok(()) => {
                                         last_err = None;
                                         break;
                                     }
@@ -1933,6 +1930,30 @@ impl AppzdevProvider {
             backup: None,
         })
     }
+}
+
+#[allow(clippy::result_large_err)] // the caller matches on ureq's status and transport errors
+fn put_blob(
+    agent: &ureq::Agent,
+    url: &str,
+    auth: Option<&str>,
+    data: &[u8],
+) -> Result<(), ureq::Error> {
+    let mut req = agent
+        .put(url)
+        .set("Content-Type", "application/octet-stream");
+    if let Some(auth) = auth {
+        req = req.set("Authorization", auth);
+    }
+    let response = req.send_bytes(data)?;
+    // Read the body so ureq can reuse the connection even when the body arrives
+    // after the headers. The upload already succeeded, so a failed read only
+    // costs the connection.
+    let _ = std::io::copy(
+        &mut response.into_reader().take(64 * 1024),
+        &mut std::io::sink(),
+    );
+    Ok(())
 }
 
 fn as_deploy_failure(e: DeployError) -> DeployError {
@@ -3920,6 +3941,51 @@ mod promote_tests {
     }
 
     const PROMOTED: &str = r#"{"status":"promoted","projectId":"prj_abcdefghijkl","deploymentId":"dpl_abcdefghijkl","versionId":"ver_abcdefghijkl","host":"site.appz.to"}"#;
+
+    #[test]
+    fn blob_uploads_reuse_one_connection() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/blob", listener.local_addr().unwrap());
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = connections.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.unwrap());
+                    loop {
+                        let mut len = 0;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let line = line.trim().to_ascii_lowercase();
+                            if let Some(n) = line.strip_prefix("content-length:") {
+                                len = n.trim().parse().unwrap();
+                            }
+                            if line.is_empty() {
+                                break;
+                            }
+                        }
+                        reader.read_exact(&mut vec![0; len]).unwrap();
+                        let out = reader.get_mut();
+                        out.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n")
+                            .unwrap();
+                        out.flush().unwrap();
+                        std::thread::sleep(Duration::from_millis(20));
+                        out.write_all(b"{}").unwrap();
+                    }
+                });
+            }
+        });
+        let agent = ureq::agent();
+        for _ in 0..3 {
+            put_blob(&agent, &url, None, b"data").unwrap();
+        }
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn promote_posts_deployment_id_with_idempotency_key() {

@@ -68,7 +68,7 @@ fn lookup(q: &str) -> String {
     crate::providers::appzdev::auth_token(None)
         .0
         .and_then(|t| {
-            ureq::get(&format!("{base}/api/auth/organization/list"))
+            appz_core::http::get(&format!("{base}/api/auth/organization/list"))
                 .set("Authorization", &format!("Bearer {t}"))
                 .call()
                 .ok()?
@@ -136,7 +136,7 @@ pub fn request(method: &str, url: &str) -> ureq::Request {
     if method != "GET" {
         crate::saved::note_change();
     }
-    scoped(ureq::request(method, url))
+    scoped(appz_core::http::request(method, url))
 }
 
 pub fn get(url: &str) -> ureq::Request {

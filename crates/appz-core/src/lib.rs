@@ -8,6 +8,7 @@ mod frameworks;
 pub use frameworks::SERVER_RENDERED_FRAMEWORKS;
 mod fs;
 mod generator;
+pub mod http;
 mod mise;
 mod paths;
 mod pkg;

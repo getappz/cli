@@ -63,7 +63,7 @@ pub fn parse_registry_toml(raw: &str) -> Result<Vec<RegistryFrameworkSpec>, Stri
 }
 
 pub fn fetch_registry() -> Result<String, String> {
-    let resp = ureq::get(REGISTRY_URL)
+    let resp = crate::http::get(REGISTRY_URL)
         .call()
         .map_err(|e| format!("HTTP fetch error: {e}"))?;
     resp.into_string()

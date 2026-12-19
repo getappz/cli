@@ -3970,7 +3970,7 @@ fn run_login(args: LoginArgs, json: bool) {
         match appz_deploy::poll_device_token(&api_base, &code_resp.device_code) {
             appz_deploy::DevicePollResult::Success(token) => {
                 let session_url = format!("{api_base}/api/auth/get-session");
-                let session_res = ureq::get(&session_url)
+                let session_res = appz_core::http::get(&session_url)
                     .set("Authorization", &format!("Bearer {token}"))
                     .call();
                 if matches!(session_res, Err(ureq::Error::Status(401, _))) {
@@ -4055,7 +4055,7 @@ fn run_whoami(json: bool) {
     let api_base =
         std::env::var("APPZ_API_URL").unwrap_or_else(|_| "https://api.appz.dev".to_string());
     let session_url = format!("{api_base}/api/auth/get-session");
-    let session = ureq::get(&session_url)
+    let session = appz_core::http::get(&session_url)
         .set("Authorization", &format!("Bearer {t}"))
         .call()
         .ok()

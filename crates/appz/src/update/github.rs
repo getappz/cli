@@ -55,7 +55,7 @@ fn gh_get(url: &str) -> Result<ureq::Response, String> {
     // update indefinitely. Deliberately no *overall* timeout: asset downloads
     // can be large and slow, and a per-read timeout already guards a stalled
     // socket without capping a legitimate long transfer.
-    let agent = ureq::AgentBuilder::new()
+    let agent = appz_core::http::builder()
         .timeout_connect(Duration::from_secs(30))
         .timeout_read(Duration::from_secs(60))
         .build();

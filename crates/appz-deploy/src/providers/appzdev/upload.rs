@@ -9,14 +9,14 @@ use super::interrupt;
 use super::{parse_api_error, send_blobs};
 use crate::static_cas::{LocalBlob, MAX_FILE_SIZE, blob_id};
 
-/// The server takes 250 files and 8 MiB in one request. The byte limit here is lower so that all workers together
-/// hold little in memory and a retry is cheap.
+/// The server takes 250 files and 8 MiB in one request. The byte limit here is lower so that a slow connection,
+/// shared by all workers, finishes each request well within the timeout and a retry is cheap.
 const MAX_BATCH_FILES: usize = 250;
-const MAX_BATCH_BYTES: usize = 1024 * 1024;
+const MAX_BATCH_BYTES: usize = 256 * 1024;
 /// Room in a request for the header line: a hash is 67 characters plus quotes and a comma.
 const HASH_LINE_BYTES: usize = 70;
 /// A file this large gains nothing from sharing a request, and alone it is cheap to retry.
-const ALONE_BYTES: usize = 512 * 1024;
+const ALONE_BYTES: usize = 128 * 1024;
 /// The server writes at most six files of a request to storage at a time, so many requests with few files each
 /// finish sooner than a few full ones.
 const WORKERS: usize = 32;
@@ -96,6 +96,9 @@ impl Uploader<'_> {
         for attempt in 0..3 {
             if attempt > 0 {
                 std::thread::sleep(Duration::from_millis(200 * (1 << attempt)));
+                if self.stop.load(Ordering::Relaxed) {
+                    break;
+                }
             }
             interrupt::check_interrupted();
             match send_blobs(&self.agent, method, url, self.auth.as_deref(), data) {
@@ -168,7 +171,8 @@ pub(super) fn upload_missing(
         agent: ureq::builder()
             .middleware(crate::team::middleware)
             .user_agent(super::DEPLOY_USER_AGENT)
-            .timeout_read(Duration::from_secs(30))
+            // The wait for a reply includes sending what the system still has buffered.
+            .timeout_read(Duration::from_secs(120))
             .timeout_write(Duration::from_secs(30))
             .max_idle_connections(WORKERS)
             .max_idle_connections_per_host(WORKERS)
@@ -360,7 +364,7 @@ mod tests {
         };
         for (count, size) in [
             (10_000, 10),
-            (3_000, 400_000),
+            (3_000, 100_000),
             (3, 900_000),
             (1, 0),
             (9, ALONE_BYTES - 1),

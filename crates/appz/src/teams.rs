@@ -137,7 +137,7 @@ struct Api {
 
 impl Api {
     fn new() -> Api {
-        let token = appz_deploy::resolve_auth_token(None)
+        let token = appz_deploy::resolve_auth_token()
             .unwrap_or_else(|| error("not authenticated. Run `appz login` or set APPZ_TOKEN"));
         let base =
             std::env::var("APPZ_API_URL").unwrap_or_else(|_| "https://api.appz.dev".to_string());
@@ -198,7 +198,7 @@ impl Api {
                         if path.starts_with("/api/auth/")
                             && !appz_deploy::team::uses_login_token() =>
                     {
-                        "APPZ_TOKEN was not accepted: team commands need your login session. Unset APPZ_TOKEN and run `appz login`".into()
+                        "this token was not accepted: team commands need your login session. Drop `--token` / APPZ_TOKEN and run `appz login`".into()
                     }
                     e => e.to_string(),
                 },

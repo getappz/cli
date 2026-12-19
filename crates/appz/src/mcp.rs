@@ -446,7 +446,7 @@ impl AppzServer {
     ) -> Result<CallToolResult, McpError> {
         let root = Self::resolve(&arg.dir);
         let project_id = appz_deploy::resolve_project_id_from_dir(&root);
-        let token = appz_deploy::resolve_auth_token(None);
+        let token = appz_deploy::resolve_auth_token();
         if token.is_none() {
             return Ok(Self::err(
                 "not authenticated. Run `appz login` or set APPZ_TOKEN".into(),

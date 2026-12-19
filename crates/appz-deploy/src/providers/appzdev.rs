@@ -17,9 +17,10 @@ use crate::error::{DeployError, DeployResult};
 use crate::fingerprint::prepare_upload;
 use crate::markdown::{HttpMarkdownConverter, add_markdown_siblings};
 use crate::output::{
-    ActivityPage, DeployOutput, DeployStatus, DeploymentInfo, DeploymentInspect, DeploymentQuery,
-    DetectedConfig, DomainMove, DomainQuery, DomainVerifyResult, Page, PrerequisiteStatus,
-    ProjectDomain, ProjectInfo, PromoteResult, TeamDeployment, TeamDomain, UsageReport,
+    ActivityPage, AuthState, DeployOutput, DeployStatus, DeploymentInfo, DeploymentInspect,
+    DeploymentQuery, DetectedConfig, DomainMove, DomainQuery, DomainVerifyResult, Page,
+    PrerequisiteStatus, ProjectDomain, ProjectInfo, PromoteResult, TeamDeployment, TeamDomain,
+    UsageReport,
 };
 use crate::provider::DeployProvider;
 use crate::redirects::{RedirectInput, RedirectList, RedirectVersionRef, RedirectVersions};
@@ -169,22 +170,19 @@ pub fn clear_stored_auth() -> Result<(), std::io::Error> {
     Ok(())
 }
 
-pub fn resolve_auth_token(ctx: Option<&DeployContext>) -> Option<String> {
-    let (token, login) = auth_token(ctx);
+pub fn resolve_auth_token() -> Option<String> {
+    let (token, login) = auth_token();
     crate::team::note_login_token(login);
     token
 }
 
-/// The token and whether it is the `appz login` session (vs `APPZ_TOKEN` from
-/// env or vault), without recording it for team scoping.
-pub(crate) fn auth_token(ctx: Option<&DeployContext>) -> (Option<String>, bool) {
-    let explicit = std::env::var("APPZ_TOKEN")
-        .ok()
-        .filter(|t| !t.is_empty())
-        .or_else(|| {
-            ctx.and_then(|c| c.run_env.get("APPZ_TOKEN").cloned())
-                .filter(|t| !t.is_empty())
-        });
+/// The token and whether it is the `appz login` session, without recording it
+/// for team scoping. Same order for every command, as in Vercel's CLI:
+/// `--token` > `APPZ_TOKEN` in the environment > `appz login`.
+pub(crate) fn auth_token() -> (Option<String>, bool) {
+    let explicit = crate::team::token_flag()
+        .or_else(|| std::env::var("APPZ_TOKEN").ok())
+        .filter(|t| !t.is_empty());
     if explicit.is_some() {
         return (explicit, false);
     }
@@ -232,7 +230,7 @@ fn auth_rejected(login_token: bool) -> &'static str {
     if login_token {
         "not logged in, or your login has expired. Run `appz login`"
     } else {
-        "APPZ_TOKEN was rejected. Replace it, or remove it (from the environment or `appz vault`) and run `appz login`"
+        "the token from `--token` or APPZ_TOKEN was rejected. Replace it, or remove it and run `appz login`"
     }
 }
 
@@ -1631,7 +1629,7 @@ impl AppzdevProvider {
 
         let project_id = self.resolve_project_id(ctx);
         let api_base = self.api_base(ctx);
-        let token_opt = resolve_auth_token(Some(ctx));
+        let token_opt = resolve_auth_token();
         let target = if is_preview { "preview" } else { "production" };
 
         // Opt-in "Markdown for Agents": add a `.md` sibling per `.html`, converted
@@ -1874,6 +1872,14 @@ impl DeployProvider for AppzdevProvider {
         "APPZ_TOKEN"
     }
 
+    fn auth_status(&self, _ctx: &DeployContext) -> AuthState {
+        if resolve_auth_token().is_some() {
+            AuthState::Authenticated
+        } else {
+            AuthState::NotAuthenticated
+        }
+    }
+
     fn whoami_args(&self) -> &'static [&'static str] {
         &["whoami"]
     }
@@ -1994,7 +2000,7 @@ impl DeployProvider for AppzdevProvider {
         let project_id = self.resolve_project_id(ctx);
         let api_base = self.api_base(ctx);
         let rollback_url = format!("{}/v0/projects/{}/rollback", api_base, project_id);
-        let token_opt = resolve_auth_token(Some(ctx));
+        let token_opt = resolve_auth_token();
 
         let mut req = crate::team::post(&rollback_url);
         if let Some(token) = &token_opt {
@@ -2033,7 +2039,7 @@ impl DeployProvider for AppzdevProvider {
         let project_id = self.resolve_project_id(ctx);
         let api_base = self.api_base(ctx);
         let alias_url = format!("{}/v0/projects/{}/alias", api_base, project_id);
-        let token_opt = resolve_auth_token(Some(ctx));
+        let token_opt = resolve_auth_token();
 
         let mut req = crate::team::post(&alias_url);
         if let Some(token) = &token_opt {
@@ -2055,13 +2061,13 @@ impl DeployProvider for AppzdevProvider {
 
     fn list_aliases(&self, ctx: &DeployContext) -> DeployResult<Vec<crate::AliasInfo>> {
         let project_id = self.resolve_project_id(ctx);
-        let token = resolve_auth_token(Some(ctx));
+        let token = resolve_auth_token();
         list_project_aliases(&self.api_base(ctx), &project_id, token.as_deref())
     }
 
     fn remove_alias(&self, ctx: &DeployContext, host: &str) -> DeployResult<()> {
         let project_id = self.resolve_project_id(ctx);
-        let token = resolve_auth_token(Some(ctx));
+        let token = resolve_auth_token();
         remove_project_alias(&self.api_base(ctx), &project_id, token.as_deref(), host)
     }
 
@@ -2069,7 +2075,7 @@ impl DeployProvider for AppzdevProvider {
         let project_id = self.resolve_project_id(ctx);
         let api_base = self.api_base(ctx);
         let list_url = format!("{}/v0/projects/{}/deployments", api_base, project_id);
-        let token_opt = resolve_auth_token(Some(ctx));
+        let token_opt = resolve_auth_token();
 
         let mut req = crate::team::get(&list_url);
         if let Some(token) = &token_opt {
@@ -2129,7 +2135,7 @@ impl DeployProvider for AppzdevProvider {
         ctx: &DeployContext,
         query: &DeploymentQuery,
     ) -> DeployResult<Page<TeamDeployment>> {
-        let token = resolve_auth_token(Some(ctx));
+        let token = resolve_auth_token();
         list_team_deployments(&self.api_base(ctx), token.as_deref(), query)
     }
 
@@ -2160,7 +2166,7 @@ impl DeployProvider for AppzdevProvider {
             deployment.project_id.clone()
         };
         let url = format!("{}/v0/projects/{}/promote", self.api_base(ctx), project_id);
-        let token = resolve_auth_token(Some(ctx));
+        let token = resolve_auth_token();
         let resp = post_promote(&url, token.as_deref(), &deployment.id)
             .map_err(|e| parse_api_error(*e, self.name(), "Promote deployment"))?;
         Ok(Some(PromoteResult {
@@ -2193,7 +2199,7 @@ impl DeployProvider for AppzdevProvider {
             .unwrap_or(trimmed);
 
         let inspect_url = format!("{}/v0/deployments/{}", api_base, dpl_id);
-        let token_opt = resolve_auth_token(Some(ctx));
+        let token_opt = resolve_auth_token();
 
         let mut req = crate::team::get(&inspect_url);
         if let Some(token) = &token_opt {
@@ -2236,14 +2242,14 @@ impl DeployProvider for AppzdevProvider {
     fn add_domain(&self, ctx: &DeployContext, domain: &str) -> DeployResult<ProjectDomain> {
         let project_id = self.resolve_project_id(ctx);
         let api_base = self.api_base(ctx);
-        let token = resolve_auth_token(Some(ctx));
+        let token = resolve_auth_token();
         add_project_domain(&api_base, &project_id, token.as_deref(), domain)
     }
 
     fn list_domains(&self, ctx: &DeployContext) -> DeployResult<Vec<ProjectDomain>> {
         let project_id = self.resolve_project_id(ctx);
         let api_base = self.api_base(ctx);
-        let token = resolve_auth_token(Some(ctx));
+        let token = resolve_auth_token();
         list_project_domains(&api_base, &project_id, token.as_deref())
     }
 
@@ -2252,7 +2258,7 @@ impl DeployProvider for AppzdevProvider {
         ctx: &DeployContext,
         query: &DomainQuery,
     ) -> DeployResult<Page<TeamDomain>> {
-        let token = resolve_auth_token(Some(ctx));
+        let token = resolve_auth_token();
         list_team_domains(&self.api_base(ctx), token.as_deref(), query)
     }
 
@@ -2261,7 +2267,7 @@ impl DeployProvider for AppzdevProvider {
         ctx: &DeployContext,
         domain: &str,
     ) -> DeployResult<Option<TeamDomain>> {
-        let token = resolve_auth_token(Some(ctx));
+        let token = resolve_auth_token();
         inspect_team_domain(&self.api_base(ctx), token.as_deref(), domain)
     }
 
@@ -2273,7 +2279,7 @@ impl DeployProvider for AppzdevProvider {
         project: &str,
     ) -> DeployResult<DomainMove> {
         let api_base = self.api_base(ctx);
-        let token = resolve_auth_token(Some(ctx));
+        let token = resolve_auth_token();
         let current =
             inspect_team_domain(&api_base, token.as_deref(), domain)?.ok_or_else(|| {
                 DeployError::Api {
@@ -2290,32 +2296,32 @@ impl DeployProvider for AppzdevProvider {
     fn verify_domain(&self, ctx: &DeployContext, domain: &str) -> DeployResult<DomainVerifyResult> {
         let project_id = self.resolve_project_id(ctx);
         let api_base = self.api_base(ctx);
-        let token = resolve_auth_token(Some(ctx));
+        let token = resolve_auth_token();
         verify_project_domain(&api_base, &project_id, token.as_deref(), domain)
     }
 
     fn remove_domain(&self, ctx: &DeployContext, domain: &str) -> DeployResult<bool> {
         let project_id = self.resolve_project_id(ctx);
         let api_base = self.api_base(ctx);
-        let token = resolve_auth_token(Some(ctx));
+        let token = resolve_auth_token();
         remove_project_domain(&api_base, &project_id, token.as_deref(), domain)
     }
 
     fn list_projects(&self, ctx: &DeployContext) -> DeployResult<Vec<ProjectInfo>> {
         let api_base = self.api_base(ctx);
-        let token = resolve_auth_token(Some(ctx));
+        let token = resolve_auth_token();
         list_projects(&api_base, token.as_deref())
     }
 
     fn get_project(&self, ctx: &DeployContext, id_or_slug: &str) -> DeployResult<ProjectInfo> {
         let api_base = self.api_base(ctx);
-        let token = resolve_auth_token(Some(ctx));
+        let token = resolve_auth_token();
         get_project(&api_base, token.as_deref(), id_or_slug)
     }
 
     fn add_project(&self, ctx: &DeployContext, name: &str) -> DeployResult<ProjectInfo> {
         let api_base = self.api_base(ctx);
-        let token = resolve_auth_token(Some(ctx));
+        let token = resolve_auth_token();
         add_project(&api_base, token.as_deref(), name)
     }
 
@@ -2326,7 +2332,7 @@ impl DeployProvider for AppzdevProvider {
         new_name: &str,
     ) -> DeployResult<ProjectInfo> {
         let api_base = self.api_base(ctx);
-        let token = resolve_auth_token(Some(ctx));
+        let token = resolve_auth_token();
         rename_project(&api_base, token.as_deref(), id_or_slug, new_name)
     }
 
@@ -2336,12 +2342,12 @@ impl DeployProvider for AppzdevProvider {
         limit: Option<u32>,
         cursor: Option<&str>,
     ) -> DeployResult<ActivityPage> {
-        let token = resolve_auth_token(Some(ctx));
+        let token = resolve_auth_token();
         list_activity(&self.api_base(ctx), token.as_deref(), limit, cursor)
     }
 
     fn usage_report(&self, ctx: &DeployContext) -> DeployResult<UsageReport> {
-        let token = resolve_auth_token(Some(ctx));
+        let token = resolve_auth_token();
         get_usage_report(&self.api_base(ctx), token.as_deref())
     }
 
@@ -2350,7 +2356,7 @@ impl DeployProvider for AppzdevProvider {
         ctx: &DeployContext,
         query: &crate::webhooks::WebhookQuery,
     ) -> DeployResult<Page<crate::webhooks::Webhook>> {
-        let tok = resolve_auth_token(Some(ctx));
+        let tok = resolve_auth_token();
         crate::webhooks::list_webhooks(&self.api_base(ctx), tok.as_deref(), query)
     }
 
@@ -2361,17 +2367,17 @@ impl DeployProvider for AppzdevProvider {
         events: &[String],
         project: Option<&str>,
     ) -> DeployResult<crate::webhooks::Webhook> {
-        let tok = resolve_auth_token(Some(ctx));
+        let tok = resolve_auth_token();
         crate::webhooks::add_webhook(&self.api_base(ctx), tok.as_deref(), url, events, project)
     }
 
     fn get_webhook(&self, ctx: &DeployContext, id: &str) -> DeployResult<crate::webhooks::Webhook> {
-        let tok = resolve_auth_token(Some(ctx));
+        let tok = resolve_auth_token();
         crate::webhooks::get_webhook(&self.api_base(ctx), tok.as_deref(), id)
     }
 
     fn remove_webhook(&self, ctx: &DeployContext, id: &str) -> DeployResult<bool> {
-        let tok = resolve_auth_token(Some(ctx));
+        let tok = resolve_auth_token();
         crate::webhooks::remove_webhook(&self.api_base(ctx), tok.as_deref(), id)
     }
 
@@ -2381,7 +2387,7 @@ impl DeployProvider for AppzdevProvider {
         id: &str,
         query: &crate::webhooks::WebhookQuery,
     ) -> DeployResult<Page<crate::webhooks::WebhookDelivery>> {
-        let tok = resolve_auth_token(Some(ctx));
+        let tok = resolve_auth_token();
         crate::webhooks::list_webhook_deliveries(&self.api_base(ctx), tok.as_deref(), id, query)
     }
 
@@ -2390,7 +2396,7 @@ impl DeployProvider for AppzdevProvider {
         ctx: &DeployContext,
         id: &str,
     ) -> DeployResult<crate::webhooks::WebhookDelivery> {
-        let tok = resolve_auth_token(Some(ctx));
+        let tok = resolve_auth_token();
         crate::webhooks::test_webhook(&self.api_base(ctx), tok.as_deref(), id)
     }
 
@@ -2400,7 +2406,7 @@ impl DeployProvider for AppzdevProvider {
         version: Option<u64>,
     ) -> DeployResult<RedirectList> {
         let project = self.resolve_project_id(ctx);
-        let token = resolve_auth_token(Some(ctx));
+        let token = resolve_auth_token();
         list_project_redirects(&self.api_base(ctx), &project, token.as_deref(), version)
     }
 
@@ -2410,13 +2416,13 @@ impl DeployProvider for AppzdevProvider {
         rule: &RedirectInput,
     ) -> DeployResult<RedirectList> {
         let project = self.resolve_project_id(ctx);
-        let token = resolve_auth_token(Some(ctx));
+        let token = resolve_auth_token();
         add_project_redirect(&self.api_base(ctx), &project, token.as_deref(), rule)
     }
 
     fn remove_redirect(&self, ctx: &DeployContext, id: &str) -> DeployResult<RedirectList> {
         let project = self.resolve_project_id(ctx);
-        let token = resolve_auth_token(Some(ctx));
+        let token = resolve_auth_token();
         remove_project_redirect(&self.api_base(ctx), &project, token.as_deref(), id)
     }
 
@@ -2426,13 +2432,13 @@ impl DeployProvider for AppzdevProvider {
         rules: &[RedirectInput],
     ) -> DeployResult<RedirectList> {
         let project = self.resolve_project_id(ctx);
-        let token = resolve_auth_token(Some(ctx));
+        let token = resolve_auth_token();
         import_project_redirects(&self.api_base(ctx), &project, token.as_deref(), rules)
     }
 
     fn list_redirect_versions(&self, ctx: &DeployContext) -> DeployResult<RedirectVersions> {
         let project = self.resolve_project_id(ctx);
-        let token = resolve_auth_token(Some(ctx));
+        let token = resolve_auth_token();
         list_project_redirect_versions(&self.api_base(ctx), &project, token.as_deref())
     }
 
@@ -2443,7 +2449,7 @@ impl DeployProvider for AppzdevProvider {
         action: &str,
     ) -> DeployResult<RedirectVersionRef> {
         let project = self.resolve_project_id(ctx);
-        let token = resolve_auth_token(Some(ctx));
+        let token = resolve_auth_token();
         let base = self.api_base(ctx);
         update_project_redirect_version(&base, &project, token.as_deref(), version, action)
     }
@@ -2451,7 +2457,7 @@ impl DeployProvider for AppzdevProvider {
     fn remove_deployment(&self, ctx: &DeployContext, id_or_url: &str) -> DeployResult<String> {
         remove_deployment(
             &self.api_base(ctx),
-            resolve_auth_token(Some(ctx)).as_deref(),
+            resolve_auth_token().as_deref(),
             id_or_url,
         )
     }
@@ -2460,7 +2466,7 @@ impl DeployProvider for AppzdevProvider {
         let base = self.api_base(ctx);
         validate_project_ref(id_or_slug)?;
         let mut req = crate::team::post(&format!("{base}/v0/projects/{id_or_slug}/restore"));
-        if let Some(token) = resolve_auth_token(Some(ctx)) {
+        if let Some(token) = resolve_auth_token() {
             req = req.set("Authorization", &format!("Bearer {token}"));
         }
         req.call()
@@ -2473,17 +2479,13 @@ impl DeployProvider for AppzdevProvider {
     }
 
     fn project_state(&self, ctx: &DeployContext, id: &str) -> DeployResult<ProjectState> {
-        projects::get_project_state(
-            &self.api_base(ctx),
-            resolve_auth_token(Some(ctx)).as_deref(),
-            id,
-        )
+        projects::get_project_state(&self.api_base(ctx), resolve_auth_token().as_deref(), id)
     }
 
     fn pause_project(&self, ctx: &DeployContext, id: &str) -> DeployResult<ProjectState> {
         projects::project_action(
             &self.api_base(ctx),
-            resolve_auth_token(Some(ctx)).as_deref(),
+            resolve_auth_token().as_deref(),
             id,
             "pause",
         )
@@ -2492,7 +2494,7 @@ impl DeployProvider for AppzdevProvider {
     fn resume_project(&self, ctx: &DeployContext, id: &str) -> DeployResult<ProjectState> {
         projects::project_action(
             &self.api_base(ctx),
-            resolve_auth_token(Some(ctx)).as_deref(),
+            resolve_auth_token().as_deref(),
             id,
             "resume",
         )
@@ -2501,7 +2503,7 @@ impl DeployProvider for AppzdevProvider {
     fn keep_project(&self, ctx: &DeployContext, id: &str) -> DeployResult<ProjectState> {
         projects::project_action(
             &self.api_base(ctx),
-            resolve_auth_token(Some(ctx)).as_deref(),
+            resolve_auth_token().as_deref(),
             id,
             "keep",
         )
@@ -2515,7 +2517,7 @@ impl DeployProvider for AppzdevProvider {
     ) -> DeployResult<ProjectState> {
         projects::update_project(
             &self.api_base(ctx),
-            resolve_auth_token(Some(ctx)).as_deref(),
+            resolve_auth_token().as_deref(),
             id,
             update,
         )
@@ -2529,25 +2531,18 @@ impl DeployProvider for AppzdevProvider {
     ) -> DeployResult<Transfer> {
         projects::request_transfer(
             &self.api_base(ctx),
-            resolve_auth_token(Some(ctx)).as_deref(),
+            resolve_auth_token().as_deref(),
             id,
             to_org,
         )
     }
 
     fn list_transfers(&self, ctx: &DeployContext) -> DeployResult<Vec<Transfer>> {
-        projects::list_transfers(
-            &self.api_base(ctx),
-            resolve_auth_token(Some(ctx)).as_deref(),
-        )
+        projects::list_transfers(&self.api_base(ctx), resolve_auth_token().as_deref())
     }
 
     fn get_transfer(&self, ctx: &DeployContext, id: &str) -> DeployResult<Transfer> {
-        projects::get_transfer(
-            &self.api_base(ctx),
-            resolve_auth_token(Some(ctx)).as_deref(),
-            id,
-        )
+        projects::get_transfer(&self.api_base(ctx), resolve_auth_token().as_deref(), id)
     }
 
     fn accept_transfer(
@@ -2558,7 +2553,7 @@ impl DeployProvider for AppzdevProvider {
     ) -> DeployResult<Transfer> {
         projects::accept_transfer(
             &self.api_base(ctx),
-            resolve_auth_token(Some(ctx)).as_deref(),
+            resolve_auth_token().as_deref(),
             id,
             timeout,
             Duration::from_secs(2),
@@ -2566,16 +2561,12 @@ impl DeployProvider for AppzdevProvider {
     }
 
     fn cancel_transfer(&self, ctx: &DeployContext, id: &str) -> DeployResult<Transfer> {
-        projects::cancel_transfer(
-            &self.api_base(ctx),
-            resolve_auth_token(Some(ctx)).as_deref(),
-            id,
-        )
+        projects::cancel_transfer(&self.api_base(ctx), resolve_auth_token().as_deref(), id)
     }
 
     fn remove_project(&self, ctx: &DeployContext, id_or_slug: &str) -> DeployResult<bool> {
         let api_base = self.api_base(ctx);
-        let token = resolve_auth_token(Some(ctx));
+        let token = resolve_auth_token();
         remove_project(&api_base, token.as_deref(), id_or_slug)
     }
 }
@@ -3266,8 +3257,7 @@ SPACED=hello world
         let mut ctx = DeployContext::new(dir.path().to_path_buf(), "dist".to_string());
         ctx.run_env
             .insert("APPZ_API_URL".to_string(), server.addr.clone());
-        ctx.run_env
-            .insert("APPZ_TOKEN".to_string(), "mock_token_123".to_string());
+        crate::team::set_token(Some("tok".into()));
         ctx.run_env
             .insert("APPZ_PROJECT_ID".to_string(), "prj_mock".to_string());
 
@@ -3715,8 +3705,7 @@ Connection: close
 
         let mut ctx = DeployContext::new(dir.path().to_path_buf(), "dist".to_string());
         ctx.run_env.insert("APPZ_API_URL".to_string(), addr);
-        ctx.run_env
-            .insert("APPZ_TOKEN".to_string(), "mock_tok".to_string());
+        crate::team::set_token(Some("tok".into()));
         ctx.run_env
             .insert("APPZ_PROJECT_ID".to_string(), "retry-site".to_string());
 
@@ -3758,7 +3747,7 @@ Connection: close
     fn rejected_credentials_are_named() {
         let login = auth_rejected(true);
         assert!(login.contains("appz login") && !login.contains("APPZ_TOKEN"));
-        assert!(auth_rejected(false).starts_with("APPZ_TOKEN was rejected"));
+        assert!(auth_rejected(false).contains("APPZ_TOKEN was rejected"));
     }
 
     #[test]
@@ -3824,7 +3813,7 @@ mod promote_tests {
     fn ctx(addr: String) -> DeployContext {
         let mut ctx = DeployContext::new(std::env::temp_dir(), "dist".into());
         ctx.run_env.insert("APPZ_API_URL".into(), addr);
-        ctx.run_env.insert("APPZ_TOKEN".into(), "tok".into());
+        crate::team::set_token(Some("tok".into()));
         ctx
     }
 

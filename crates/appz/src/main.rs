@@ -47,6 +47,14 @@ struct AppzCli {
     /// Team slug or id to act as (default: the `appz switch` choice, then the account's active team)
     #[arg(short = 'S', long, global = true, value_name = "TEAM")]
     scope: Option<String>,
+    /// API token to use instead of APPZ_TOKEN or the `appz login` session
+    #[arg(
+        long,
+        global = true,
+        value_name = "TOKEN",
+        value_parser = clap::builder::NonEmptyStringValueParser::new()
+    )]
+    token: Option<String>,
     #[command(subcommand)]
     command: AppzCmd,
 }
@@ -1857,6 +1865,7 @@ fn main() {
     ui::init(json);
     ASSUME_YES.store(cli.yes, std::sync::atomic::Ordering::Relaxed);
     appz_deploy::team::set_scope(cli.scope);
+    appz_deploy::team::set_token(cli.token);
     match cli.command {
         AppzCmd::Init(a) => run_init(a, json),
         AppzCmd::Install(a) => run_install(a, json),
@@ -2283,14 +2292,7 @@ fn run_env(args: EnvArgs, json: bool) {
             }
             let root = resolve_root(Path::new("."));
             let project_id = appz_deploy::resolve_project_id_from_dir(&root);
-            let vault_tok = crate::secrets::deploy_env(&root, &["APPZ_TOKEN".to_string()])
-                .ok()
-                .and_then(|v| v.vars.get("APPZ_TOKEN").cloned());
-            let token = std::env::var("APPZ_TOKEN")
-                .ok()
-                .filter(|t| !t.is_empty())
-                .or(vault_tok)
-                .or_else(|| appz_deploy::resolve_auth_token(None));
+            let token = appz_deploy::resolve_auth_token();
             if token.is_none() {
                 error("not authenticated. Run `appz login` or set APPZ_TOKEN");
             }
@@ -4090,8 +4092,8 @@ fn identify(api_base: &str, token: &str) -> Identity {
 }
 
 fn run_whoami(json: bool) {
-    let token = appz_deploy::resolve_auth_token(None);
-    // Project and deploy commands prefer this one, so they can work while the login is dead.
+    let token = appz_deploy::resolve_auth_token();
+    // Older versions used this one for some commands; say why it no longer counts.
     let vault_token = appz_deploy::team::uses_login_token()
         && crate::secrets::deploy_env(&resolve_root(Path::new(".")), &["APPZ_TOKEN".to_string()])
             .is_ok_and(|v| v.vars.get("APPZ_TOKEN").is_some_and(|t| !t.is_empty()));
@@ -4139,7 +4141,9 @@ fn run_whoami(json: bool) {
         }
     }
     if vault_token {
-        ui::hint("Project and deploy commands use APPZ_TOKEN from the vault instead of your login");
+        ui::hint(
+            "APPZ_TOKEN in the vault is not used. Pass `--token` or set APPZ_TOKEN in the environment to act as that account",
+        );
     }
 }
 

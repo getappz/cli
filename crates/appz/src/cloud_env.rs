@@ -24,14 +24,7 @@ pub(crate) struct CloudCtx {
 /// Resolve the project and credentials, exiting with a clear message when not logged in.
 pub(crate) fn ctx(root: &Path) -> CloudCtx {
     let project_id = appz_deploy::resolve_project_id_from_dir(root);
-    let vault_tok = crate::secrets::deploy_env(root, &["APPZ_TOKEN".to_string()])
-        .ok()
-        .and_then(|v| v.vars.get("APPZ_TOKEN").cloned());
-    let token = std::env::var("APPZ_TOKEN")
-        .ok()
-        .filter(|t| !t.is_empty())
-        .or(vault_tok)
-        .or_else(|| appz_deploy::resolve_auth_token(None));
+    let token = appz_deploy::resolve_auth_token();
     if token.is_none() {
         error("not authenticated. Run `appz login` or set APPZ_TOKEN");
     }

@@ -31,6 +31,16 @@ const LINK_VARS: [&str; 5] = [
     "APPZ_PROJECT_ID",
 ];
 
+/// Vault names a provider may read: its token, link ids and `deploy.env`.
+/// Never `APPZ_TOKEN`: appz picks its own token the same way in every command.
+fn vault_names(provider: &dyn DeployProvider, config: &DeployConfig) -> Vec<String> {
+    std::iter::once(provider.auth_env_var().to_string())
+        .chain(LINK_VARS.map(String::from))
+        .chain(config.env.iter().cloned())
+        .filter(|name| name != "APPZ_TOKEN")
+        .collect()
+}
+
 #[derive(Clone)]
 pub struct DeployRequest {
     pub target: Option<String>,
@@ -432,10 +442,7 @@ fn prepare_target(project_dir: &Path, req: DeployRequest) -> Result<PreparedTarg
 
     // Vault values for this provider only (its token, link ids, `deploy.env`).
     // Precedence: vault < real environment < `-e`.
-    let allowed: Vec<String> = std::iter::once(provider.auth_env_var().to_string())
-        .chain(LINK_VARS.map(String::from))
-        .chain(config.env.iter().cloned())
-        .collect();
+    let allowed = vault_names(provider.as_ref(), &config);
     let vault = crate::secrets::deploy_env(project_dir, &allowed)?;
     if vault.locked && std::env::var_os(provider.auth_env_var()).is_none() {
         crate::ui::hint("Vault is locked; run `appz env unlock` to use stored credentials");
@@ -728,10 +735,7 @@ pub fn rollback(
 
     let provider = get_provider(&slug).map_err(|e| e.to_string())?;
 
-    let allowed: Vec<String> = std::iter::once(provider.auth_env_var().to_string())
-        .chain(LINK_VARS.map(String::from))
-        .chain(config.env.iter().cloned())
-        .collect();
+    let allowed = vault_names(provider.as_ref(), &config);
     let vault = crate::secrets::deploy_env(project_dir, &allowed)?;
 
     let mut ctx = DeployContext::new(project_dir.to_path_buf(), "dist".to_string());
@@ -833,10 +837,7 @@ pub fn link(
 
     let provider = get_provider(&slug).map_err(|e| e.to_string())?;
 
-    let allowed: Vec<String> = std::iter::once(provider.auth_env_var().to_string())
-        .chain(LINK_VARS.map(String::from))
-        .chain(config.env.iter().cloned())
-        .collect();
+    let allowed = vault_names(provider.as_ref(), &config);
     let vault = crate::secrets::deploy_env(project_dir, &allowed)?;
 
     let mut ctx = DeployContext::new(project_dir.to_path_buf(), "dist".to_string());
@@ -869,10 +870,7 @@ pub fn alias(project_dir: &Path, target: Option<String>, domain: &str) -> Result
 
     let provider = get_provider(&slug).map_err(|e| e.to_string())?;
 
-    let allowed: Vec<String> = std::iter::once(provider.auth_env_var().to_string())
-        .chain(LINK_VARS.map(String::from))
-        .chain(config.env.iter().cloned())
-        .collect();
+    let allowed = vault_names(provider.as_ref(), &config);
     let vault = crate::secrets::deploy_env(project_dir, &allowed)?;
 
     let mut ctx = DeployContext::new(project_dir.to_path_buf(), "dist".to_string());
@@ -901,10 +899,7 @@ pub fn list(
 
     let provider = get_provider(&slug).map_err(|e| e.to_string())?;
 
-    let allowed: Vec<String> = std::iter::once(provider.auth_env_var().to_string())
-        .chain(LINK_VARS.map(String::from))
-        .chain(config.env.iter().cloned())
-        .collect();
+    let allowed = vault_names(provider.as_ref(), &config);
     let vault = crate::secrets::deploy_env(project_dir, &allowed)?;
 
     let mut ctx = DeployContext::new(project_dir.to_path_buf(), "dist".to_string());
@@ -981,10 +976,7 @@ pub fn inspect(
 
     let provider = get_provider(&slug).map_err(|e| e.to_string())?;
 
-    let allowed: Vec<String> = std::iter::once(provider.auth_env_var().to_string())
-        .chain(LINK_VARS.map(String::from))
-        .chain(config.env.iter().cloned())
-        .collect();
+    let allowed = vault_names(provider.as_ref(), &config);
     let vault = crate::secrets::deploy_env(project_dir, &allowed)?;
 
     let mut ctx = DeployContext::new(project_dir.to_path_buf(), "dist".to_string());
@@ -1029,10 +1021,7 @@ fn domain_ctx(
 
     let provider = get_provider(&slug).map_err(|e| e.to_string())?;
 
-    let allowed: Vec<String> = std::iter::once(provider.auth_env_var().to_string())
-        .chain(LINK_VARS.map(String::from))
-        .chain(config.env.iter().cloned())
-        .collect();
+    let allowed = vault_names(provider.as_ref(), &config);
     let vault = crate::secrets::deploy_env(project_dir, &allowed)?;
 
     let mut ctx = DeployContext::new(project_dir.to_path_buf(), "dist".to_string());
@@ -2160,5 +2149,19 @@ mod rollback_tests {
         assert!(is_version_id("01HZX3J5K6M7N8P9Q0R1S2T3V4"));
         assert!(!is_version_id("dpl_abc123def456"));
         assert!(!is_version_id("https://x.appz.page"));
+    }
+
+    #[test]
+    fn the_vault_supplies_provider_tokens_but_never_appz_token() {
+        let config = DeployConfig {
+            env: vec!["APPZ_TOKEN".into(), "EXTRA".into()],
+            ..Default::default()
+        };
+        let names = |slug| vault_names(get_provider(slug).unwrap().as_ref(), &config);
+        assert!(names("vercel").contains(&"VERCEL_TOKEN".into()));
+        assert!(names("appzdev").contains(&"EXTRA".into()));
+        for slug in ["vercel", "appzdev"] {
+            assert!(!names(slug).contains(&"APPZ_TOKEN".into()));
+        }
     }
 }

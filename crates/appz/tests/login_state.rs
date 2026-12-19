@@ -99,3 +99,29 @@ fn team_ls_names_the_credential_that_failed() {
         "{out}"
     );
 }
+
+#[test]
+fn every_command_picks_the_token_in_the_same_order() {
+    for cmd in [&["whoami"][..], &["project", "ls"], &["env", "cloud", "ls"]] {
+        let run = |login, key, flag: Option<&str>| {
+            let mut args = cmd.to_vec();
+            args.extend(flag.iter().flat_map(|t| ["--token", t]));
+            appz(login, key, &args)
+        };
+        let rejected = |out: &str| out.contains("rejected") || out.contains("expired");
+        let out = run(Some("session"), Some("bad"), None);
+        assert!(rejected(&out), "APPZ_TOKEN beats the login, {cmd:?}: {out}");
+        let out = run(Some("session"), Some("key"), Some("bad"));
+        assert!(rejected(&out), "--token beats APPZ_TOKEN, {cmd:?}: {out}");
+        let out = run(Some("dead"), Some("bad"), Some("key"));
+        assert!(!rejected(&out), "--token is used, {cmd:?}: {out}");
+        let out = run(Some("session"), None, None);
+        assert!(!rejected(&out), "the login is the fallback, {cmd:?}: {out}");
+    }
+}
+
+#[test]
+fn an_empty_token_flag_is_an_error() {
+    let out = appz(Some("session"), None, &["whoami", "--token", ""]);
+    assert!(out.contains("--token"), "{out}");
+}

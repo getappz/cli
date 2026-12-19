@@ -41,6 +41,8 @@ struct Subscription {
     thread_bodies: Option<thread_detail::BodyDeduper>,
     waiting_for_ack: bool,
     previous: Option<Arc<Value>>,
+    /// The untrimmed shell behind `previous`.
+    previous_shell: Option<Arc<Value>>,
     dirty: bool,
     /// The `provider_status::generation` this stream last sent the providers for.
     statuses: u64,
@@ -61,7 +63,7 @@ struct Find {
 
 pub(super) struct Subscriptions {
     feed: WorkflowFeed,
-    shell: shell::Feed,
+    shell: Option<Arc<std::sync::Mutex<shell::Feed>>>,
     threads: thread_detail::Feed,
     active: BTreeMap<RpcId, Subscription>,
     desktop: BTreeMap<RpcId, desktop::Subscription>,
@@ -78,7 +80,7 @@ impl Subscriptions {
     pub(super) fn new(lifecycle: Lifecycle, http_sources: bool) -> Self {
         Self {
             feed: WorkflowFeed::default(),
-            shell: shell::Feed::default(),
+            shell: None,
             threads: thread_detail::Feed::default(),
             active: BTreeMap::new(),
             desktop: BTreeMap::new(),
@@ -270,6 +272,7 @@ impl Subscriptions {
                 thread,
                 waiting_for_ack: false,
                 previous: None,
+                previous_shell: None,
                 statuses: 0,
                 source_updates: matches!(kind, Kind::Config) && input["payload"]["usageLimitSources"] == true,
                 previous_sources: None,
@@ -410,7 +413,8 @@ impl Subscriptions {
         let sid = sid.to_owned();
         let http_sources = self.http_sources;
         let mut feed = std::mem::take(&mut self.feed);
-        let mut shell = std::mem::take(&mut self.shell);
+        let shell = (!shell_trims.is_empty())
+            .then(|| self.shell.get_or_insert_with(|| authority.shell_feed()).clone());
         let mut threads = std::mem::take(&mut self.threads);
         let result = tokio::task::spawn_blocking(move || {
             if !a.has_scope(&sid, READ_SCOPE) {
@@ -431,21 +435,30 @@ impl Subscriptions {
             let tasks = automations
                 .then(|| scheduled_tasks::list(a.dir(), a.has_scope(&sid, OPERATE_SCOPE)).map(Arc::new).map_err(|_| ()))
                 .transpose();
-            let snapshot = shell_trims
-                .into_iter()
-                .map(|trims| Ok((trims, shell.read_trimmed(a.dir(), trims).map_err(|_| ())?)))
-                .collect::<Result<Vec<_>, ()>>();
+            let snapshot = shell.map_or_else(
+                || Ok(Vec::new()),
+                |shell| {
+                    let mut shell = shell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let views = shell_trims
+                        .into_iter()
+                        .map(|trims| Ok((trims, shell.view(a.dir(), trims).map_err(|_| ())?)))
+                        .collect::<Result<Vec<_>, ()>>();
+                    if views.is_err() {
+                        *shell = shell::Feed::default();
+                    }
+                    views
+                },
+            );
             let details = threads
                 .read(a.dir(), &active_threads, &requested_threads)
                 .map_err(|_| ());
             a.has_scope(&sid, READ_SCOPE)
-                .then_some((feed, shell, threads, values, settings, telemetry, tasks, snapshot, details))
+                .then_some((feed, threads, values, settings, telemetry, tasks, snapshot, details))
         })
         .await;
         let (values, settings, telemetry, tasks, snapshot, details) = match result {
-            Ok(Some((feed, shell, threads, values, settings, telemetry, tasks, snapshot, details))) => {
+            Ok(Some((feed, threads, values, settings, telemetry, tasks, snapshot, details))) => {
                 self.feed = feed;
-                self.shell = shell;
                 self.threads = threads;
                 (values, settings, telemetry, tasks, snapshot, details)
             }
@@ -513,6 +526,12 @@ impl Subscriptions {
                 details.remove(id).and_then(Result::ok).flatten().map_or((None, None), |update| {
                     (Some(update.snapshot), update.replay)
                 });
+            let view = match stream.kind {
+                Kind::Shell { trims, .. } => {
+                    snapshot.iter().find(|entry| entry.0 == trims).map(|entry| entry.1.clone())
+                }
+                _ => None,
+            };
             let value = match stream.kind {
                 Kind::Runs { .. } => &values[0],
                 Kind::Counts => &values[1],
@@ -520,10 +539,7 @@ impl Subscriptions {
                 Kind::Lifecycle => &lifecycle,
                 Kind::ResourceTelemetry => &telemetry,
                 Kind::ScheduledTasks => &tasks,
-                Kind::Shell { trims, .. } => &snapshot
-                    .iter()
-                    .find(|entry| entry.0 == trims)
-                    .map(|entry| entry.1.clone()),
+                Kind::Shell { .. } => &view.as_ref().map(|view| view.sent.clone()),
                 Kind::Thread { .. } => &thread_snapshot,
                 Kind::Idle => &None,
             };
@@ -555,6 +571,13 @@ impl Subscriptions {
             let replayed = replay.is_some() || matches!(stream.kind, Kind::Lifecycle);
             let mut items = match stream.kind {
                 Kind::Lifecycle => lifecycle_items(value, stream.previous.as_deref()),
+                Kind::Shell { .. } if !unchanged => view
+                    .as_ref()
+                    .zip(stream.previous_shell.as_deref().zip(stream.previous.as_deref()))
+                    .and_then(|(view, (before, held))| {
+                        shell::changes(before, &view.full, held, &view.sent)
+                    })
+                    .unwrap_or_default(),
                 _ => replay.unwrap_or_default(),
             };
             if !caught_up && !replayed && items.is_empty() && (!unchanged || probed || commands_changed) {
@@ -615,6 +638,7 @@ impl Subscriptions {
                 stream.waiting_for_ack = true;
             }
             stream.previous = Some(value.clone());
+            stream.previous_shell = view.map(|view| view.full);
         }
         true
     }

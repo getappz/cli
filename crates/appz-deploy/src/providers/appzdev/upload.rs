@@ -10,14 +10,19 @@ use super::interrupt;
 use super::parse_api_error;
 use crate::static_cas::{MAX_FILE_SIZE, blob_id};
 
-/// The server's limits for `POST /v0/deployments/:id/files`.
+/// The server takes 250 files and 8 MiB in one request. The byte limit here is lower so that all workers together
+/// hold little in memory and a retry is cheap.
 const MAX_BATCH_FILES: usize = 250;
-const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
+const MAX_BATCH_BYTES: usize = 1024 * 1024;
 /// Room in a request for the header line: a hash is 67 characters plus quotes and a comma.
 const HASH_LINE_BYTES: usize = 70;
 /// A file this large gains nothing from sharing a request, and alone it is cheap to retry.
-const ALONE_BYTES: usize = 1024 * 1024;
-const WORKERS: usize = 8;
+const ALONE_BYTES: usize = 512 * 1024;
+/// The server writes at most six files of a request to storage at a time, so many requests with few files each
+/// finish sooner than a few full ones.
+const WORKERS: usize = 32;
+/// Large files are read whole, so fewer are sent at once.
+const LARGE_WORKERS: usize = 8;
 
 pub(super) struct MissingBlob<'a> {
     pub hash: &'a str,
@@ -25,11 +30,13 @@ pub(super) struct MissingBlob<'a> {
     pub size: usize,
 }
 
-/// Groups files so that each worker gets a similar share, within the server's limits.
-fn plan<'a, 'b>(blobs: &'b [MissingBlob<'a>]) -> Vec<Vec<&'b MissingBlob<'a>>> {
+type Job<'a, 'b> = Vec<&'b MissingBlob<'a>>;
+
+/// The files to send alone, and the rest in batches that give each worker a similar share.
+fn plan<'a, 'b>(blobs: &'b [MissingBlob<'a>]) -> (Vec<Job<'a, 'b>>, Vec<Job<'a, 'b>>) {
     let (small, large): (Vec<_>, Vec<_>) = blobs.iter().partition(|b| b.size < ALONE_BYTES);
     let per_batch = small.len().div_ceil(WORKERS).clamp(1, MAX_BATCH_FILES);
-    let mut jobs: Vec<Vec<_>> = large.into_iter().map(|b| vec![b]).collect();
+    let mut jobs = Vec::new();
     let mut batch = Vec::new();
     let mut bytes = 0;
     for blob in small {
@@ -44,7 +51,7 @@ fn plan<'a, 'b>(blobs: &'b [MissingBlob<'a>]) -> Vec<Vec<&'b MissingBlob<'a>>> {
     if !batch.is_empty() {
         jobs.push(batch);
     }
-    jobs
+    (large.into_iter().map(|b| vec![b]).collect(), jobs)
 }
 
 /// Reads one file again and checks that it is still the content the server was told about.
@@ -161,15 +168,15 @@ impl Uploader<'_> {
     }
 }
 
-/// Uploads every blob, eight requests at a time. The first failure stops the rest and is returned.
+/// Uploads every blob in parallel. The first failure stops the rest and is returned.
 pub(super) fn upload_missing(
     api_base: &str,
     deployment_id: &str,
     token: Option<&str>,
     blobs: &[MissingBlob],
 ) -> Result<(), String> {
-    let jobs = plan(blobs);
-    let next = AtomicUsize::new(0);
+    let (large, batches) = plan(blobs);
+    let (next_large, next_batch) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let stop = AtomicBool::new(false);
     let first_error = Mutex::new(None::<String>);
     let uploader = Uploader {
@@ -178,27 +185,35 @@ pub(super) fn upload_missing(
             .user_agent(super::DEPLOY_USER_AGENT)
             .timeout_read(Duration::from_secs(30))
             .timeout_write(Duration::from_secs(30))
-            .max_idle_connections(32)
-            .max_idle_connections_per_host(16)
+            .max_idle_connections(WORKERS)
+            .max_idle_connections_per_host(WORKERS)
             .build(),
         auth: token.map(|t| format!("Bearer {t}")),
         files_url: format!("{api_base}/v0/deployments/{deployment_id}/files"),
         batches: AtomicBool::new(true),
         stop: &stop,
     };
+    let drain = |jobs: &[Job], next: &AtomicUsize| {
+        while !stop.load(Ordering::Relaxed) {
+            let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                break;
+            };
+            interrupt::check_interrupted();
+            if let Err(e) = uploader.job(job) {
+                first_error.lock().unwrap().get_or_insert(e);
+                stop.store(true, Ordering::Relaxed);
+            }
+        }
+    };
     std::thread::scope(|s| {
-        for _ in 0..WORKERS.min(jobs.len()) {
-            s.spawn(|| {
-                while !stop.load(Ordering::Relaxed) {
-                    let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) else {
-                        break;
-                    };
-                    interrupt::check_interrupted();
-                    if let Err(e) = uploader.job(job) {
-                        first_error.lock().unwrap().get_or_insert(e);
-                        stop.store(true, Ordering::Relaxed);
-                    }
+        let (drain, large, batches) = (&drain, &large, &batches);
+        let (next_large, next_batch) = (&next_large, &next_batch);
+        for worker in 0..WORKERS.min(large.len() + batches.len()) {
+            s.spawn(move || {
+                if worker < LARGE_WORKERS {
+                    drain(large, next_large);
                 }
+                drain(batches, next_batch);
             });
         }
     });
@@ -324,7 +339,7 @@ mod tests {
     #[test]
     fn small_files_share_requests_and_large_files_go_alone() {
         let dir = tempfile::tempdir().unwrap();
-        let mut contents: Vec<Vec<u8>> = (0..100).map(|i| format!("\n[{i}]\n").into()).collect();
+        let mut contents: Vec<Vec<u8>> = (0..127).map(|i| format!("\n[{i}]\n").into()).collect();
         contents.push(Vec::new());
         contents.push(vec![7; ALONE_BYTES]);
         let files = files(dir.path(), &contents);
@@ -356,20 +371,25 @@ mod tests {
         };
         for (count, size) in [
             (10_000, 10),
-            (3_000, 900_000),
+            (3_000, 400_000),
+            (3, 900_000),
             (1, 0),
             (9, ALONE_BYTES - 1),
             (2, MAX_FILE_SIZE),
         ] {
             let blobs = blobs(count, size);
-            let jobs = plan(&blobs);
-            assert_eq!(jobs.iter().map(Vec::len).sum::<usize>(), count);
-            for job in jobs.iter().filter(|j| j.len() > 1) {
+            let (large, jobs) = plan(&blobs);
+            assert!(large.iter().all(|j| j.len() == 1 && size >= ALONE_BYTES));
+            assert_eq!(
+                large.len() + jobs.iter().map(Vec::len).sum::<usize>(),
+                count
+            );
+            for job in &jobs {
                 assert!(job.len() <= MAX_BATCH_FILES);
                 assert!(job.len() * (size + HASH_LINE_BYTES) + 2 <= MAX_BATCH_BYTES);
             }
         }
-        assert!(plan(&[]).is_empty());
+        assert_eq!(plan(&[]).0.len() + plan(&[]).1.len(), 0);
     }
 
     #[test]

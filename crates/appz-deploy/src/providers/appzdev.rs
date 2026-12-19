@@ -8,10 +8,7 @@
 //! - Atomic immutable deployment to R2 MANIFESTS
 //! - Sub-second instant rollback via KV HOSTS pointer mutation
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::context::{DeployContext, read_markdown_config};
@@ -32,6 +29,7 @@ pub struct AppzdevProvider;
 
 mod interrupt;
 pub mod projects;
+mod upload;
 pub use interrupt::enable_cli_deploy_interrupts;
 
 /// Body of `POST /v0/deployments`. `flags` is sent only when a feature is
@@ -1730,161 +1728,36 @@ impl AppzdevProvider {
         });
         interrupt::check_interrupted();
 
-        // Step 2: Upload missing blobs with bounded concurrency (pool of 8) and retry
+        // Step 2: Upload missing blobs, small files many to a request
         if !missing.is_empty() {
+            let sizes: std::collections::HashMap<&str, usize> = scanned
+                .files
+                .iter()
+                .map(|f| (f.hash.as_str(), f.size))
+                .collect();
             // A hash we never sent can't be uploaded; committing without it
             // would publish an incomplete site, so stop here instead.
-            let missing_blobs: Vec<(&str, &std::path::Path)> = missing
+            let blobs: Vec<upload::MissingBlob> = missing
                 .iter()
                 .map(|h| {
-                    scanned
-                        .blobs_by_hash
-                        .get(h)
-                        .map(|b| (h.as_str(), b.path.as_path()))
+                    let blob = scanned.blobs_by_hash.get(h);
+                    blob.zip(sizes.get(h.as_str()))
+                        .map(|(b, size)| upload::MissingBlob {
+                            hash: h,
+                            path: &b.path,
+                            size: *size,
+                        })
                         .ok_or_else(|| DeployError::Api {
                             provider: self.name(),
                             reason: format!("server asked for unknown file content {h}"),
                         })
                 })
                 .collect::<Result<_, _>>()?;
-
-            let worker_count = 8.min(missing_blobs.len()).max(1);
-            let next_idx = AtomicUsize::new(0);
-            let upload_error = Mutex::new(None::<String>);
-            let agent = ureq::builder()
-                .middleware(crate::team::middleware)
-                .user_agent(DEPLOY_USER_AGENT)
-                .timeout_read(Duration::from_secs(30))
-                .timeout_write(Duration::from_secs(30))
-                .max_idle_connections(32)
-                .max_idle_connections_per_host(16)
-                .build();
-            let auth_header = token_opt.as_deref().map(|t| format!("Bearer {t}"));
-
-            std::thread::scope(|s| {
-                for _ in 0..worker_count {
-                    s.spawn(|| {
-                        loop {
-                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                            if idx >= missing_blobs.len() {
-                                break;
-                            }
-                            if upload_error.lock().unwrap().is_some() {
-                                break;
-                            }
-                            interrupt::check_interrupted();
-                            let (hash, path) = missing_blobs[idx];
-                            // Read only now, so at most one file per worker is
-                            // in memory instead of the whole output directory.
-                            // Cap read to MAX_FILE_SIZE + 1 bytes to prevent memory exhaustion
-                            // if a file grows after initial scan.
-                            let mut file = match std::fs::File::open(path) {
-                                Ok(f) => f,
-                                Err(e) => {
-                                    let mut lock = upload_error.lock().unwrap();
-                                    if lock.is_none() {
-                                        *lock =
-                                            Some(format!("cannot open {}: {e}", path.display()));
-                                    }
-                                    break;
-                                }
-                            };
-                            let mut data = Vec::new();
-                            if let Err(e) = (&mut file)
-                                .take((crate::static_cas::MAX_FILE_SIZE + 1) as u64)
-                                .read_to_end(&mut data)
-                            {
-                                let mut lock = upload_error.lock().unwrap();
-                                if lock.is_none() {
-                                    *lock =
-                                        Some(format!("cannot read {}: {e}", path.display()));
-                                }
-                                break;
-                            }
-                            if data.len() > crate::static_cas::MAX_FILE_SIZE {
-                                let mut lock = upload_error.lock().unwrap();
-                                if lock.is_none() {
-                                    *lock = Some(format!(
-                                        "file {} exceeds maximum allowed size of {} bytes",
-                                        path.display(),
-                                        crate::static_cas::MAX_FILE_SIZE
-                                    ));
-                                }
-                                break;
-                            }
-
-                            let read_hash = crate::static_cas::blob_id(&data);
-                            if read_hash != hash {
-                                let mut lock = upload_error.lock().unwrap();
-                                if lock.is_none() {
-                                    *lock = Some(format!(
-                                        "file {} changed during deploy: expected hash {hash}, got {read_hash}",
-                                        path.display()
-                                    ));
-                                }
-                                break;
-                            }
-
-                            let upload_url = format!(
-                                "{}/v0/deployments/{}/files/{}",
-                                api_base, deployment_id, hash
-                            );
-
-                            let mut last_err = None;
-                            for attempt in 0..3 {
-                                if attempt > 0 {
-                                    std::thread::sleep(Duration::from_millis(200 * (1 << attempt)));
-                                }
-                                interrupt::check_interrupted();
-                                let mut up_req = agent
-                                    .put(&upload_url)
-                                    .set("Content-Type", "application/octet-stream");
-                                if let Some(auth) = &auth_header {
-                                    up_req = up_req.set("Authorization", auth);
-                                }
-                                match up_req.send_bytes(&data) {
-                                    Ok(_) => {
-                                        last_err = None;
-                                        break;
-                                    }
-                                    Err(ureq::Error::Status(code, _))
-                                        if code == 429 || code >= 500 =>
-                                    {
-                                        last_err =
-                                            Some(format!("HTTP {code} uploading blob {hash}"));
-                                        continue;
-                                    }
-                                    // A dropped connection or timeout is as
-                                    // transient as a 5xx: retry it too.
-                                    Err(ureq::Error::Transport(t)) => {
-                                        last_err = Some(format!("uploading blob {hash}: {t}"));
-                                        continue;
-                                    }
-                                    Err(e) => {
-                                        let parsed = parse_api_error(e, "AppzDev", "Upload blob");
-                                        last_err = Some(parsed.to_string());
-                                        break;
-                                    }
-                                }
-                            }
-                            if let Some(err) = last_err {
-                                let mut lock = upload_error.lock().unwrap();
-                                if lock.is_none() {
-                                    *lock = Some(err);
-                                }
-                                break;
-                            }
-                        }
-                    });
-                }
-            });
-
-            if let Some(err) = upload_error.into_inner().unwrap() {
-                return Err(DeployError::Api {
+            upload::upload_missing(&api_base, &deployment_id, token_opt.as_deref(), &blobs)
+                .map_err(|reason| DeployError::Api {
                     provider: self.name(),
-                    reason: err,
-                });
-            }
+                    reason,
+                })?;
         }
 
         // Step 3: Commit deployment if blobs were uploaded, or if inline publish failed on 500

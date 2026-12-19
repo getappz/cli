@@ -1,0 +1,413 @@
+//! Sends the file contents the server asked for: small files many to a request, large files alone.
+
+use std::io::Read;
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use super::interrupt;
+use super::parse_api_error;
+use crate::static_cas::{MAX_FILE_SIZE, blob_id};
+
+/// The server's limits for `POST /v0/deployments/:id/files`.
+const MAX_BATCH_FILES: usize = 250;
+const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
+/// Room in a request for the header line: a hash is 67 characters plus quotes and a comma.
+const HASH_LINE_BYTES: usize = 70;
+/// A file this large gains nothing from sharing a request, and alone it is cheap to retry.
+const ALONE_BYTES: usize = 1024 * 1024;
+const WORKERS: usize = 8;
+
+pub(super) struct MissingBlob<'a> {
+    pub hash: &'a str,
+    pub path: &'a Path,
+    pub size: usize,
+}
+
+/// Groups files so that each worker gets a similar share, within the server's limits.
+fn plan<'a, 'b>(blobs: &'b [MissingBlob<'a>]) -> Vec<Vec<&'b MissingBlob<'a>>> {
+    let (small, large): (Vec<_>, Vec<_>) = blobs.iter().partition(|b| b.size < ALONE_BYTES);
+    let per_batch = small.len().div_ceil(WORKERS).clamp(1, MAX_BATCH_FILES);
+    let mut jobs: Vec<Vec<_>> = large.into_iter().map(|b| vec![b]).collect();
+    let mut batch = Vec::new();
+    let mut bytes = 0;
+    for blob in small {
+        let cost = blob.size + HASH_LINE_BYTES;
+        if batch.len() == per_batch || (!batch.is_empty() && bytes + cost > MAX_BATCH_BYTES - 2) {
+            jobs.push(std::mem::take(&mut batch));
+            bytes = 0;
+        }
+        batch.push(blob);
+        bytes += cost;
+    }
+    if !batch.is_empty() {
+        jobs.push(batch);
+    }
+    jobs
+}
+
+/// Reads one file again and checks that it is still the content the server was told about.
+fn read_unchanged(blob: &MissingBlob) -> Result<Vec<u8>, String> {
+    let path = blob.path.display();
+    let file = std::fs::File::open(blob.path).map_err(|e| format!("cannot open {path}: {e}"))?;
+    // One byte past the limit is enough to notice a file that grew after the scan.
+    let mut data = Vec::new();
+    file.take((MAX_FILE_SIZE + 1) as u64)
+        .read_to_end(&mut data)
+        .map_err(|e| format!("cannot read {path}: {e}"))?;
+    if data.len() > MAX_FILE_SIZE {
+        return Err(format!(
+            "file {path} exceeds maximum allowed size of {MAX_FILE_SIZE} bytes"
+        ));
+    }
+    let found = blob_id(&data);
+    if found != blob.hash {
+        return Err(format!(
+            "file {path} changed during deploy: expected hash {}, got {found}",
+            blob.hash
+        ));
+    }
+    Ok(data)
+}
+
+enum SendError {
+    /// The server would not take this request in this form.
+    Refused(u16, String),
+    Failed(String),
+}
+
+struct Uploader<'a> {
+    agent: ureq::Agent,
+    auth: Option<String>,
+    files_url: String,
+    /// Cleared when the server has no batch route, so the rest goes file by file.
+    batches: AtomicBool,
+    stop: &'a AtomicBool,
+}
+
+impl Uploader<'_> {
+    /// Sends one request, retrying what is transient: 429, 5xx, dropped connections and timeouts.
+    fn send(&self, method: &str, url: &str, what: &str, data: &[u8]) -> Result<(), SendError> {
+        let mut last = String::new();
+        for attempt in 0..3 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(200 * (1 << attempt)));
+            }
+            interrupt::check_interrupted();
+            let mut req = self
+                .agent
+                .request(method, url)
+                .set("Content-Type", "application/octet-stream");
+            if let Some(auth) = &self.auth {
+                req = req.set("Authorization", auth);
+            }
+            match req.send_bytes(data) {
+                Ok(response) => {
+                    // Reading the reply to its end returns the connection to the pool.
+                    let _ = response.into_string();
+                    return Ok(());
+                }
+                Err(ureq::Error::Status(code, _)) if code == 429 || code >= 500 => {
+                    last = format!("HTTP {code} uploading {what}");
+                }
+                Err(ureq::Error::Transport(t)) => last = format!("uploading {what}: {t}"),
+                Err(e) => {
+                    let code = match &e {
+                        ureq::Error::Status(code, _) => *code,
+                        ureq::Error::Transport(_) => 0,
+                    };
+                    let reason = parse_api_error(e, "AppzDev", "Upload blob").to_string();
+                    return Err(SendError::Refused(code, reason));
+                }
+            }
+        }
+        Err(SendError::Failed(last))
+    }
+
+    fn one(&self, blob: &MissingBlob) -> Result<(), String> {
+        let data = read_unchanged(blob)?;
+        let url = format!("{}/{}", self.files_url, blob.hash);
+        self.send("PUT", &url, &format!("blob {}", blob.hash), &data)
+            .map_err(|(SendError::Refused(_, e) | SendError::Failed(e))| e)
+    }
+
+    fn job(&self, blobs: &[&MissingBlob]) -> Result<(), String> {
+        if blobs.len() > 1 && self.batches.load(Ordering::Relaxed) {
+            let hashes: Vec<&str> = blobs.iter().map(|b| b.hash).collect();
+            let mut body = serde_json::to_vec(&hashes).map_err(|e| e.to_string())?;
+            body.push(b'\n');
+            for blob in blobs {
+                body.extend_from_slice(&read_unchanged(blob)?);
+            }
+            let what = format!("{} files", blobs.len());
+            match self.send("POST", &self.files_url, &what, &body) {
+                Ok(()) => return Ok(()),
+                // 404 and 405 come from an API without this route. A scoped key gets 403 for any route the API
+                // does not know. Sent one at a time, each file gets the real answer.
+                Err(SendError::Refused(403..=405, _)) => {
+                    self.batches.store(false, Ordering::Relaxed);
+                }
+                Err(SendError::Refused(_, e) | SendError::Failed(e)) => return Err(e),
+            }
+        }
+        for blob in blobs {
+            if self.stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            self.one(blob)?;
+        }
+        Ok(())
+    }
+}
+
+/// Uploads every blob, eight requests at a time. The first failure stops the rest and is returned.
+pub(super) fn upload_missing(
+    api_base: &str,
+    deployment_id: &str,
+    token: Option<&str>,
+    blobs: &[MissingBlob],
+) -> Result<(), String> {
+    let jobs = plan(blobs);
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let first_error = Mutex::new(None::<String>);
+    let uploader = Uploader {
+        agent: ureq::builder()
+            .middleware(crate::team::middleware)
+            .user_agent(super::DEPLOY_USER_AGENT)
+            .timeout_read(Duration::from_secs(30))
+            .timeout_write(Duration::from_secs(30))
+            .max_idle_connections(32)
+            .max_idle_connections_per_host(16)
+            .build(),
+        auth: token.map(|t| format!("Bearer {t}")),
+        files_url: format!("{api_base}/v0/deployments/{deployment_id}/files"),
+        batches: AtomicBool::new(true),
+        stop: &stop,
+    };
+    std::thread::scope(|s| {
+        for _ in 0..WORKERS.min(jobs.len()) {
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                        break;
+                    };
+                    interrupt::check_interrupted();
+                    if let Err(e) = uploader.job(job) {
+                        first_error.lock().unwrap().get_or_insert(e);
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    first_error.into_inner().unwrap().map_or(Ok(()), Err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    type Seen = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
+    /// Answers each request with `reply(request line, how many requests came before)`.
+    fn serve(reply: impl Fn(&str, usize) -> u16 + Send + Sync + 'static) -> (String, Seen) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen: Seen = Arc::default();
+        let (log, reply) = (Arc::clone(&seen), Arc::new(reply));
+        std::thread::spawn(move || {
+            for stream in listener.incoming().map_while(Result::ok) {
+                let (log, reply) = (Arc::clone(&log), Arc::clone(&reply));
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream);
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let mut length = 0;
+                        loop {
+                            let mut header = String::new();
+                            if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
+                                break;
+                            }
+                            if let Some(n) = header.to_lowercase().strip_prefix("content-length:") {
+                                length = n.trim().parse().unwrap();
+                            }
+                        }
+                        let mut body = vec![0; length];
+                        reader.read_exact(&mut body).unwrap();
+                        let request = line.trim_end_matches(" HTTP/1.1\r\n").to_string();
+                        let before = {
+                            let mut log = log.lock().unwrap();
+                            log.push((request.clone(), body));
+                            log.len() - 1
+                        };
+                        let status = reply(&request, before);
+                        let text = r#"{"error":"mock"}"#;
+                        let head = format!(
+                            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{text}",
+                            text.len()
+                        );
+                        if reader.get_mut().write_all(head.as_bytes()).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (base, seen)
+    }
+
+    /// Writes files and returns `(hash, path, size)` for each.
+    fn files(dir: &Path, contents: &[Vec<u8>]) -> Vec<(String, PathBuf, usize)> {
+        contents
+            .iter()
+            .enumerate()
+            .map(|(i, data)| {
+                let path = dir.join(format!("f{i}"));
+                std::fs::write(&path, data).unwrap();
+                (blob_id(data), path, data.len())
+            })
+            .collect()
+    }
+
+    fn missing(files: &[(String, PathBuf, usize)]) -> Vec<MissingBlob<'_>> {
+        files
+            .iter()
+            .map(|(hash, path, size)| MissingBlob {
+                hash,
+                path,
+                size: *size,
+            })
+            .collect()
+    }
+
+    /// Every content the server received, read back through the wire format.
+    fn received(seen: &Seen, sizes: &HashMap<String, usize>) -> Vec<String> {
+        let mut out = Vec::new();
+        for (request, body) in seen.lock().unwrap().iter() {
+            if request.starts_with("PUT") {
+                assert_eq!(request.rsplit('/').next().unwrap(), blob_id(body));
+                out.push(blob_id(body));
+                continue;
+            }
+            let end = body.iter().position(|b| *b == b'\n').unwrap();
+            let hashes: Vec<String> = serde_json::from_slice(&body[..end]).unwrap();
+            assert!(hashes.len() <= MAX_BATCH_FILES && body.len() <= MAX_BATCH_BYTES);
+            let mut rest = &body[end + 1..];
+            for hash in hashes {
+                let (data, tail) = rest.split_at(sizes[&hash]);
+                assert_eq!(blob_id(data), hash);
+                rest = tail;
+                out.push(hash);
+            }
+            assert!(rest.is_empty());
+        }
+        out.sort();
+        out
+    }
+
+    fn expected(files: &[(String, PathBuf, usize)]) -> (Vec<String>, HashMap<String, usize>) {
+        let mut hashes: Vec<String> = files.iter().map(|f| f.0.clone()).collect();
+        hashes.sort();
+        (hashes, files.iter().map(|f| (f.0.clone(), f.2)).collect())
+    }
+
+    #[test]
+    fn small_files_share_requests_and_large_files_go_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut contents: Vec<Vec<u8>> = (0..100).map(|i| format!("\n[{i}]\n").into()).collect();
+        contents.push(Vec::new());
+        contents.push(vec![7; ALONE_BYTES]);
+        let files = files(dir.path(), &contents);
+        let (base, seen) = serve(|_, _| 200);
+        upload_missing(&base, "dpl_1", Some("t"), &missing(&files)).unwrap();
+        let (hashes, sizes) = expected(&files);
+        assert_eq!(received(&seen, &sizes), hashes);
+        let log = seen.lock().unwrap();
+        assert_eq!(log.iter().filter(|r| r.0.starts_with("PUT")).count(), 1);
+        assert_eq!(
+            log.iter()
+                .filter(|r| r.0 == "POST /v0/deployments/dpl_1/files")
+                .count(),
+            WORKERS
+        );
+    }
+
+    #[test]
+    fn batches_stay_within_the_server_limits() {
+        let path = Path::new("unused");
+        let blobs = |count, size| -> Vec<_> {
+            (0..count)
+                .map(|_| MissingBlob {
+                    hash: "",
+                    path,
+                    size,
+                })
+                .collect()
+        };
+        for (count, size) in [
+            (10_000, 10),
+            (3_000, 900_000),
+            (1, 0),
+            (9, ALONE_BYTES - 1),
+            (2, MAX_FILE_SIZE),
+        ] {
+            let blobs = blobs(count, size);
+            let jobs = plan(&blobs);
+            assert_eq!(jobs.iter().map(Vec::len).sum::<usize>(), count);
+            for job in jobs.iter().filter(|j| j.len() > 1) {
+                assert!(job.len() <= MAX_BATCH_FILES);
+                assert!(job.len() * (size + HASH_LINE_BYTES) + 2 <= MAX_BATCH_BYTES);
+            }
+        }
+        assert!(plan(&[]).is_empty());
+    }
+
+    #[test]
+    fn falls_back_to_single_uploads_when_the_api_has_no_batch_route() {
+        for status in [403, 404, 405] {
+            let dir = tempfile::tempdir().unwrap();
+            let files = files(dir.path(), &(0..40).map(|i| vec![i; 5]).collect::<Vec<_>>());
+            let (base, seen) = serve(move |r, _| if r.starts_with("POST") { status } else { 200 });
+            upload_missing(&base, "dpl_1", None, &missing(&files)).unwrap();
+            seen.lock().unwrap().retain(|r| r.0.starts_with("PUT"));
+            let (hashes, sizes) = expected(&files);
+            assert_eq!(received(&seen, &sizes), hashes);
+        }
+    }
+
+    #[test]
+    fn retries_transient_errors_and_reports_lasting_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = files(dir.path(), &(0..4).map(|i| vec![i; 5]).collect::<Vec<_>>());
+        let (base, seen) = serve(|_, before| if before == 0 { 503 } else { 200 });
+        upload_missing(&base, "dpl_1", None, &missing(&files)).unwrap();
+        assert_eq!(seen.lock().unwrap().len(), files.len() + 1);
+
+        let (base, _) = serve(|_, _| 503);
+        let err = upload_missing(&base, "dpl_1", None, &missing(&files)).unwrap_err();
+        assert!(err.contains("HTTP 503"), "{err}");
+        let (base, _) = serve(|_, _| 409);
+        let err = upload_missing(&base, "dpl_1", None, &missing(&files)).unwrap_err();
+        assert!(err.contains("mock"), "{err}");
+    }
+
+    #[test]
+    fn refuses_a_file_that_changed_after_the_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = files(dir.path(), &(0..20).map(|i| vec![i; 5]).collect::<Vec<_>>());
+        std::fs::write(&files[3].1, "edited").unwrap();
+        let (base, _) = serve(|_, _| 200);
+        let err = upload_missing(&base, "dpl_1", None, &missing(&files)).unwrap_err();
+        assert!(err.contains("changed during deploy"), "{err}");
+    }
+}

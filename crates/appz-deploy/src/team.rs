@@ -25,6 +25,12 @@ pub(crate) fn note_login_token(login: bool) {
     LOGIN_TOKEN.store(login, Ordering::Relaxed);
 }
 
+/// Whether the last resolved token was the `appz login` session (also when
+/// there is none), rather than `APPZ_TOKEN`.
+pub fn uses_login_token() -> bool {
+    LOGIN_TOKEN.load(Ordering::Relaxed)
+}
+
 /// Record `--scope` (call once at startup, before any request).
 pub fn set_scope(scope: Option<String>) {
     let _ = SCOPE.set(scope.filter(|s| !s.is_empty()));

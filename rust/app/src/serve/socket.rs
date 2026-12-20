@@ -73,7 +73,8 @@ pub(super) async fn upgrade(
         },
         None => query_proof,
     };
-    let local = same_origin(headers, &authority.origin);
+    let local =
+        same_origin(headers, &authority.origin) || super::tailnet_origin(headers).await;
     let url = auth::connect_exchange::proof_url(&request);
     let a = authority.clone();
     let session = match ticket {

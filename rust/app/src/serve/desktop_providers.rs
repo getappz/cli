@@ -1,5 +1,5 @@
 mod discovery;
-pub(super) use discovery::{SourceControlDiscovery, capture, gitlab_auth_status};
+pub(super) use discovery::{SourceControlDiscovery, capture, gitlab_auth_status, host_path};
 pub(in crate::serve) use discovery::{
     bitbucket_authorization, host_settings, tanstack_source_enabled,
 };

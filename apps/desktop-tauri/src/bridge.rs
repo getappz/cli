@@ -355,9 +355,92 @@ pub fn install_update(_expected_version: Option<String>) -> Value {
     json!({"accepted": false, "completed": false, "state": idle_update_state()})
 }
 
+/// Whether the server is started with Tailscale Serve, and on which HTTPS port.
+pub(crate) fn tailscale_serve(state: &DesktopState) -> (bool, u16) {
+    let saved = &read_store(state)["tailscaleServe"];
+    let port = saved["port"]
+        .as_u64()
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| *port != 0);
+    (saved["enabled"] == true, port.unwrap_or(443))
+}
+
+/// Saves the Serve choice, returning whether the server must restart to apply it.
+fn save_tailscale_serve(
+    state: &DesktopState,
+    input: &TailscaleServeInput,
+) -> Result<bool, String> {
+    let saved = tailscale_serve(state);
+    let port = input.port.filter(|port| *port != 0).unwrap_or(saved.1);
+    if saved == (input.enabled, port) {
+        return Ok(false);
+    }
+    let mut store = read_store(state);
+    store["tailscaleServe"] = json!({"enabled": input.enabled, "port": port});
+    write_store(state, &store)?;
+    Ok(true)
+}
+
+/// `DesktopServerExposureState`. This app's server only ever listens on loopback.
+fn server_exposure_state(state: &DesktopState) -> Value {
+    let (enabled, port) = tailscale_serve(state);
+    json!({
+        "mode": "local-only",
+        "endpointUrl": null,
+        "advertisedHost": null,
+        "tailscaleServeEnabled": enabled,
+        "tailscaleServePort": port,
+    })
+}
+
 #[tauri::command]
-pub fn get_server_exposure_state() -> Value {
-    json!({"mode":"local","tailscaleServe":false,"advertisedEndpoints":[]})
+pub fn get_server_exposure_state(state: State<'_, DesktopState>) -> Value {
+    server_exposure_state(&state)
+}
+
+#[derive(serde::Deserialize)]
+pub struct TailscaleServeInput {
+    enabled: bool,
+    port: Option<u16>,
+}
+
+#[tauri::command]
+pub fn set_tailscale_serve_enabled(
+    input: TailscaleServeInput,
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+) -> Result<Value, String> {
+    if save_tailscale_serve(&state, &input)? {
+        // The server reads this when it starts. Unlike `restart`, this runs the exit handler,
+        // which stops the server and so removes the route.
+        app.request_restart();
+    }
+    Ok(server_exposure_state(&state))
+}
+
+/// The Tailscale HTTPS endpoint, asked of the bundled server, which holds the Tailscale code.
+/// Offered whether or not Serve is on: there is no network-access mode to turn on first.
+#[tauri::command]
+pub async fn get_advertised_endpoints(app: AppHandle) -> Value {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<DesktopState>();
+        let runtime = state.server.lock().ok()?.clone()?;
+        let (enabled, port) = tailscale_serve(&state);
+        let mut command = std::process::Command::new(runtime.executable?);
+        command
+            .arg("__tailscale-endpoints")
+            .arg(&runtime.http_base_url)
+            .arg(port.to_string())
+            .arg(enabled.to_string())
+            .stdin(std::process::Stdio::null());
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+        serde_json::from_slice(&command.output().ok()?.stdout).ok()
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| json!([]))
 }
 
 #[tauri::command]
@@ -390,7 +473,10 @@ pub fn bridge_preview_noop() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{external_url, read_store, write_store};
+    use super::{
+        TailscaleServeInput, external_url, read_store, save_tailscale_serve, server_exposure_state,
+        tailscale_serve, write_store,
+    };
     use crate::DesktopState;
     use serde_json::json;
     use std::sync::Mutex;
@@ -414,6 +500,29 @@ mod tests {
         std::fs::remove_file(dir.join("tauri-client-settings.json")).expect("remove");
         let cached = read_store(&state);
         assert_eq!(cached["clientSettings"]["theme"], "dark");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tailscale_serve_is_saved_and_restarts_the_server_only_on_a_change() {
+        let dir = std::env::temp_dir().join(format!("t3-bridge-serve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = test_state(dir.clone());
+        assert_eq!(
+            server_exposure_state(&state),
+            json!({"mode":"local-only","endpointUrl":null,"advertisedHost":null,
+                "tailscaleServeEnabled":false,"tailscaleServePort":443})
+        );
+        let set = |enabled, port| {
+            save_tailscale_serve(&state, &TailscaleServeInput { enabled, port }).expect("save")
+        };
+        assert!(!set(false, None));
+        assert!(set(true, Some(8443)));
+        assert!(!set(true, Some(8443)));
+        // Without a port, and with port 0, the saved one stays.
+        assert!(!set(true, Some(0)));
+        assert!(set(false, None));
+        assert_eq!(tailscale_serve(&test_state(dir.clone())), (false, 8443));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -222,6 +222,11 @@ fn main() -> ExitCode {
             }
         };
     }
+    if let [command, local_url, serve_port, enabled] = &argv[1..]
+        && command == "__tailscale-endpoints"
+    {
+        return serve::tailscale::desktop::print(local_url, serve_port, enabled);
+    }
     if let Some(code) = ssh_port::dispatch(&argv[1..]) {
         return code;
     }

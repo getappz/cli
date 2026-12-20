@@ -61,7 +61,7 @@ pub fn invalid_serve_flag(args: &[OsString]) -> Option<ExitCode> {
         values.insert(name, value);
     }
     // Effect validates these flags in command schema order.
-    let error = ["--mode", "--port"]
+    let error = ["--mode", "--port", "--tailscale-serve-port"]
         .into_iter()
         .find_map(|name| serve_flag_error(name, *values.get(name)?))?;
     Some(emit_usage_error(command, &error))
@@ -80,8 +80,8 @@ fn serve_flag_error(name: &str, value: Option<&str>) -> Option<String> {
     }
     let finite = "Expected a string representing a finite number";
     let message = match value {
-        None => "Missing value for flag --port. Expected: integer".to_owned(),
-        Some("") => format!("Missing value for flag --port. {finite}"),
+        None => format!("Missing value for flag {name}. Expected: integer"),
+        Some("") => format!("Missing value for flag {name}. {finite}"),
         Some(raw) => {
             if raw.chars().any(char::is_control) {
                 return None;
@@ -105,7 +105,7 @@ fn serve_flag_error(name: &str, value: Option<&str>) -> Option<String> {
                 ),
                 _ => return None,
             };
-            format!("Invalid value for flag --port: \"{value}\". {expected}")
+            format!("Invalid value for flag {name}: \"{value}\". {expected}")
         }
     };
     Some(message)

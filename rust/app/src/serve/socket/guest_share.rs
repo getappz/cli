@@ -217,7 +217,7 @@ mod tests {
             let scopes: Vec<String> = scopes.iter().map(|s| (*s).to_owned()).collect();
             let (code, _) =
                 auth::issue_code(dir.path(), &scopes, "one-time-token", None, 60_000).unwrap();
-            let (_, token) = authority.redeem(&code, None, None).unwrap();
+            let (_, token) = authority.redeem(&code, None, None, None).unwrap();
             authority.session(&token).unwrap()["sessionId"]
                 .as_str()
                 .unwrap()

@@ -6,6 +6,7 @@
 //! on other files (install scripts, workspaces, local-path dependencies, custom
 //! commands, other toolchains) is installed every time.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -17,17 +18,16 @@ use crate::storage::FnvHasher;
 /// without any file in the project changing.
 const MAX_AGE: Duration = Duration::from_hours(24);
 
-const PROJECT_FILES: &[&str] = &[
-    "package.json",
+const PROJECT_FILES: &[&str] = &["package.json", ".pnpmfile.cjs", ".nvmrc", ".node-version"];
+
+/// Hashed apart from the rest, because an install rewrites them.
+const LOCKFILES: &[&str] = &[
     "package-lock.json",
     "npm-shrinkwrap.json",
     "pnpm-lock.yaml",
     "yarn.lock",
     "bun.lock",
     "bun.lockb",
-    ".pnpmfile.cjs",
-    ".nvmrc",
-    ".node-version",
 ];
 
 /// Settings that apply from the project directory or any directory above it.
@@ -38,7 +38,17 @@ const INHERITED_FILES: &[&str] = &[
     "bunfig.toml",
     ".bunfig.toml",
     ".config/pnpm/rc",
+    "AppData/Local/pnpm/config/rc",
+    "Library/Preferences/pnpm/rc",
     ".tool-versions",
+];
+
+/// Variables that name another settings file, and the file's place under them.
+const SELECTED_FILES: &[(&str, &str)] = &[
+    ("npm_config_userconfig", ""),
+    ("npm_config_globalconfig", ""),
+    ("xdg_config_home", "pnpm/rc"),
+    ("xdg_config_home", ".bunfig.toml"),
 ];
 
 /// The mise configs a directory can hold. Any of them can redefine `install`.
@@ -95,6 +105,25 @@ fn add_file(hasher: &mut FnvHasher, path: &Path) {
     }
 }
 
+/// Note the variables a settings file expands: `$NAME`, `${NAME}`, `${NAME?}`,
+/// `${NAME:-default}`. A false match only costs a reinstall.
+fn referenced_variables(content: &[u8], names: &mut BTreeSet<String>) {
+    for rest in String::from_utf8_lossy(content).split('$').skip(1) {
+        let rest = rest.strip_prefix('{').unwrap_or(rest);
+        let end = rest
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .unwrap_or(rest.len());
+        names.insert(rest[..end].to_ascii_lowercase());
+    }
+}
+
+fn add_settings_file(hasher: &mut FnvHasher, path: &Path, referenced: &mut BTreeSet<String>) {
+    if let Ok(content) = fs::read(path) {
+        referenced_variables(&content, referenced);
+        add(hasher, &path.to_string_lossy(), &content);
+    }
+}
+
 fn package_json(dir: &Path) -> Option<serde_json::Value> {
     serde_json::from_slice(&fs::read(dir.join("package.json")).ok()?).ok()
 }
@@ -145,6 +174,37 @@ fn mise_configs(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// Whether a config can give the install variables from somewhere not hashed:
+/// env files and scripts, plugins, or templates that read outside the config.
+fn loads_env_from_elsewhere(config: &toml::Table) -> bool {
+    if config.contains_key("env_file")
+        || config
+            .get("settings")
+            .is_some_and(|s| s.get("env_file").is_some())
+    {
+        return true;
+    }
+    let Some(env) = config.get("env") else {
+        return false;
+    };
+    let entries = env
+        .as_array()
+        .map_or_else(|| vec![env], |list| list.iter().collect());
+    let directive = entries.iter().any(|entry| {
+        ["_", "mise"].iter().any(|key| {
+            entry
+                .get(key)
+                .and_then(toml::Value::as_table)
+                .is_some_and(|d| d.keys().any(|k| k != "path"))
+        })
+    });
+    let templates = env
+        .to_string()
+        .replace("{{config_root}}", "")
+        .replace("{{ config_root }}", "");
+    directive || templates.contains("{{") || templates.contains("{%")
+}
+
 /// A `[tasks.install]` the user has changed may do more than install.
 fn install_task_is_plain(config: &Path) -> bool {
     let Some(config) = fs::read_to_string(config)
@@ -154,7 +214,7 @@ fn install_task_is_plain(config: &Path) -> bool {
         return false;
     };
     // Tasks can be pulled in from anywhere.
-    if config.contains_key("task_config") {
+    if config.contains_key("task_config") || loads_env_from_elsewhere(&config) {
         return false;
     }
     let Some(task) = config.get("tasks").and_then(|t| t.get("install")) else {
@@ -183,9 +243,13 @@ fn has_install_task_file(dir: &Path) -> bool {
 }
 
 /// Hash the settings `dir` passes down, or `None` if it changes what installing does.
-fn add_inherited(hasher: &mut FnvHasher, dir: &Path) -> Option<()> {
+fn add_inherited(
+    hasher: &mut FnvHasher,
+    dir: &Path,
+    referenced: &mut BTreeSet<String>,
+) -> Option<()> {
     for name in INHERITED_FILES {
-        add_file(hasher, &dir.join(name));
+        add_settings_file(hasher, &dir.join(name), referenced);
     }
     if has_install_task_file(dir) {
         return None;
@@ -199,27 +263,74 @@ fn add_inherited(hasher: &mut FnvHasher, dir: &Path) -> Option<()> {
     Some(())
 }
 
-fn add_env(hasher: &mut FnvHasher) {
-    let mut vars: Vec<(String, String)> = std::env::vars_os()
+#[cfg(not(test))]
+fn env_vars() -> Vec<(String, String)> {
+    std::env::vars_os()
         .map(|(k, v)| {
             (
                 k.to_string_lossy().into_owned(),
                 v.to_string_lossy().into_owned(),
             )
         })
+        .collect()
+}
+
+/// Tests choose the variables, so the developer's own cannot change a result.
+#[cfg(test)]
+fn env_vars() -> Vec<(String, String)> {
+    tests::ENV.with_borrow(Clone::clone)
+}
+
+/// Hash the settings files that variables point npm, pnpm or Bun at.
+fn add_selected_files(
+    hasher: &mut FnvHasher,
+    root: &Path,
+    env: &[(String, String)],
+    referenced: &mut BTreeSet<String>,
+) {
+    for (variable, under) in SELECTED_FILES {
+        for (_, value) in env
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(variable))
+        {
+            let mut path = match (value.strip_prefix("~/"), std::env::home_dir()) {
+                (Some(rest), Some(home)) => home.join(rest),
+                _ => root.join(value),
+            };
+            if !under.is_empty() {
+                path.push(under);
+            }
+            add_settings_file(hasher, &path, referenced);
+        }
+    }
+}
+
+/// Hash the variables that configure a package manager or that a settings file
+/// expands.
+fn add_env(hasher: &mut FnvHasher, env: &[(String, String)], referenced: &BTreeSet<String>) {
+    let mut vars: Vec<&(String, String)> = env
+        .iter()
         .filter(|(name, _)| {
             let lower = name.to_ascii_lowercase();
-            lower == "node_env" || ENV_PREFIXES.iter().any(|p| lower.starts_with(p))
+            lower == "node_env"
+                || referenced.contains(&lower)
+                || ENV_PREFIXES.iter().any(|p| lower.starts_with(p))
         })
         .collect();
     vars.sort();
     for (name, value) in vars {
-        add(hasher, &name, value.as_bytes());
+        add(hasher, name, value.as_bytes());
     }
 }
 
-/// Hash of everything an install reads, or `None` if that cannot be known.
-fn inputs(root: &Path, toolchains: &[DetectedToolchain]) -> Option<FnvHasher> {
+/// Hash of everything an install reads and does not itself rewrite, or `None`
+/// if that cannot be known.
+fn settings(root: &Path, toolchains: &[DetectedToolchain]) -> Option<FnvHasher> {
+    let env = env_vars();
+    let is_set = |variable: &str| {
+        env.iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(variable))
+    };
     let trackable = toolchains.iter().all(|tc| {
         tc.slug != "rust"
             && tc
@@ -236,13 +347,17 @@ fn inputs(root: &Path, toolchains: &[DetectedToolchain]) -> Option<FnvHasher> {
         || root.join(".pnp.cjs").exists()
         || root.join(".pnp.js").exists()
         // `mise.<env>.toml` files are not followed.
-        || std::env::var_os("MISE_ENV").is_some()
+        || is_set("mise_env")
+        || is_set("mise_env_file")
+        // Nor is a renamed Yarn settings file.
+        || is_set("yarn_rc_filename")
     {
         return None;
     }
 
     let root = crate::paths::canonicalize(root).ok()?;
     let mut hasher = FnvHasher::new();
+    let mut referenced = BTreeSet::new();
     for tc in toolchains {
         let entry = format!("{} {} {:?}", tc.slug, tc.version, tc.install_command);
         add(&mut hasher, "toolchain", entry.as_bytes());
@@ -257,12 +372,22 @@ fn inputs(root: &Path, toolchains: &[DetectedToolchain]) -> Option<FnvHasher> {
         if member {
             return None;
         }
-        add_inherited(&mut hasher, dir)?;
+        add_inherited(&mut hasher, dir, &mut referenced)?;
     }
     if let Some(home) = std::env::home_dir() {
-        add_inherited(&mut hasher, &home)?;
+        add_inherited(&mut hasher, &home, &mut referenced)?;
     }
-    add_env(&mut hasher);
+    add_selected_files(&mut hasher, &root, &env, &mut referenced);
+    add_env(&mut hasher, &env, &referenced);
+    Some(hasher)
+}
+
+/// `settings` plus the lockfiles: everything an install reads.
+fn inputs(root: &Path, toolchains: &[DetectedToolchain]) -> Option<FnvHasher> {
+    let mut hasher = settings(root, toolchains)?;
+    for name in LOCKFILES {
+        add_file(&mut hasher, &root.join(name));
+    }
     Some(hasher)
 }
 
@@ -329,21 +454,21 @@ pub fn install_is_current(root: &Path, toolchains: &[DetectedToolchain]) -> bool
             .is_ok_and(|saved| fingerprint(root, toolchains).as_deref() == Some(saved.as_str()))
 }
 
-/// The manifest as it was when an install started.
-pub struct InstallRequest(Option<Vec<u8>>);
+/// The settings as they were when an install started.
+pub struct InstallRequest(Option<String>);
 
 /// Call before installing, so a half-finished install is not taken as current.
 #[must_use]
-pub fn begin_install(root: &Path) -> InstallRequest {
+pub fn begin_install(root: &Path, toolchains: &[DetectedToolchain]) -> InstallRequest {
     let _ = fs::remove_file(stamp_path(root));
-    InstallRequest(fs::read(root.join("package.json")).ok())
+    InstallRequest(settings(root, toolchains).map(|h| h.finish_hex()))
 }
 
-/// Call after an install that succeeded. Nothing is recorded if the manifest
-/// was edited meanwhile. Best effort: without a stamp the next command installs
+/// Call after an install that succeeded. Nothing is recorded if a setting
+/// changed meanwhile. Best effort: without a stamp the next command installs
 /// again.
 pub fn record_install(root: &Path, toolchains: &[DetectedToolchain], request: InstallRequest) {
-    if fs::read(root.join("package.json")).ok() != request.0 {
+    if settings(root, toolchains).map(|h| h.finish_hex()) != request.0 {
         return;
     }
     if let Some(hash) = fingerprint(root, toolchains) {
@@ -355,10 +480,24 @@ pub fn record_install(root: &Path, toolchains: &[DetectedToolchain], request: In
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        pub(super) static ENV: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn set_env(vars: &[(&str, &str)]) {
+        ENV.set(
+            vars.iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        );
+    }
 
     const MANIFEST: &str = r#"{"dependencies":{"a":"1.0.0"},"devDependencies":{"@s/b":"1.0.0"}}"#;
 
     fn project(manifest: &str) -> tempfile::TempDir {
+        set_env(&[]);
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("package.json"), manifest).unwrap();
         for name in ["a", "@s/b"] {
@@ -394,7 +533,7 @@ mod tests {
     }
 
     fn record(dir: &tempfile::TempDir) {
-        record_install(dir.path(), &node(), begin_install(dir.path()));
+        record_install(dir.path(), &node(), begin_install(dir.path(), &node()));
     }
 
     fn recorded(manifest: &str) -> tempfile::TempDir {
@@ -550,6 +689,7 @@ mod tests {
 
     #[test]
     fn a_setting_inherited_from_a_parent_reinstalls() {
+        set_env(&[]);
         let parent = tempfile::tempdir().unwrap();
         let app = parent.path().join("app");
         fs::create_dir_all(app.join("node_modules")).unwrap();
@@ -559,7 +699,7 @@ mod tests {
             "--install.ignore-optional true",
         )
         .unwrap();
-        record_install(&app, &node(), begin_install(&app));
+        record_install(&app, &node(), begin_install(&app, &node()));
         assert!(install_is_current(&app, &node()));
         fs::remove_file(parent.path().join(".yarnrc")).unwrap();
         assert!(!install_is_current(&app, &node()));
@@ -568,10 +708,93 @@ mod tests {
     #[test]
     fn a_manifest_edited_during_the_install_is_not_recorded() {
         let dir = project(MANIFEST);
-        let request = begin_install(dir.path());
+        let request = begin_install(dir.path(), &node());
         fs::write(dir.path().join("package.json"), "{}").unwrap();
         record_install(dir.path(), &node(), request);
         assert!(!install_is_current(dir.path(), &node()));
+    }
+
+    #[test]
+    fn a_setting_edited_during_the_install_is_not_recorded() {
+        for name in [".npmrc", "mise.toml", ".nvmrc"] {
+            let dir = project(MANIFEST);
+            let request = begin_install(dir.path(), &node());
+            fs::write(dir.path().join(name), "# changed").unwrap();
+            record_install(dir.path(), &node(), request);
+            assert!(!stamp_path(dir.path()).exists(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_lockfile_written_by_the_install_is_recorded() {
+        let dir = project(MANIFEST);
+        let request = begin_install(dir.path(), &node());
+        fs::write(dir.path().join("package-lock.json"), "{}").unwrap();
+        record_install(dir.path(), &node(), request);
+        assert!(install_is_current(dir.path(), &node()));
+    }
+
+    #[test]
+    fn a_variable_a_settings_file_expands_reinstalls() {
+        for reference in [
+            "$INSTALL_OMIT",
+            "${INSTALL_OMIT}",
+            "${INSTALL_OMIT?}",
+            "${INSTALL_OMIT:-dev}",
+        ] {
+            let dir = project(MANIFEST);
+            fs::write(dir.path().join(".npmrc"), format!("omit={reference}\n")).unwrap();
+            set_env(&[("INSTALL_OMIT", "optional")]);
+            record(&dir);
+            set_env(&[("INSTALL_OMIT", "optional"), ("UNRELATED", "1")]);
+            assert!(install_is_current(dir.path(), &node()), "{reference}");
+            for changed in [&[("INSTALL_OMIT", "peer")][..], &[]] {
+                set_env(changed);
+                assert!(!install_is_current(dir.path(), &node()), "{reference}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_settings_file_named_by_a_variable_reinstalls() {
+        let elsewhere = tempfile::tempdir().unwrap();
+        let base = elsewhere.path().to_str().unwrap();
+        for (variable, under) in SELECTED_FILES {
+            let dir = project(MANIFEST);
+            let file = elsewhere.path().join(under);
+            let file = if under.is_empty() {
+                elsewhere.path().join("npmrc")
+            } else {
+                file
+            };
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, "a=1").unwrap();
+            let value = if under.is_empty() {
+                file.to_str().unwrap()
+            } else {
+                base
+            };
+            set_env(&[(variable, value)]);
+            record(&dir);
+            assert!(
+                install_is_current(dir.path(), &node()),
+                "{variable} {under}"
+            );
+            fs::write(&file, "a=2").unwrap();
+            assert!(
+                !install_is_current(dir.path(), &node()),
+                "{variable} {under}"
+            );
+        }
+    }
+
+    #[test]
+    fn variables_that_redirect_settings_are_never_current() {
+        for variable in ["MISE_ENV", "MISE_ENV_FILE", "YARN_RC_FILENAME"] {
+            let dir = project(MANIFEST);
+            set_env(&[(variable, "x")]);
+            assert!(!install_is_trackable(dir.path(), &node()), "{variable}");
+        }
     }
 
     #[test]
@@ -598,6 +821,29 @@ mod tests {
             assert!(!install_is_trackable(dir.path(), &node()), "{file}");
             assert!(!install_is_current(dir.path(), &node()), "{file}");
         }
+    }
+
+    #[test]
+    fn a_config_that_loads_variables_from_elsewhere_is_never_current() {
+        let dir = project(MANIFEST);
+        let trackable = |config: &str| {
+            fs::write(dir.path().join("mise.toml"), config).unwrap();
+            install_is_trackable(dir.path(), &node())
+        };
+        for config in [
+            "[env]\n_.file = \".env\"",
+            "[env]\n_.source = \"env.sh\"",
+            "[[env]]\n_.file = \".env\"",
+            "[env]\nmise.file = \".env\"",
+            "env_file = \".env\"",
+            "[settings]\nenv_file = \".env\"",
+            "[env]\nNODE_ENV = \"{{env.BUILD}}\"",
+        ] {
+            assert!(!trackable(config), "{config}");
+        }
+        assert!(trackable(
+            "[env]\nA = \"1\"\nDIR = \"{{config_root}}/x\"\n_.path = \"bin\""
+        ));
     }
 
     #[test]

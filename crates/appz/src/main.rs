@@ -1165,7 +1165,9 @@ fn do_detect_and_write(root: &Path) -> Vec<appz_core::DetectedToolchain> {
     toolchains
 }
 
-fn do_mise_install(root: &Path) -> bool {
+/// `always` is for `init` and `install`, which also repair shims; other commands
+/// skip `mise install` when it has nothing to do.
+fn do_mise_install(root: &Path, always: bool) -> bool {
     if let Err(e) = appz_core::ensure_mise(root) {
         warning(&e);
         return false;
@@ -1175,7 +1177,8 @@ fn do_mise_install(root: &Path) -> bool {
     }
 
     with_spinner("Installing mise tools…", "mise tools ready", || {
-        run_cmd("mise", &["install"], root)
+        (!always && appz_core::mise_install_is_noop(|args| appz_core::ask_mise(root, args)))
+            || run_cmd("mise", &["install"], root)
     })
 }
 
@@ -1211,7 +1214,7 @@ fn install_unless_current(
         return;
     }
     let request = appz_core::begin_install(root, toolchains);
-    let mise_ready = do_mise_install(root);
+    let mise_ready = do_mise_install(root, false);
     if install(mise_ready) && mise_ready {
         appz_core::record_install(root, toolchains, request);
     }
@@ -1224,7 +1227,7 @@ fn install_now(
     skip_mise: bool,
     skip_pm: bool,
 ) {
-    let mise_ready = !skip_mise && do_mise_install(root);
+    let mise_ready = !skip_mise && do_mise_install(root, true);
     if !skip_pm {
         let request = appz_core::begin_install(root, toolchains);
         if do_pm_install(root, toolchains) && mise_ready {
@@ -1304,7 +1307,7 @@ fn run_init(args: InitArgs, json: bool) {
             do_make_claude(&canonical);
         }
         if !args.skip_mise {
-            do_mise_install(&canonical);
+            do_mise_install(&canonical, true);
         }
         if !args.skip_pm {
             do_pm_install(&canonical, &toolchains);
@@ -1321,7 +1324,7 @@ fn run_init(args: InitArgs, json: bool) {
         do_make_claude(&canonical);
     }
     if !args.skip_mise {
-        do_mise_install(&canonical);
+        do_mise_install(&canonical, true);
     }
     if !args.skip_pm {
         do_pm_install(&canonical, &toolchains);
@@ -1667,7 +1670,7 @@ macro_rules! lifecycle_fn {
             if json {
                 let toolchains = do_detect_and_write(&canonical);
                 if !args.skip_install {
-                    do_mise_install(&canonical);
+                    do_mise_install(&canonical, true);
                     do_pm_install(&canonical, &toolchains);
                 }
                 json_out(&toolchains, "ok");

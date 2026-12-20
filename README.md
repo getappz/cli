@@ -54,7 +54,7 @@ appz skills add  # install the appz agent skill into detected AI agents (--globa
 appz webhooks  # ls/add/inspect/rm/deliveries/test appz.dev webhooks; verify checks a signature locally
 ```
 
-`build`, `dev` and `preview` skip the install step in a plain JavaScript project when its manifest, lockfile, mise config and `node_modules` are unchanged since the last install (checked again at least daily); so do `test`, `lint` and `format` with `-c`. Without `-c` they already skip it while manifests and lockfiles are unchanged. `appz install` always installs.
+`build`, `dev` and `preview` skip the install step in a plain JavaScript project when its manifest, lockfile, mise config and `node_modules` are unchanged since the last install (checked again at least daily); so do `test`, `lint` and `format` with `-c`. Without `-c` they already skip it while manifests and lockfiles are unchanged. `appz install` always installs. When the install step does run, and in `deploy`, `mise install` is skipped if mise reports no tool missing and no config has an install hook.
 
 In a terminal, `appz ls`, `projects ls`, `domains ls`, `alias ls` and `usage` show the
 last saved answer at once, marked with its age, while the live one loads and replaces it.

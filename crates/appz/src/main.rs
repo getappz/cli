@@ -1179,7 +1179,9 @@ fn do_mise_install(root: &Path) -> bool {
     })
 }
 
-fn do_pm_install(root: &Path, toolchains: &[appz_core::DetectedToolchain]) {
+/// Returns whether it ran a JavaScript package manager. It runs none when a
+/// framework has replaced the `node` toolchain.
+fn do_pm_install(root: &Path, toolchains: &[appz_core::DetectedToolchain]) -> bool {
     let has_node = toolchains.iter().any(|t| t.slug == "node");
     let has_rust = toolchains.iter().any(|t| t.slug == "rust");
 
@@ -1193,15 +1195,16 @@ fn do_pm_install(root: &Path, toolchains: &[appz_core::DetectedToolchain]) {
     if has_rust {
         run_cmd("cargo", &["build"], root);
     }
+    has_node
 }
 
 /// Run `install` unless the last successful one is still current. It is told
 /// whether mise is ready. A failed step exits the process, so reaching the end
-/// means the install worked.
+/// means the install worked. It returns whether packages were installed.
 fn install_unless_current(
     root: &Path,
     toolchains: &[appz_core::DetectedToolchain],
-    install: impl FnOnce(bool),
+    install: impl FnOnce(bool) -> bool,
 ) {
     if appz_core::install_is_current(root, toolchains) {
         success("Dependencies unchanged; skipped install (`appz install` reinstalls)");
@@ -1209,8 +1212,7 @@ fn install_unless_current(
     }
     let request = appz_core::begin_install(root);
     let mise_ready = do_mise_install(root);
-    install(mise_ready);
-    if mise_ready {
+    if install(mise_ready) && mise_ready {
         appz_core::record_install(root, toolchains, request);
     }
 }
@@ -1225,8 +1227,7 @@ fn install_now(
     let mise_ready = !skip_mise && do_mise_install(root);
     if !skip_pm {
         let request = appz_core::begin_install(root);
-        do_pm_install(root, toolchains);
-        if mise_ready {
+        if do_pm_install(root, toolchains) && mise_ready {
             appz_core::record_install(root, toolchains, request);
         }
     }
@@ -1244,12 +1245,12 @@ fn install_dependencies(
     root: &Path,
     toolchains: &[appz_core::DetectedToolchain],
     mise_ready: bool,
-) {
+) -> bool {
     let has_task = toolchains.iter().any(|t| t.install_command.is_some());
     if !has_task {
-        do_pm_install(root, toolchains);
+        do_pm_install(root, toolchains)
     } else if mise_ready {
-        run_cmd("mise", cached_install_args(root, toolchains), root);
+        run_cmd("mise", cached_install_args(root, toolchains), root)
     } else {
         let mut seen = std::collections::HashSet::new();
         for cmd in toolchains
@@ -1260,6 +1261,7 @@ fn install_dependencies(
                 run_cmd(cmd, &[], root);
             }
         }
+        true
     }
 }
 
@@ -4356,6 +4358,13 @@ mod tests {
         assert_eq!(args.dir, dir);
         assert_eq!(args.target.as_deref(), Some("appzdev"));
         assert!(matches!(args.command, ProjectsCmd::Restore { name } if name == "demo"));
+    }
+
+    #[test]
+    fn nothing_counts_as_installed_without_a_package_manager() {
+        let dir = tempfile::tempdir().unwrap();
+        // What an Express project detects: no `node` toolchain to install with.
+        assert!(!do_pm_install(dir.path(), &[]));
     }
 
     #[test]

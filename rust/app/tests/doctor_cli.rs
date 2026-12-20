@@ -100,6 +100,28 @@ INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,role,strea
     assert_eq!(db.query_row("SELECT group_concat(sequence) FROM (SELECT sequence FROM orchestration_events ORDER BY sequence)",[],|r|r.get::<_,String>(0)).unwrap(),"1,2,4,5");
     assert_eq!(db.query_row("SELECT count(*) FROM orchestration_v2_message_search WHERE orchestration_v2_message_search MATCH 'sentinel'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
 }
+// The Rust server leaves Node's projection watermark behind. It pages too: 50 rows at a time.
+#[test]
+fn compaction_reaches_past_a_stale_watermark_and_keeps_anchors_across_pages() {
+    let f = Fixture::new();
+    f.init();
+    let db = Connection::open(&f.path).unwrap();
+    for n in 1..=130_i64 {
+        let payload = if n == 130 {
+            r#"{"promptSequence":2}"#
+        } else {
+            "{}"
+        };
+        db.execute("INSERT INTO orchestration_events(sequence,event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json,application_event_version) VALUES(?1,?1,'thread','T',?1,'turn-item.updated','2000-01-01','server',?2,'{}',2)",rusqlite::params![n,payload]).unwrap();
+    }
+    db.execute_batch("INSERT OR REPLACE INTO orchestration_v2_projection_metadata(projection_name,schema_version,last_sequence,updated_at) VALUES('thread-projections',2,3,'2000-01-01'),('event-log-prune-mark',2,130,'2000-01-01');").unwrap();
+    drop(db);
+    let text = ok(f.run(&["--fix"]));
+    assert!(text.contains("128 superseded events removed."), "{text}");
+    let db = Connection::open(&f.path).unwrap();
+    assert_eq!(db.query_row("SELECT group_concat(sequence) FROM (SELECT sequence FROM orchestration_events ORDER BY sequence)",[],|r|r.get::<_,String>(0)).unwrap(),"2,130");
+    assert_eq!(db.query_row("SELECT last_sequence FROM orchestration_v2_projection_metadata WHERE projection_name='event-log-pruned-through'",[],|r|r.get::<_,i64>(0)).unwrap(),130);
+}
 #[test]
 fn compaction_keeps_migration_events_of_pending_legacy_transcripts() {
     let f = Fixture::new();

@@ -56,13 +56,10 @@ pub(super) async fn upgrade(
     let mut values =
         url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
             .filter(|(k, _)| k == "wsTicket");
-    let Some((_, ticket)) = values.next() else {
-        return deny;
-    };
+    let ticket = values.next().map(|(_, ticket)| ticket.into_owned());
     if values.next().is_some() {
         return deny;
     }
-    let ticket = ticket.into_owned();
     let mut query_proofs = url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
         .filter_map(|(key, value)| (key == "dpop").then_some(value.into_owned()));
     let query_proof = query_proofs.next();
@@ -80,7 +77,26 @@ pub(super) async fn upgrade(
         same_origin(headers, &authority.origin) || super::tailnet_origin(headers).await;
     let url = auth::connect_exchange::proof_url(&request);
     let a = authority.clone();
-    let sid = match tokio::task::spawn_blocking(move || a.rpc_session(&ticket, proof.as_deref(), url.as_ref(), local)).await {
+    let session = match ticket {
+        Some(ticket) => tokio::task::spawn_blocking(move || {
+            a.rpc_session(&ticket, proof.as_deref(), url.as_ref(), local)
+        }),
+        // The web app on this origin sends its cookie and no ticket. Browsers attach cookies
+        // to a socket any page opens, so another origin may not use one.
+        None => {
+            let Some(token) = cookie(headers, &authority.cookie)
+                .filter(|_| local && proof.is_none())
+                .map(str::to_owned)
+            else {
+                return deny;
+            };
+            tokio::task::spawn_blocking(move || {
+                let session = a.session(&token).map_err(|_| "invalid_credential")?;
+                session["sessionId"].as_str().map(str::to_owned).ok_or("invalid_credential")
+            })
+        }
+    };
+    let sid = match session.await {
         Ok(Ok(sid)) => sid,
         Ok(Err(reason)) => return auth_rejection(&request, Some(reason)),
         Err(_) => return deny,
@@ -557,12 +573,18 @@ async fn process(
     let mut streams = subscriptions::Subscriptions::new(lifecycle, http_sources);
     let (find_frames, mut find_results) = tokio::sync::mpsc::unbounded_channel();
     let mut commits = crate::provider_jobs::projection_commits();
+    let mut saves: Option<tokio::sync::watch::Receiver<std::time::Instant>> = None;
     // Frames of running git actions; the flag marks an action's last one.
     let (action_frames, mut action_results) = tokio::sync::mpsc::unbounded_channel();
     let mut actions = std::collections::BTreeSet::<RpcId>::new();
     let mut timer = tokio::time::interval(Duration::from_millis(500));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        if !streams.has_shell() {
+            saves = None;
+        } else if saves.is_none() {
+            saves = Some(authority.database_commits());
+        }
         if streams.needs_refresh() {
             if !streams
                 .update(&authority, &config, &sid, &mut socket, true)
@@ -580,6 +602,11 @@ async fn process(
                     continue;
                 }
             },
+            Ok(())=async{saves.as_mut().unwrap().changed().await}, if saves.is_some()=> {
+                let seen = *saves.as_mut().unwrap().borrow_and_update();
+                streams.mark_shell_dirty(seen);
+                continue;
+            }
             commit=commits.recv(), if streams.has_threads()=> {
                 match commit {
                     Ok(thread) => streams.mark_dirty(Some(&thread)),

@@ -521,6 +521,18 @@ fn client_ip(request: &Request) -> Option<String> {
     Some(forwarded.unwrap_or(peer))
 }
 
+/// The value of the cookie `name`, if the request carries it.
+fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get(header::COOKIE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .filter_map(|c| c.trim().split_once('='))
+        .find(|(k, _)| *k == name)
+        .map(|(_, v)| v)
+}
+
 /// The requests that get a `GET`/`POST` span, as Node's native HTTP layer traces them.
 fn traced_http(method: &Method, path: &str) -> bool {
     (method == Method::GET && path == "/ws")
@@ -838,15 +850,7 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
             .is_some_and(|v| v.starts_with("Bearer "));
         if (local || dpop_token.is_some() || other_origin_bearer) && (path.starts_with("/api/auth/") || shell_snapshot || thread_snapshot.is_some() || delivered_files || reachability) {
             let authorization = headers.get(header::AUTHORIZATION);
-            let token = headers
-                .get(header::COOKIE)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| {
-                    v.split(';')
-                        .filter_map(|c| c.trim().split_once('='))
-                        .find(|(k, _)| *k == authority.cookie)
-                })
-                .map(|(_, v)| v.to_owned());
+            let token = cookie(headers, &authority.cookie).map(str::to_owned);
             if authorization.is_none()
                 && request.method() == Method::POST
                 && path == "/api/auth/browser-session"

@@ -1,9 +1,15 @@
 use super::{Arc, Connection, Duration, Path, Value, json};
 use rusqlite::OpenFlags;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
 
+mod changes;
+mod commits;
 mod family;
 pub(crate) mod latest;
 mod trim;
+pub(super) use changes::changes;
+pub(crate) use commits::{Commits, commits};
 pub(crate) use family::pending_work;
 pub(crate) use trim::Trims;
 
@@ -22,7 +28,12 @@ pub(super) fn open(dir: &Path) -> Result<Connection> {
     Ok(db)
 }
 
-fn with_cached_reader<T>(dir: &Path, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+/// Runs `f` on a reader this thread keeps open, so repeat reads find their pages and statements
+/// cached. `f` must not call back into a caller of this.
+pub(super) fn with_cached_reader<T>(
+    dir: &Path,
+    f: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
     use std::cell::RefCell;
     use std::path::PathBuf;
     thread_local! {
@@ -233,13 +244,32 @@ pub(super) fn older_settled(dir: &Path, input: &Value) -> Result<Value> {
 pub(super) struct Feed {
     db: Option<Connection>,
     snapshot: Option<(i64, Arc<Value>)>,
+    /// When the read that last confirmed `snapshot` began.
+    read_at: Option<Instant>,
     /// Each trim of the current snapshot, so an unchanged one is not sent again.
     trimmed: Vec<(Trims, Arc<Value>, Arc<Value>)>,
 }
 
+/// One read of the shell: every active row, and what a subscriber's trims leave of them.
+#[derive(Clone)]
+pub(super) struct View {
+    pub(super) full: Arc<Value>,
+    pub(super) sent: Arc<Value>,
+}
+
 impl Feed {
-    pub(super) fn read_trimmed(&mut self, dir: &Path, trims: Trims) -> Result<Arc<Value>> {
-        let full = self.read(dir)?;
+    /// `signal` is when the commit that prompted this was seen. Sockets woken by one signal
+    /// share a read: one begun after it holds everything the signal announced.
+    pub(super) fn view(&mut self, dir: &Path, trims: Trims, signal: Option<Instant>) -> Result<View> {
+        let full = match &self.snapshot {
+            Some((_, snapshot)) if signal.is_some() && self.read_at >= signal => snapshot.clone(),
+            _ => self.read(dir)?,
+        };
+        let sent = self.trim(full.clone(), trims)?;
+        Ok(View { full, sent })
+    }
+
+    fn trim(&mut self, full: Arc<Value>, trims: Trims) -> Result<Arc<Value>> {
         if trims == Trims::default() {
             return Ok(full);
         }
@@ -248,12 +278,14 @@ impl Feed {
         {
             return Ok(trimmed.clone());
         }
+        let start = Instant::now();
         let trimmed = Arc::new(trim::apply(
             self.db.as_ref().ok_or("Shell database is closed")?,
             &full,
             trims,
             &now(),
         )?);
+        commits::REBUILD_MICROS.fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
         self.trimmed.retain(|entry| entry.0 != trims);
         self.trimmed.push((trims, full, trimmed.clone()));
         Ok(trimmed)
@@ -271,21 +303,25 @@ impl Feed {
         if self.db.is_none() {
             self.db = Some(open(dir)?);
         }
+        let start = Instant::now();
         let tx = self.db.as_ref().unwrap().unchecked_transaction()?;
         let version = tx.query_row("PRAGMA data_version", [], |row| row.get(0))?;
         if let Some((seen, snapshot)) = &self.snapshot
             && *seen == version
         {
             tx.commit()?;
+            self.read_at = Some(start);
             return Ok(snapshot.clone());
         }
         let next = read_snapshot(&tx, false, for_activity)?;
         tx.commit()?;
+        commits::REBUILD_MICROS.store(start.elapsed().as_micros() as u64, Ordering::Relaxed);
         let snapshot = match self.snapshot.take() {
             Some((_, previous)) if *previous == next => previous,
             _ => Arc::new(next),
         };
         self.snapshot = Some((version, snapshot.clone()));
+        self.read_at = Some(start);
         Ok(snapshot)
     }
 }
@@ -350,6 +386,18 @@ fn read_threads(
     } else {
         "1".to_owned()
     };
+    // Triggers keep these counts, so a long thread costs no more than a short one.
+    let all_items = if has_legacy {
+        format!(
+            "(SELECT count(*) FROM orchestration_v2_projection_turn_items i
+              WHERE i.thread_id=t.thread_id AND {item_pub_filter})"
+        )
+    } else {
+        "(SELECT coalesce(sum(counts.item_count),0)
+          FROM orchestration_v2_projection_turn_item_counts counts
+          WHERE counts.thread_id=t.thread_id)"
+            .to_owned()
+    };
     let mut query = db.prepare_cached(&format!(
         "SELECT t.*, latest.run_id AS latest_run, latest.status AS run_status,
                 latest.requested_at AS run_requested_at, latest.completed_at AS run_completed_at,
@@ -366,8 +414,7 @@ fn read_threads(
                 (SELECT max(m.updated_at) FROM orchestration_v2_projection_messages m
                  WHERE m.thread_id=t.thread_id AND m.role='user' AND {published_message}
                    AND COALESCE(json_extract(m.payload_json, '$.createdBy'), 'user')='user') AS latest_authored_at,
-                ((SELECT count(*) FROM orchestration_v2_projection_turn_items i
-                  WHERE i.thread_id=t.thread_id AND {item_pub_filter})
+                ({all_items}
                  - CASE WHEN EXISTS (
                      SELECT 1 FROM orchestration_v2_projection_runs hr
                      WHERE hr.thread_id=t.thread_id AND hr.status IN ('queued', 'cancelled', 'rolled_back')
@@ -375,10 +422,18 @@ fn read_threads(
                      SELECT 1 FROM orchestration_v2_projection_turn_items hi
                      WHERE hi.thread_id=t.thread_id AND hi.type='run_interrupt_result'
                    ) THEN (
+                     -- A rolled back run hides all its items; otherwise only these types can be
+                     -- hidden, so the rest of a long thread is never read.
+                     SELECT count(*) FROM orchestration_v2_projection_runs r
+                     CROSS JOIN orchestration_v2_projection_turn_items i ON i.run_id=r.run_id
+                     WHERE r.thread_id=t.thread_id AND r.status='rolled_back'
+                       AND i.thread_id=t.thread_id AND {item_pub_filter}
+                   ) + (
                      SELECT count(*) FROM orchestration_v2_projection_turn_items i
                      LEFT JOIN orchestration_v2_projection_runs r ON r.run_id=i.run_id
                      WHERE i.thread_id=t.thread_id AND {item_pub_filter}
-                       AND (r.status IS 'rolled_back' OR NOT ({visibility}))
+                       AND i.type IN ('user_message', 'run_interrupt_result')
+                       AND r.status IS NOT 'rolled_back' AND NOT ({visibility})
                    ) ELSE 0 END) AS item_count,
                 EXISTS(SELECT 1 FROM orchestration_v2_projection_plans p
                   WHERE p.thread_id=t.thread_id AND p.kind='proposed_plan' AND p.status='active') AS proposed_plan,
@@ -393,7 +448,9 @@ fn read_threads(
                     'createdAt', coalesce(json_extract(card.payload_json, '$.startedAt'), card.updated_at),
                     'blocking', json('true'), 'userOnly', json('true'))
                  FROM orchestration_v2_projection_turn_items card
-                 WHERE card.thread_id=t.thread_id AND card.node_id IS NOT NULL AND card.status='waiting'
+                   INDEXED BY orchestration_v2_projection_turn_items_thread_type_idx
+                 WHERE card.thread_id=t.thread_id AND card.type IN ('secret_request', 'link_request')
+                   AND card.node_id IS NOT NULL AND card.status='waiting'
                    AND ((card.type='secret_request' AND EXISTS (
                      SELECT 1 FROM orchestration_v2_projection_runs r
                      WHERE r.run_id=card.run_id AND r.status IN ('preparing','starting','running','waiting')
@@ -726,6 +783,149 @@ mod tests {
         assert_eq!(plain["threads"][0]["latestRunStopRequested"], true);
     }
 
+    /// The item count spelled out: every item, less those the history would not show.
+    fn assert_item_counts(db: &Connection, threads: &[Value]) {
+        let sql = format!(
+            "SELECT count(*) FROM orchestration_v2_projection_turn_items i
+             LEFT JOIN orchestration_v2_projection_runs r ON r.run_id=i.run_id
+             WHERE i.thread_id=?1 AND ?2 IS NULL
+               AND NOT (r.status IS 'rolled_back' OR NOT ({}))",
+            crate::thread_history::LOCAL_VISIBILITY
+        );
+        let mut query = db.prepare(&sql).unwrap();
+        for thread in threads {
+            let id = thread["id"].as_str().unwrap();
+            let count: i64 = query.query_row(rusqlite::params![id, None::<String>], |row| row.get(0)).unwrap();
+            assert_eq!(thread["itemCount"], count, "{id}");
+        }
+    }
+
+    #[test]
+    fn item_counts_leave_out_what_the_history_hides() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("statev2.sqlite");
+        drop(Connection::open(&path).unwrap());
+        for id in 1..=400 {
+            crate::migrations::apply(&path, std::ffi::OsStr::new(&id.to_string()));
+        }
+        let db = Connection::open(&path).unwrap();
+        let at = "2026-12-10T00:00:00.000Z";
+        db.execute("INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at)
+            VALUES ('p','P','/tmp','[]',?1,?1)", [at]).unwrap();
+        let mut counts = Vec::new();
+        for (index, status) in ["completed", "queued", "cancelled", "rolled_back", "interrupted"].iter().enumerate() {
+            for started in [false, true] {
+                let thread = format!("t{index}{started}");
+                let run = format!("run-{thread}");
+                db.execute("INSERT INTO orchestration_v2_projection_threads
+                    (thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+                    VALUES (?1,'p','T','codex','full-access','default',?2,?2,'{}')", [thread.as_str(), at]).unwrap();
+                let payload = if started {
+                    json!({"userMessageId":"m","startedAt":at})
+                } else {
+                    json!({"userMessageId":"m"})
+                };
+                db.execute("INSERT INTO orchestration_v2_projection_runs
+                    (run_id,thread_id,ordinal,provider,status,requested_at,payload_json)
+                    VALUES (?1,?2,1,'codex',?3,?4,?5)",
+                    rusqlite::params![run, thread, status, at, payload.to_string()]).unwrap();
+                db.execute("INSERT INTO orchestration_v2_projection_run_attempts
+                    (attempt_id,run_id,attempt_ordinal,provider,root_node_id,status,payload_json,thread_id,provider_thread_id)
+                    VALUES (?1,?2,1,'codex',?3,'superseded','{}',?4,'pt')",
+                    [format!("a-{thread}"), run.clone(), format!("node:{run}"), thread.clone()]).unwrap();
+                let items = [
+                    ("user_message", Some(&run), json!({"inputIntent":"queued_turn"})),
+                    ("user_message", Some(&run), json!({"inputIntent":"steer"})),
+                    ("user_message", None, json!({"inputIntent":"queued_turn"})),
+                    ("run_interrupt_result", Some(&run), json!({})),
+                    ("command_execution", Some(&run), json!({})),
+                    ("command_execution", None, json!({})),
+                ];
+                for (ordinal, (kind, owner, payload)) in items.iter().enumerate() {
+                    db.execute("INSERT INTO orchestration_v2_projection_turn_items
+                        (turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json)
+                        VALUES (?1,?2,?3,?4,?5,?6,'completed',?7,?8)",
+                        rusqlite::params![format!("{thread}-{ordinal}"), thread, owner, format!("node:{run}"),
+                            ordinal as i64, kind, at, payload.to_string()]).unwrap();
+                }
+            }
+        }
+        let shell = snapshot(dir.path(), false).unwrap();
+        let threads = shell["threads"].as_array().unwrap();
+        assert_item_counts(&db, threads);
+        for thread in threads {
+            counts.push(thread["itemCount"].as_i64().unwrap());
+        }
+        counts.sort_unstable();
+        assert_eq!(counts.len(), 10);
+        // Rolled back runs keep only their two unowned items; a plain run hides one interrupt.
+        assert_eq!((counts[0], counts[9]), (2, 5), "{counts:?}");
+    }
+
+    /// Times the read paths against a database copy: T3_BENCH_DIR names its folder.
+    #[test]
+    #[ignore = "benchmark; needs T3_BENCH_DIR"]
+    fn bench_read_paths() {
+        let dir = std::path::PathBuf::from(std::env::var_os("T3_BENCH_DIR").expect("T3_BENCH_DIR"));
+        let time = |name: &str, rounds: usize, run: &mut dyn FnMut()| {
+            run();
+            let mut samples: Vec<_> = (0..rounds)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    run();
+                    start.elapsed()
+                })
+                .collect();
+            samples.sort();
+            println!("{name}: median {:?} max {:?}", samples[rounds / 2], samples[rounds - 1]);
+        };
+        let trims = Trims { idle_subagents: true, older_settled: true };
+        let mut feed = Feed::default();
+        let start = std::time::Instant::now();
+        let full = feed.read(&dir).unwrap();
+        println!("shell first read: {:?}, {} threads, {} bytes", start.elapsed(),
+            full["threads"].as_array().unwrap().len(), full.to_string().len());
+        time("shell refresh after a commit", 15, &mut || {
+            feed.snapshot.as_mut().unwrap().0 = -1;
+            feed.read(&dir).unwrap();
+        });
+        time("shell refresh after a commit, trimmed", 15, &mut || {
+            feed.snapshot.as_mut().unwrap().0 = -1;
+            feed.trimmed.clear();
+            feed.view(&dir, trims, None).unwrap();
+        });
+        time("shell refresh, no commit", 200, &mut || {
+            feed.read(&dir).unwrap();
+        });
+        time("shell frame encode", 15, &mut || {
+            std::hint::black_box(json!({"kind":"snapshot","snapshot":full.as_ref()}).to_string());
+        });
+        let db = open(&dir).unwrap();
+        assert_item_counts(&db, full["threads"].as_array().unwrap());
+        println!("item counts match the spelled-out query");
+        let mut next = full.as_ref().clone();
+        next["snapshotSequence"] = json!(full["snapshotSequence"].as_i64().unwrap() + 1);
+        next["threads"][0]["title"] = "Renamed".into();
+        time("shell changes frame", 50, &mut || {
+            std::hint::black_box(json!(changes(&full, &next, &full, &next).unwrap()).to_string());
+        });
+        println!("shell changes frame: {} bytes",
+            json!(changes(&full, &next, &full, &next).unwrap()).to_string().len());
+        let ids: Vec<String> = db
+            .prepare("SELECT thread_id FROM orchestration_v2_projection_turn_items
+                      GROUP BY thread_id ORDER BY count(*) DESC LIMIT 3")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for (index, id) in ids.iter().enumerate() {
+            time(&format!("open thread #{index}, bounded"), 7, &mut || {
+                crate::serve::thread_detail::snapshot(&dir, id, true).unwrap();
+            });
+        }
+        time("open database", 50, &mut || drop(open(&dir).unwrap()));
+    }
     #[test]
     fn merges_provider_turn_item_and_pull_request_background_work() {
         let tasks = json!({

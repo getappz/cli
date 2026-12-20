@@ -414,6 +414,35 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
         format!("ws://127.0.0.1:{port}/ws?orchestrationProtocol=2&wsTicket={ticket}")
     };
     assert!(connect(url(&ticket("media"))).is_err());
+    // The web app on the server's own origin sends its cookie and no ticket, as Node accepts.
+    let cookie_upgrade = |query: &str, cookie: &str, origin: &str, proof: Option<&str>| -> u16 {
+        use tungstenite::client::IntoClientRequest;
+        let mut request = format!("ws://127.0.0.1:{port}/ws?orchestrationProtocol=2{query}")
+            .into_client_request()
+            .unwrap();
+        request.headers_mut().insert("Cookie", cookie.parse().unwrap());
+        request.headers_mut().insert("Origin", origin.parse().unwrap());
+        if let Some(proof) = proof {
+            request.headers_mut().insert("dpop", proof.parse().unwrap());
+        }
+        match connect(request) {
+            Ok(_) => 101,
+            Err(tungstenite::Error::Http(response)) => response.status().as_u16(),
+            Err(error) => panic!("{error}"),
+        }
+    };
+    let own = format!("http://127.0.0.1:{port}");
+    assert_eq!(cookie_upgrade("", cookie, &own, None), 101);
+    // Browsers attach cookies to a socket any page opens, so only this origin may use one.
+    // A refused ticket or a DPoP proof does not fall back to the cookie either.
+    let refused = [
+        cookie_upgrade("", cookie, "http://elsewhere.invalid", None),
+        cookie_upgrade("", cookie, "http://127.0.0.1:1", None),
+        cookie_upgrade("", &format!("{cookie}x"), &own, None),
+        cookie_upgrade("&wsTicket=refused", cookie, &own, None),
+        cookie_upgrade("", cookie, &own, Some("proof")),
+    ];
+    assert_eq!(refused, [401; 5]);
     let token = ticket("rpc");
     assert!(connect(url(&format!("{token}x"))).is_err());
     let (mut ws, _) = connect(url(&token)).unwrap();
@@ -696,10 +725,13 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
         INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json,application_event_version) VALUES ('shell-test-2','thread','shell-thread',1,'thread.updated','2026-12-05T01:02:04.000Z','user','{}','{}',2); COMMIT;").unwrap();
     ws.send(Message::Text(r#"{"_tag":"Ack","requestId":"101"}"#.into())).unwrap();
     let updated: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
-    assert_eq!(updated["values"][0]["snapshot"]["threads"][0]["title"], "Renamed");
-    assert_eq!(updated["values"][0]["snapshot"]["threads"][0]["activeRunId"], "shell-run");
-    assert_eq!(updated["values"][0]["snapshot"]["threads"][0]["status"], "running");
-    assert!(updated["values"][0]["snapshot"]["snapshotSequence"].as_u64() > shell["snapshotSequence"].as_u64());
+    let (_, _, reloaded) = auth_request(port, "/api/orchestration/shell", "GET", &header, "");
+    assert_eq!(reloaded["threads"][0]["title"], "Renamed");
+    assert_eq!(reloaded["threads"][0]["activeRunId"], "shell-run");
+    assert_eq!(reloaded["threads"][0]["status"], "running");
+    assert!(reloaded["snapshotSequence"].as_u64() > shell["snapshotSequence"].as_u64());
+    assert_eq!(updated["values"], serde_json::json!([{"kind":"thread.updated","location":"active",
+        "thread":reloaded["threads"][0],"sequence":reloaded["snapshotSequence"]}]));
 
     // Automations a Node server saved are listed as Node lists them.
     shell_db.execute_batch("INSERT INTO scheduled_tasks (task_id,title,prompt,enabled,schedule_json,project_id,thread_id,

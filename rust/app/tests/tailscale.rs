@@ -599,6 +599,36 @@ fn a_browser_on_the_tailnet_name_can_pair_and_its_address_is_recorded() {
         "https://box.tail0000.ts.net:8443",
     );
     assert_eq!(status, 200, "{head} {state}");
+    // The web app then opens its socket with that cookie and no ticket.
+    let cookie = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("set-cookie")
+                .then(|| value.split(';').next().unwrap().trim().to_owned())
+        })
+        .unwrap();
+    let upgrade = |host: &str, origin: &str| {
+        use tungstenite::client::IntoClientRequest;
+        let mut request = format!("ws://127.0.0.1:{port}/ws?orchestrationProtocol=2")
+            .into_client_request()
+            .unwrap();
+        for (name, value) in [("Host", host), ("Origin", origin), ("Cookie", &cookie)] {
+            request.headers_mut().insert(name, value.parse().unwrap());
+        }
+        tungstenite::connect(request).is_ok()
+    };
+    assert!(upgrade(
+        "box.tail0000.ts.net:8443",
+        "https://box.tail0000.ts.net:8443"
+    ));
+    for (host, origin) in [
+        ("box.tail0000.ts.net", "https://other.tail0000.ts.net"),
+        ("other.tail0000.ts.net", "https://other.tail0000.ts.net"),
+        ("box.tail0000.ts.net", "http://box.tail0000.ts.net"),
+    ] {
+        assert!(!upgrade(host, origin), "{host} from {origin}");
+    }
     let listed = machine.run(
         &mut machine.command(),
         &["auth", "session", "list", "--json"],

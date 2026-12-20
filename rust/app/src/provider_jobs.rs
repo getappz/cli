@@ -1365,17 +1365,25 @@ fn quota_fallback(
     if overrides["providerInstances"][fallback_id]["enabled"] == false {
         return Err(format!("{error}. Configured fallback {fallback_id} is disabled for this project.").into());
     }
+    let fallback_is_auto = fallback["model"].as_str() == Some("auto");
     let fallback_provider = policy.driver(fallback_id)
         .ok()
         .filter(|(provider, executable, item)| {
             valid_launch_model(fallback)
-                && model_options(fallback).is_ok()
+                && (fallback_is_auto || model_options(fallback).is_ok())
                 && crate::serve::provider_configuration::check_executable(
                     dir, fallback_id, item, *provider, executable.clone(),
                 ).is_ok()
         })
         .map(|(provider, _, _)| provider)
         .ok_or_else(|| format!("{error}. Configured fallback {fallback_id} is unavailable."))?;
+    let mut fallback = fallback.clone();
+    if fallback_is_auto {
+        resolve_auto_selection(&mut fallback, fallback_provider, fallback_id, Some(prompt), design);
+    }
+    if model_options(&fallback).is_err() {
+        return Err(format!("{error}. Configured fallback {fallback_id} is unavailable.").into());
+    }
     if fallback_provider == Provider::Codex
         && let Some(blocked) = if fallback_id == instance { Some(window) } else { exhausted(fallback_id) }
     {
@@ -1385,7 +1393,7 @@ fn quota_fallback(
             format!("{error}. {}", describe(fallback_id, &blocked)).into()
         });
     }
-    Ok(Some((fallback.clone(), fallback_provider)))
+    Ok(Some((fallback, fallback_provider)))
 }
 
 fn image_sizes(attachments: &[Value]) -> impl Iterator<Item = u64> {

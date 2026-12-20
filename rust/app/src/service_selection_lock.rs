@@ -67,7 +67,11 @@ fn acquire_for(selection: &Path, wait: Duration) -> io::Result<Lease> {
                 lease.directory = lock;
                 return Ok(lease);
             }
-            Err(error) if contended(&error) => reap_stale_owner(&lock, boot)?,
+            // Windows also denies inspecting a lock its owner is still removing.
+            Err(error) if contended(&error) => match reap_stale_owner(&lock, boot) {
+                Err(error) if !contended(&error) => return Err(error),
+                _ => {}
+            },
             Err(error) => return Err(error),
         }
         if Instant::now() >= deadline {
@@ -391,6 +395,21 @@ mod tests {
         );
         drop(lease);
         assert!(!lock.exists());
+    }
+
+    #[test]
+    fn contenders_survive_a_release_that_races_their_inspection() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("service-state.json");
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..250 {
+                        drop(try_acquire(&state).unwrap());
+                    }
+                });
+            }
+        });
     }
 
     #[test]

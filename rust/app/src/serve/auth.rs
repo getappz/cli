@@ -399,6 +399,9 @@ pub(crate) struct Authority {
     pub(super) previews: Arc<super::preview_sessions::Sessions>,
     path: PathBuf,
     state_reads: Mutex<Option<Connection>>,
+    /// The sidebar every socket shares; it closes with the last one that reads it.
+    shell: Mutex<std::sync::Weak<Mutex<super::shell::Feed>>>,
+    commits: super::shell::Commits,
     key: [u8; 32],
     pub cookie: String,
     pub origin: String,
@@ -458,6 +461,8 @@ impl Authority {
             workflows: Default::default(),
             thread_find: Default::default(),
             state_reads: Mutex::default(),
+            shell: Mutex::default(),
+            commits: Default::default(),
             key: fs::read(key_path)?
                 .try_into()
                 .map_err(|_| "Invalid server signing key")?,
@@ -478,6 +483,17 @@ impl Authority {
             tool_exposure: Default::default(),
             previews: Arc::new(super::preview_sessions::Sessions::new(dir)),
         })
+    }
+    pub(super) fn shell_feed(&self) -> Arc<Mutex<super::shell::Feed>> {
+        let mut shared = self.shell.lock().unwrap_or_else(PoisonError::into_inner);
+        shared.upgrade().unwrap_or_else(|| {
+            let feed = Arc::default();
+            *shared = Arc::downgrade(&feed);
+            feed
+        })
+    }
+    pub(super) fn database_commits(&self) -> tokio::sync::watch::Receiver<std::time::Instant> {
+        super::shell::commits(&self.commits, self.dir())
     }
     fn sockets(&self) -> MutexGuard<'_, Vec<String>> {
         self.sockets.lock().unwrap_or_else(PoisonError::into_inner)

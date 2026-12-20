@@ -25,9 +25,6 @@ const PROJECT_FILES: &[&str] = &[
     "yarn.lock",
     "bun.lock",
     "bun.lockb",
-    "bunfig.toml",
-    ".yarnrc",
-    ".yarnrc.yml",
     ".pnpmfile.cjs",
     ".nvmrc",
     ".node-version",
@@ -36,21 +33,39 @@ const PROJECT_FILES: &[&str] = &[
 /// Settings that apply from the project directory or any directory above it.
 const INHERITED_FILES: &[&str] = &[
     ".npmrc",
+    ".yarnrc",
+    ".yarnrc.yml",
+    "bunfig.toml",
+    ".bunfig.toml",
+    ".config/pnpm/rc",
     ".tool-versions",
+];
+
+/// The mise configs a directory can hold. Any of them can redefine `install`.
+const MISE_CONFIGS: &[&str] = &[
     "mise.toml",
     ".mise.toml",
     "mise.local.toml",
     ".mise.local.toml",
+    ".config/mise.toml",
     ".config/mise/config.toml",
+    "mise/config.toml",
+    ".mise/config.toml",
 ];
 
-const ENV: &[&str] = &[
-    "NODE_ENV",
-    "npm_config_production",
-    "NPM_CONFIG_PRODUCTION",
-    "npm_config_omit",
-    "npm_config_registry",
+const MISE_CONFIG_DIRS: &[&str] = &[".config/mise/conf.d", "mise/conf.d", ".mise/conf.d"];
+
+/// Where mise looks for tasks written as files.
+const MISE_TASK_DIRS: &[&str] = &[
+    "mise-tasks",
+    ".mise-tasks",
+    "mise/tasks",
+    ".mise/tasks",
+    ".config/mise/tasks",
 ];
+
+/// Variables with these prefixes, in any case, configure a package manager.
+const ENV_PREFIXES: &[&str] = &["npm_config_", "yarn_", "pnpm_", "bun_", "corepack_"];
 
 const INSTALL_COMMANDS: &[&str] = &["npm install", "pnpm install", "yarn install", "bun install"];
 
@@ -113,14 +128,35 @@ fn is_self_contained(manifest: &serde_json::Value) -> bool {
     })
 }
 
+fn mise_configs(dir: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = MISE_CONFIGS
+        .iter()
+        .map(|n| dir.join(n))
+        .filter(|p| p.is_file())
+        .collect();
+    for conf in MISE_CONFIG_DIRS {
+        let Ok(entries) = fs::read_dir(dir.join(conf)) else {
+            continue;
+        };
+        let mut extra: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        extra.sort();
+        found.extend(extra);
+    }
+    found
+}
+
 /// A `[tasks.install]` the user has changed may do more than install.
-fn install_task_is_generated(root: &Path) -> bool {
-    let Ok(text) = fs::read_to_string(root.join("mise.toml")) else {
-        return true;
-    };
-    let Ok(config) = text.parse::<toml::Table>() else {
+fn install_task_is_plain(config: &Path) -> bool {
+    let Some(config) = fs::read_to_string(config)
+        .ok()
+        .and_then(|text| text.parse::<toml::Table>().ok())
+    else {
         return false;
     };
+    // Tasks can be pulled in from anywhere.
+    if config.contains_key("task_config") {
+        return false;
+    }
     let Some(task) = config.get("tasks").and_then(|t| t.get("install")) else {
         return true;
     };
@@ -134,6 +170,52 @@ fn install_task_is_generated(root: &Path) -> bool {
             Some(commands) => commands.iter().all(plain),
             None => plain(run),
         })
+}
+
+fn has_install_task_file(dir: &Path) -> bool {
+    MISE_TASK_DIRS.iter().any(|tasks| {
+        fs::read_dir(dir.join(tasks)).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|e| e.path().file_stem().is_some_and(|n| n == "install"))
+        })
+    })
+}
+
+/// Hash the settings `dir` passes down, or `None` if it changes what installing does.
+fn add_inherited(hasher: &mut FnvHasher, dir: &Path) -> Option<()> {
+    for name in INHERITED_FILES {
+        add_file(hasher, &dir.join(name));
+    }
+    if has_install_task_file(dir) {
+        return None;
+    }
+    for config in mise_configs(dir) {
+        if !install_task_is_plain(&config) {
+            return None;
+        }
+        add_file(hasher, &config);
+    }
+    Some(())
+}
+
+fn add_env(hasher: &mut FnvHasher) {
+    let mut vars: Vec<(String, String)> = std::env::vars_os()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.to_string_lossy().into_owned(),
+            )
+        })
+        .filter(|(name, _)| {
+            let lower = name.to_ascii_lowercase();
+            lower == "node_env" || ENV_PREFIXES.iter().any(|p| lower.starts_with(p))
+        })
+        .collect();
+    vars.sort();
+    for (name, value) in vars {
+        add(hasher, &name, value.as_bytes());
+    }
 }
 
 /// Hash of everything an install reads, or `None` if that cannot be known.
@@ -150,7 +232,11 @@ fn inputs(root: &Path, toolchains: &[DetectedToolchain]) -> Option<FnvHasher> {
         // npm builds this with node-gyp on every install.
         || root.join("binding.gyp").exists()
         || root.join("pnpm-workspace.yaml").exists()
-        || !install_task_is_generated(root)
+        // Plug'n'Play keeps packages somewhere this does not look.
+        || root.join(".pnp.cjs").exists()
+        || root.join(".pnp.js").exists()
+        // `mise.<env>.toml` files are not followed.
+        || std::env::var_os("MISE_ENV").is_some()
     {
         return None;
     }
@@ -171,29 +257,18 @@ fn inputs(root: &Path, toolchains: &[DetectedToolchain]) -> Option<FnvHasher> {
         if member {
             return None;
         }
-        for name in INHERITED_FILES {
-            add_file(&mut hasher, &dir.join(name));
-        }
+        add_inherited(&mut hasher, dir)?;
     }
     if let Some(home) = std::env::home_dir() {
-        for name in INHERITED_FILES {
-            add_file(&mut hasher, &home.join(name));
-        }
+        add_inherited(&mut hasher, &home)?;
     }
-    for name in ENV {
-        if let Ok(value) = std::env::var(name) {
-            add(&mut hasher, name, value.as_bytes());
-        }
-    }
+    add_env(&mut hasher);
     Some(hasher)
 }
 
 /// Whether every package the manifest asks for is there. Optional and peer
 /// dependencies may be left out on purpose.
 fn declared_packages_present(root: &Path) -> bool {
-    if root.join(".pnp.cjs").is_file() || root.join(".pnp.js").is_file() {
-        return true;
-    }
     let Some(manifest) = package_json(root) else {
         return false;
     };
@@ -223,11 +298,9 @@ fn fingerprint(root: &Path, toolchains: &[DetectedToolchain]) -> Option<String> 
         "node_modules/.package-lock.json",
         "node_modules/.modules.yaml",
         "node_modules/.yarn-state.yml",
-        ".pnp.cjs",
-        ".pnp.js",
     ] {
         if let Ok(modified) = fs::metadata(root.join(name)).and_then(|m| m.modified()) {
-            installed |= name == "node_modules" || name.starts_with(".pnp");
+            installed |= name == "node_modules";
             add(&mut hasher, name, format!("{modified:?}").as_bytes());
         }
     }
@@ -256,14 +329,23 @@ pub fn install_is_current(root: &Path, toolchains: &[DetectedToolchain]) -> bool
             .is_ok_and(|saved| fingerprint(root, toolchains).as_deref() == Some(saved.as_str()))
 }
 
+/// The manifest as it was when an install started.
+pub struct InstallRequest(Option<Vec<u8>>);
+
 /// Call before installing, so a half-finished install is not taken as current.
-pub fn forget_install(root: &Path) {
+#[must_use]
+pub fn begin_install(root: &Path) -> InstallRequest {
     let _ = fs::remove_file(stamp_path(root));
+    InstallRequest(fs::read(root.join("package.json")).ok())
 }
 
-/// Call after an install that succeeded. Best effort: without a stamp the next
-/// command installs again.
-pub fn record_install(root: &Path, toolchains: &[DetectedToolchain]) {
+/// Call after an install that succeeded. Nothing is recorded if the manifest
+/// was edited meanwhile. Best effort: without a stamp the next command installs
+/// again.
+pub fn record_install(root: &Path, toolchains: &[DetectedToolchain], request: InstallRequest) {
+    if fs::read(root.join("package.json")).ok() != request.0 {
+        return;
+    }
     if let Some(hash) = fingerprint(root, toolchains) {
         let _ = fs::create_dir_all(root.join(".appz"));
         let _ = fs::write(stamp_path(root), hash);
@@ -311,9 +393,13 @@ mod tests {
         vec![toolchain("node", None)]
     }
 
+    fn record(dir: &tempfile::TempDir) {
+        record_install(dir.path(), &node(), begin_install(dir.path()));
+    }
+
     fn recorded(manifest: &str) -> tempfile::TempDir {
         let dir = project(manifest);
-        record_install(dir.path(), &node());
+        record(&dir);
         dir
     }
 
@@ -321,7 +407,7 @@ mod tests {
     fn current_only_after_a_recorded_install() {
         let dir = project(MANIFEST);
         assert!(!install_is_current(dir.path(), &node()));
-        record_install(dir.path(), &node());
+        record(&dir);
         assert!(install_is_current(dir.path(), &node()));
     }
 
@@ -342,6 +428,9 @@ mod tests {
             "yarn.lock",
             "bun.lock",
             ".npmrc",
+            ".yarnrc",
+            ".yarnrc.yml",
+            "bunfig.toml",
             ".nvmrc",
             "mise.toml",
         ] {
@@ -382,7 +471,7 @@ mod tests {
         let dir = project(MANIFEST);
         let transitive = dir.path().join("node_modules/transitive");
         fs::create_dir_all(&transitive).unwrap();
-        record_install(dir.path(), &node());
+        record(&dir);
         // Coarse filesystem clocks must still see the directory change.
         std::thread::sleep(Duration::from_millis(50));
         fs::remove_dir_all(transitive).unwrap();
@@ -457,6 +546,58 @@ mod tests {
         fs::create_dir_all(app.join("node_modules")).unwrap();
         fs::write(app.join("package.json"), MANIFEST).unwrap();
         assert!(!install_is_trackable(&app, &node()));
+    }
+
+    #[test]
+    fn a_setting_inherited_from_a_parent_reinstalls() {
+        let parent = tempfile::tempdir().unwrap();
+        let app = parent.path().join("app");
+        fs::create_dir_all(app.join("node_modules")).unwrap();
+        fs::write(app.join("package.json"), "{}").unwrap();
+        fs::write(
+            parent.path().join(".yarnrc"),
+            "--install.ignore-optional true",
+        )
+        .unwrap();
+        record_install(&app, &node(), begin_install(&app));
+        assert!(install_is_current(&app, &node()));
+        fs::remove_file(parent.path().join(".yarnrc")).unwrap();
+        assert!(!install_is_current(&app, &node()));
+    }
+
+    #[test]
+    fn a_manifest_edited_during_the_install_is_not_recorded() {
+        let dir = project(MANIFEST);
+        let request = begin_install(dir.path());
+        fs::write(dir.path().join("package.json"), "{}").unwrap();
+        record_install(dir.path(), &node(), request);
+        assert!(!install_is_current(dir.path(), &node()));
+    }
+
+    #[test]
+    fn plug_and_play_is_never_current() {
+        let dir = project(MANIFEST);
+        fs::write(dir.path().join(".pnp.cjs"), "").unwrap();
+        assert!(!install_is_trackable(dir.path(), &node()));
+    }
+
+    #[test]
+    fn an_install_task_defined_elsewhere_is_never_current() {
+        for file in [
+            "mise.local.toml",
+            ".mise.toml",
+            ".config/mise/config.toml",
+            ".config/mise/conf.d/extra.toml",
+            "mise-tasks/install",
+            ".mise/tasks/install.sh",
+        ] {
+            let dir = recorded(MANIFEST);
+            let path = dir.path().join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "[tasks.install]\nrun = \"./gen.sh\"\n").unwrap();
+            assert!(!install_is_trackable(dir.path(), &node()), "{file}");
+            assert!(!install_is_current(dir.path(), &node()), "{file}");
+        }
     }
 
     #[test]

@@ -1207,11 +1207,11 @@ fn install_unless_current(
         success("Dependencies unchanged; skipped install (`appz install` reinstalls)");
         return;
     }
-    appz_core::forget_install(root);
+    let request = appz_core::begin_install(root);
     let mise_ready = do_mise_install(root);
     install(mise_ready);
     if mise_ready {
-        appz_core::record_install(root, toolchains);
+        appz_core::record_install(root, toolchains, request);
     }
 }
 
@@ -1224,10 +1224,10 @@ fn install_now(
 ) {
     let mise_ready = !skip_mise && do_mise_install(root);
     if !skip_pm {
-        appz_core::forget_install(root);
+        let request = appz_core::begin_install(root);
         do_pm_install(root, toolchains);
         if mise_ready {
-            appz_core::record_install(root, toolchains);
+            appz_core::record_install(root, toolchains, request);
         }
     }
 }

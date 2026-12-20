@@ -56,13 +56,10 @@ pub(super) async fn upgrade(
     let mut values =
         url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
             .filter(|(k, _)| k == "wsTicket");
-    let Some((_, ticket)) = values.next() else {
-        return deny;
-    };
+    let ticket = values.next().map(|(_, ticket)| ticket.into_owned());
     if values.next().is_some() {
         return deny;
     }
-    let ticket = ticket.into_owned();
     let mut query_proofs = url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
         .filter_map(|(key, value)| (key == "dpop").then_some(value.into_owned()));
     let query_proof = query_proofs.next();
@@ -79,7 +76,26 @@ pub(super) async fn upgrade(
     let local = same_origin(headers, &authority.origin);
     let url = auth::connect_exchange::proof_url(&request);
     let a = authority.clone();
-    let sid = match tokio::task::spawn_blocking(move || a.rpc_session(&ticket, proof.as_deref(), url.as_ref(), local)).await {
+    let session = match ticket {
+        Some(ticket) => tokio::task::spawn_blocking(move || {
+            a.rpc_session(&ticket, proof.as_deref(), url.as_ref(), local)
+        }),
+        // The web app on this origin sends its cookie and no ticket. Browsers attach cookies
+        // to a socket any page opens, so another origin may not use one.
+        None => {
+            let Some(token) = cookie(headers, &authority.cookie)
+                .filter(|_| local && proof.is_none())
+                .map(str::to_owned)
+            else {
+                return deny;
+            };
+            tokio::task::spawn_blocking(move || {
+                let session = a.session(&token).map_err(|_| "invalid_credential")?;
+                session["sessionId"].as_str().map(str::to_owned).ok_or("invalid_credential")
+            })
+        }
+    };
+    let sid = match session.await {
         Ok(Ok(sid)) => sid,
         Ok(Err(reason)) => return auth_rejection(&request, Some(reason)),
         Err(_) => return deny,

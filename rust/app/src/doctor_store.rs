@@ -1,4 +1,5 @@
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use std::collections::HashSet;
 type Result<T> = rusqlite::Result<T>;
 const META: &str = "INSERT INTO orchestration_v2_projection_metadata(projection_name,schema_version,last_sequence,updated_at) VALUES(?1,2,?2,strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(projection_name) DO UPDATE SET last_sequence=excluded.last_sequence,updated_at=excluded.updated_at";
 const CONTENT: &[&str] = &[
@@ -125,55 +126,221 @@ fn purge_deleted(db: &Connection) -> Result<()> {
     }
     Ok(())
 }
-pub(super) fn prune(db: &mut Connection) -> Result<usize> {
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let head: i64 = tx.query_row(
+/// Rows a page reads, and so the most one delete holds the writer for.
+const PAGE: usize = 50;
+/// Sequences scanned per step while collecting prompt anchors.
+const SCAN: i64 = 1000;
+const ANCHOR: &str = "event_type IN('subagent.updated','turn-item.updated') AND json_type(payload_json,'$.promptSequence')='integer'";
+
+fn watermark(db: &Connection, name: &str) -> Result<Option<(i64, bool)>> {
+    db.query_row(
+        "SELECT last_sequence,coalesce(julianday('now')-julianday(updated_at)>=1,0) FROM orchestration_v2_projection_metadata WHERE projection_name=?1",
+        [name],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+}
+
+/// Node's `pruneEventStore`, for `doctor` and the running server. A pass prunes through the mark
+/// an earlier pass left once that mark is a day old. `rest` runs between pages with no
+/// transaction open; returning false ends the pass, and a later one repeats it.
+pub(crate) fn prune(db: &mut Connection, rest: &mut dyn FnMut() -> bool) -> Result<usize> {
+    let count = |db: &Connection, sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0));
+    let head = count(
+        db,
         "SELECT coalesce(max(sequence),0) FROM orchestration_events",
-        [],
-        |r| r.get(0),
     )?;
-    let mark:Option<(i64,bool)>=tx.query_row("SELECT last_sequence,coalesce(julianday('now')-julianday(updated_at)>=1,0) FROM orchestration_v2_projection_metadata WHERE projection_name='event-log-prune-mark'",[],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-    let read = |name: &str| {
-        tx.query_row("SELECT last_sequence FROM orchestration_v2_projection_metadata WHERE projection_name=?1",[name],|r|r.get::<_,i64>(0)).optional()
-    };
+    let receipts = count(
+        db,
+        "SELECT coalesce(max(rowid),0) FROM orchestration_command_receipts",
+    )?;
+    let mark = watermark(db, "event-log-prune-mark")?;
     let mut deleted = 0;
     if let Some((mark, true)) = mark {
-        let old = read("event-log-pruned-through")?.unwrap_or(0);
-        let through = mark.min(read("thread-projections")?.unwrap_or(0)).max(old);
+        let old = watermark(db, "event-log-pruned-through")?.map_or(0, |row| row.0);
+        // Node also caps this at its `thread-projections` watermark. Rust does not move that one,
+        // and needs no cap: it projects each event in the transaction that appends it.
+        let through = mark.min(head).max(old);
+        // Published first, so a resuming client takes a snapshot and never a partial replay.
         if through > old {
-            tx.execute(META, params!["event-log-pruned-through", through])?;
+            db.execute(META, params!["event-log-pruned-through", through])?;
         }
-        // Doctor holds the exclusive server and SQLite locks for this entire pass.
-        // Preserve pending import events for preview visibility and idempotent resume.
-        // Materialize stream heads and prompt anchors before removing older rows.
-        deleted+=tx.execute("WITH heads(seq) AS MATERIALIZED (SELECT max(sequence) FROM orchestration_events GROUP BY aggregate_kind,stream_id),
-          anchors(seq) AS MATERIALIZED (SELECT json_extract(payload_json,'$.promptSequence') FROM orchestration_events WHERE (sequence>?1 OR sequence IN(SELECT seq FROM heads)) AND event_type IN('subagent.updated','turn-item.updated') AND json_type(payload_json,'$.promptSequence')='integer')
-          DELETE FROM orchestration_events WHERE sequence>0 AND sequence<=?1 AND application_event_version<>1 AND event_type<>'thread.created' AND NOT(event_type='run.updated' AND json_extract(payload_json,'$.status') IS 'running') AND sequence NOT IN(SELECT seq FROM heads) AND sequence NOT IN(SELECT seq FROM anchors)
-          AND NOT (aggregate_kind='thread' AND event_id GLOB 'migration:v1:*' AND EXISTS(
-            SELECT 1 FROM orchestration_v2_legacy_imports i
-            WHERE i.thread_id=orchestration_events.stream_id AND i.transcript_imported_at IS NULL
-          ))",[through])?;
+        if !prune_superseded(db, through, head, rest, &mut deleted)? {
+            return Ok(deleted);
+        }
     }
     if mark.is_none_or(|(_, due)| due) {
-        tx.execute(META, params!["event-log-prune-mark", head])?;
+        db.execute(META, params!["event-log-prune-mark", head])?;
     }
-    purge_deleted(&tx)?;
-    deleted+=tx.execute("DELETE FROM orchestration_events WHERE application_event_version=1 AND sequence<=?1 AND aggregate_kind='thread' AND stream_id IN(SELECT thread_id FROM orchestration_v2_legacy_imports WHERE transcript_imported_at IS NOT NULL)",[head])?;
-    let upper: i64 = tx.query_row(
-        "SELECT coalesce(max(rowid),0) FROM orchestration_command_receipts",
-        [],
+    // Before the legacy rows, which a purge releases.
+    purge(db)?;
+    // Imported legacy threads are served from v2 rows; their v1 rows have no reader.
+    let imported = "SELECT thread_id FROM orchestration_v2_legacy_imports WHERE transcript_imported_at IS NOT NULL";
+    let events = format!(
+        "SELECT sequence,coalesce(aggregate_kind='thread' AND stream_id IN({imported}),0) FROM orchestration_events
+         WHERE application_event_version=1 AND sequence>?1 AND sequence<=?2 ORDER BY sequence LIMIT ?3"
+    );
+    let finished = pages(db, &events, head, rest, |db, keys| {
+        deleted += delete(
+            immediate(db)?,
+            "DELETE FROM orchestration_events WHERE sequence=?1",
+            &keys,
+        )?;
+        Ok(())
+    })?;
+    if !finished {
+        return Ok(deleted);
+    }
+    let prior = watermark(db, "legacy-receipts-through")?.map(|row| row.0);
+    let bound = receipts.min(prior.unwrap_or(receipts));
+    let legacy = format!(
+        "SELECT rowid,coalesce(command_type='legacy' AND aggregate_kind='thread' AND aggregate_id IN({imported}),0)
+         FROM orchestration_command_receipts WHERE rowid>?1 AND rowid<=?2 ORDER BY rowid LIMIT ?3"
+    );
+    let finished = pages(db, &legacy, bound, rest, |db, keys| {
+        delete(
+            immediate(db)?,
+            "DELETE FROM orchestration_command_receipts WHERE rowid=?1",
+            &keys,
+        )?;
+        Ok(())
+    })?;
+    if !finished {
+        return Ok(deleted);
+    }
+    let left: i64 = db.query_row(
+        "SELECT coalesce(max(rowid),0) FROM orchestration_command_receipts WHERE rowid<=?1 AND command_type='legacy' AND aggregate_kind='thread'",
+        [bound],
         |r| r.get(0),
     )?;
-    let prior = read("legacy-receipts-through")?;
-    let bound = upper.min(prior.unwrap_or(upper));
-    tx.execute("DELETE FROM orchestration_command_receipts WHERE rowid<=?1 AND command_type='legacy' AND aggregate_kind='thread' AND aggregate_id IN(SELECT thread_id FROM orchestration_v2_legacy_imports WHERE transcript_imported_at IS NOT NULL)",[bound])?;
-    let left:i64=tx.query_row("SELECT coalesce(max(rowid),0) FROM orchestration_command_receipts WHERE rowid<=?1 AND command_type='legacy' AND aggregate_kind='thread'",[bound],|r|r.get(0))?;
     if prior != Some(left) {
-        tx.execute(META, params!["legacy-receipts-through", left])?;
+        db.execute(META, params!["legacy-receipts-through", left])?;
+    }
+    Ok(deleted)
+}
+
+/// Walks `sql`'s (key, prunable) rows up to `through` and hands each page's prunable keys on.
+fn pages(
+    db: &mut Connection,
+    sql: &str,
+    through: i64,
+    rest: &mut dyn FnMut() -> bool,
+    mut apply: impl FnMut(&mut Connection, Vec<i64>) -> Result<()>,
+) -> Result<bool> {
+    let mut cursor = 0;
+    loop {
+        let rows = db
+            .prepare_cached(sql)?
+            .query_map(params![cursor, through, PAGE as i64], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?))
+            })?
+            .collect::<Result<Vec<_>>>()?;
+        let Some(&(last, _)) = rows.last() else {
+            return Ok(true);
+        };
+        let keys: Vec<_> = rows.iter().filter(|row| row.1).map(|row| row.0).collect();
+        if !keys.is_empty() {
+            apply(db, keys)?;
+        }
+        if !rest() {
+            return Ok(false);
+        }
+        if rows.len() < PAGE {
+            return Ok(true);
+        }
+        cursor = last;
+    }
+}
+
+fn immediate(db: &mut Connection) -> Result<Transaction<'_>> {
+    db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+}
+
+/// Deletes each key's row and commits.
+fn delete(tx: Transaction<'_>, sql: &str, keys: &[i64]) -> Result<usize> {
+    let mut deleted = 0;
+    for key in keys {
+        deleted += tx.prepare_cached(sql)?.execute([key])?;
     }
     tx.commit()?;
     Ok(deleted)
 }
+
+/// Adds the prompt anchors `sql` selects.
+fn anchors(db: &Connection, sql: &str, range: &[i64], into: &mut HashSet<i64>) -> Result<()> {
+    let mut statement = db.prepare_cached(sql)?;
+    for anchor in statement.query_map(rusqlite::params_from_iter(range), |r| r.get::<_, i64>(0))? {
+        into.insert(anchor?);
+    }
+    Ok(())
+}
+
+/// Removes events a newer one of their stream replaced, keeping the prompts later rows borrow.
+fn prune_superseded(
+    db: &mut Connection,
+    through: i64,
+    head: i64,
+    rest: &mut dyn FnMut() -> bool,
+    deleted: &mut usize,
+) -> Result<bool> {
+    let between = format!(
+        "SELECT json_extract(payload_json,'$.promptSequence') FROM orchestration_events WHERE sequence>?1 AND sequence<=?2 AND {ANCHOR}"
+    );
+    let mut referenced = HashSet::new();
+    let mut scanned = through;
+    while scanned < head {
+        let end = (scanned + SCAN).min(head);
+        anchors(db, &between, &[scanned, end], &mut referenced)?;
+        scanned = end;
+        if !rest() {
+            return Ok(false);
+        }
+    }
+    // Stream heads at or below the boundary stay, so the prompts they borrow stay too.
+    let heads = format!(
+        "SELECT json_extract(payload_json,'$.promptSequence') FROM orchestration_events
+         WHERE sequence IN(SELECT max(sequence) FROM orchestration_events GROUP BY aggregate_kind,stream_id)
+           AND sequence<=?1 AND {ANCHOR}"
+    );
+    anchors(db, &heads, &[through], &mut referenced)?;
+    // Kept besides the newest of each stream: legacy rows, thread creations (the importer reads
+    // them), running runs (usage history), and an unfinished import's rows.
+    let superseded = "SELECT e.sequence,e.application_event_version<>1
+           AND e.event_type<>'thread.created'
+           AND NOT(e.event_type='run.updated' AND json_extract(e.payload_json,'$.status') IS 'running')
+           AND e.sequence<>(SELECT max(n.sequence) FROM orchestration_events n
+             WHERE n.aggregate_kind=e.aggregate_kind AND n.stream_id=e.stream_id)
+           AND NOT(e.aggregate_kind='thread' AND e.event_id GLOB 'migration:v1:*' AND EXISTS(
+             SELECT 1 FROM orchestration_v2_legacy_imports i
+             WHERE i.thread_id=e.stream_id AND i.transcript_imported_at IS NULL))
+         FROM orchestration_events e WHERE e.sequence>?1 AND e.sequence<=?2 ORDER BY e.sequence LIMIT ?3";
+    let appended = format!(
+        "SELECT json_extract(payload_json,'$.promptSequence') FROM orchestration_events WHERE sequence>?1 AND {ANCHOR}"
+    );
+    let mut seen = head;
+    pages(db, superseded, through, rest, |db, mut keys| {
+        let tx = immediate(db)?;
+        // Rows appended since the scan may borrow a prompt from one of these. Read them while
+        // holding the writer, so none can arrive before the delete.
+        let newest: i64 = tx.query_row(
+            "SELECT coalesce(max(sequence),0) FROM orchestration_events",
+            [],
+            |r| r.get(0),
+        )?;
+        if newest > seen {
+            anchors(&tx, &appended, &[seen], &mut referenced)?;
+            seen = newest;
+        }
+        keys.retain(|key| !referenced.contains(key));
+        *deleted += delete(
+            tx,
+            "DELETE FROM orchestration_events WHERE sequence=?1",
+            &keys,
+        )?;
+        Ok(())
+    })
+}
+
 pub(super) fn rebuild(db: &mut Connection) -> Result<()> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     crate::migrations::rebuild_message_search(&tx)?;

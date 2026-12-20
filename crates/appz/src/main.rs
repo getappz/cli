@@ -1177,7 +1177,8 @@ fn do_mise_install(root: &Path, always: bool) -> bool {
     }
 
     with_spinner("Installing mise tools…", "mise tools ready", || {
-        (!always && appz_core::mise_install_is_noop(root)) || run_cmd("mise", &["install"], root)
+        (!always && appz_core::mise_install_is_noop(root, &std::collections::HashMap::new()))
+            || run_cmd("mise", &["install"], root)
     })
 }
 

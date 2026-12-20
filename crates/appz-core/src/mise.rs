@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 
 /// Check if `mise` is on PATH. Returns true if available.
@@ -123,13 +124,18 @@ pub fn install_global_tool(spec: &str) -> Result<(), String> {
 /// missing, and no config it loads hooks into installing (those hooks run even
 /// when there is nothing to install). Takes a fraction of the time of the
 /// install itself, which rescans every project mise knows about. Anything that
-/// cannot be read counts as "would change something".
+/// cannot be read counts as "would change something". `env` is what the install
+/// would run with, on top of this process's environment.
 #[must_use]
-pub fn mise_install_is_noop(dir: &Path) -> bool {
+pub fn mise_install_is_noop<S: std::hash::BuildHasher + Sync>(
+    dir: &Path,
+    env: &HashMap<String, String, S>,
+) -> bool {
     let ask = |args: &[&str]| {
         command::Command::new("mise")
             .args(args)
             .cwd(dir)
+            .envs(env)
             .without_shell()
             .set_error_on_nonzero(false)
             .exec()
@@ -159,11 +165,17 @@ fn nothing_to_install(missing: &[u8], configs: &[u8]) -> bool {
                     .get("path")
                     .and_then(|p| p.as_str())
                     .and_then(|p| std::fs::read_to_string(p).ok())
-                    .is_some_and(|text| {
-                        !text.contains("postinstall") && !text.contains("preinstall")
-                    })
+                    .is_some_and(|text| !may_hook_into_install(&text))
             })
         })
+}
+
+fn may_hook_into_install(config: &str) -> bool {
+    // Parsed and written back, so an escaped key cannot hide. Version files are
+    // not TOML and are searched as they are.
+    let decoded = config.parse::<toml::Table>().map(|t| t.to_string());
+    let text = decoded.as_deref().unwrap_or(config);
+    text.contains("postinstall") || text.contains("preinstall")
 }
 
 /// Bin directories of every tool mise has active for `dir` (global config plus
@@ -227,7 +239,7 @@ mod tests {
             b"{}",
             br#"[{"path":"/no/such/mise.toml"}]"#
         ));
-        for hook in ["postinstall", "preinstall"] {
+        for hook in ["postinstall", "preinstall", r#""post\u0069nstall""#] {
             let hooked = listing(&format!("[hooks]\n{hook} = \"echo\"\n"));
             assert!(!nothing_to_install(b"{}", &hooked), "{hook}");
         }

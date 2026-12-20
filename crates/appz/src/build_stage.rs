@@ -53,9 +53,8 @@ pub fn run(ctx: &DeployContext) -> Result<bool, String> {
         .run_env
         .insert("PATH".into(), path.to_string_lossy().into_owned());
 
-    // `-b MISE_…` values can change which tools are wanted: let mise look.
-    let tools_ready = !step_ctx.run_env.keys().any(|k| k.starts_with("MISE_"))
-        && appz_core::mise_install_is_noop(&root);
+    // Asked with the build's environment: `-b` can point mise somewhere else.
+    let tools_ready = appz_core::mise_install_is_noop(&root, &step_ctx.run_env);
     let mut steps: Vec<&[&str]> = Vec::new();
     if !tools_ready {
         steps.push(&["install"]);

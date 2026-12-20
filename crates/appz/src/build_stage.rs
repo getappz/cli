@@ -10,6 +10,8 @@ use std::time::Duration;
 use appz_deploy::DeployContext;
 
 const STEP_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// For the queries that only decide whether a step is needed.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Install and build the project. Returns `Ok(false)` when the project has no
 /// build command (nothing to do), `Ok(true)` once `ctx.output_dir` is built.
@@ -54,7 +56,10 @@ pub fn run(ctx: &DeployContext) -> Result<bool, String> {
         .insert("PATH".into(), path.to_string_lossy().into_owned());
 
     // Asked with the build's environment: `-b` can point mise somewhere else.
-    let tools_ready = appz_core::mise_install_is_noop(&root, &step_ctx.run_env);
+    let tools_ready = appz_core::mise_install_is_noop(|args| {
+        let out = step_ctx.exec("mise", args, PROBE_TIMEOUT).ok()?;
+        out.success.then_some(out.stdout)
+    });
     let mut steps: Vec<&[&str]> = Vec::new();
     if !tools_ready {
         steps.push(&["install"]);

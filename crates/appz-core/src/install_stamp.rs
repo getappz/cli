@@ -135,13 +135,10 @@ fn is_self_contained(manifest: &serde_json::Value) -> bool {
         return false;
     }
     let scripts = manifest.get("scripts");
-    // `husky` only points git at its hooks, which reads nothing that can change.
-    let reads_files = |name: &&str| {
-        scripts.and_then(|v| v.get(name)).is_some_and(|script| {
-            !(*name == "prepare" && matches!(script.as_str(), Some("husky" | "husky install")))
-        })
-    };
-    if INSTALL_SCRIPTS.iter().any(reads_files) {
+    if INSTALL_SCRIPTS
+        .iter()
+        .any(|s| scripts.is_some_and(|v| v.get(s).is_some()))
+    {
         return false;
     }
     [
@@ -316,7 +313,6 @@ fn add_env(hasher: &mut FnvHasher, env: &[(String, String)], referenced: &BTreeS
         .filter(|(name, _)| {
             let lower = name.to_ascii_lowercase();
             lower == "node_env"
-                || lower == "husky"
                 || referenced.contains(&lower)
                 || ENV_PREFIXES.iter().any(|p| lower.starts_with(p))
         })
@@ -361,10 +357,6 @@ fn settings(root: &Path, toolchains: &[DetectedToolchain]) -> Option<FnvHasher> 
 
     let root = crate::paths::canonicalize(root).ok()?;
     let mut hasher = FnvHasher::new();
-    // husky does nothing until there is a repository.
-    if root.join(".git").exists() {
-        add(&mut hasher, "git", b"");
-    }
     let mut referenced = BTreeSet::new();
     for tc in toolchains {
         let entry = format!("{} {} {:?}", tc.slug, tc.version, tc.install_command);
@@ -431,7 +423,6 @@ fn fingerprint(root: &Path, toolchains: &[DetectedToolchain]) -> Option<String> 
         "node_modules/.package-lock.json",
         "node_modules/.modules.yaml",
         "node_modules/.yarn-state.yml",
-        ".husky/_",
     ] {
         if let Ok(modified) = fs::metadata(root.join(name)).and_then(|m| m.modified()) {
             installed |= name == "node_modules";
@@ -666,37 +657,6 @@ mod tests {
             assert!(!install_is_trackable(dir.path(), &node()), "{manifest}");
             assert!(!install_is_current(dir.path(), &node()), "{manifest}");
         }
-    }
-
-    #[test]
-    fn what_husky_depends_on_reinstalls() {
-        let manifest = r#"{"scripts":{"prepare":"husky"}}"#;
-        let dir = project(manifest);
-        set_env(&[("HUSKY", "0")]);
-        record(&dir);
-        set_env(&[]);
-        assert!(!install_is_current(dir.path(), &node()), "HUSKY");
-
-        let dir = recorded(manifest);
-        fs::create_dir(dir.path().join(".git")).unwrap();
-        assert!(!install_is_current(dir.path(), &node()), "git init");
-
-        let dir = project(manifest);
-        fs::create_dir_all(dir.path().join(".husky/_")).unwrap();
-        record(&dir);
-        assert!(install_is_current(dir.path(), &node()));
-        fs::remove_dir(dir.path().join(".husky/_")).unwrap();
-        assert!(!install_is_current(dir.path(), &node()), "hooks removed");
-    }
-
-    #[test]
-    fn a_husky_prepare_script_is_trackable() {
-        for script in ["husky", "husky install"] {
-            let dir = project(&format!(r#"{{"scripts":{{"prepare":"{script}"}}}}"#));
-            assert!(install_is_trackable(dir.path(), &node()), "{script}");
-        }
-        let dir = project(r#"{"scripts":{"postinstall":"husky"}}"#);
-        assert!(!install_is_trackable(dir.path(), &node()));
     }
 
     #[test]

@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::Path;
 
 /// Check if `mise` is on PATH. Returns true if available.
@@ -124,33 +123,34 @@ pub fn install_global_tool(spec: &str) -> Result<(), String> {
 /// missing, and no config it loads hooks into installing (those hooks run even
 /// when there is nothing to install). Takes a fraction of the time of the
 /// install itself, which rescans every project mise knows about. Anything that
-/// cannot be read counts as "would change something". `env` is what the install
-/// would run with, on top of this process's environment.
+/// cannot be read counts as "would change something". `ask` runs `mise` with
+/// the given arguments and returns its output, `None` if it failed.
 #[must_use]
-pub fn mise_install_is_noop<S: std::hash::BuildHasher + Sync>(
-    dir: &Path,
-    env: &HashMap<String, String, S>,
-) -> bool {
-    let ask = |args: &[&str]| {
-        command::Command::new("mise")
-            .args(args)
-            .cwd(dir)
-            .envs(env)
-            .without_shell()
-            .set_error_on_nonzero(false)
-            .exec()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| o.stdout)
-    };
+pub fn mise_install_is_noop(ask: impl Fn(&[&str]) -> Option<String> + Sync) -> bool {
     std::thread::scope(|scope| {
         let missing = scope.spawn(|| ask(&["ls", "--missing", "--json"]));
         let configs = ask(&["config", "ls", "--json"]);
         match (missing.join(), configs) {
-            (Ok(Some(missing)), Some(configs)) => nothing_to_install(&missing, &configs),
+            (Ok(Some(missing)), Some(configs)) => {
+                nothing_to_install(missing.as_bytes(), configs.as_bytes())
+            }
             _ => false,
         }
     })
+}
+
+/// Run `mise` in `dir` and return what it printed, `None` if it failed.
+#[must_use]
+pub fn ask_mise(dir: &Path, args: &[&str]) -> Option<String> {
+    command::Command::new("mise")
+        .args(args)
+        .cwd(dir)
+        .without_shell()
+        .set_error_on_nonzero(false)
+        .exec()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
 }
 
 /// Judge the output of `mise ls --missing --json` and `mise config ls --json`.

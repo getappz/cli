@@ -36,6 +36,8 @@ appz clean       # DRY RUN by default: lists build/cache output
 appz clean --force        # actually deletes; add --deps to also remove node_modules/.venv
 ```
 
+`build`, `dev` and `preview` skip the install step in a plain JavaScript project when its manifest, lockfile, mise config and `node_modules` are unchanged since the last install (checked again at least daily); so do `test`, `lint` and `format` with `-c`. Without `-c` they already skip it while manifests and lockfiles are unchanged. `appz install` always installs.
+
 - Override a detected command with `-c "<cmd>"` or `buildCommand`/`installCommand`/`devCommand` in `appz.jsonc`.
 - `appz clean` deletes only with `--force`. Show the dry-run listing to the user first; `--deps` is expensive to undo.
 - MCP `run` takes `command: install|build|test|lint|format`; `structured: true` returns parsed diagnostics for a plain `cargo build` only.

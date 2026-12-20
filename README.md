@@ -54,6 +54,8 @@ appz skills add  # install the appz agent skill into detected AI agents (--globa
 appz webhooks  # ls/add/inspect/rm/deliveries/test appz.dev webhooks; verify checks a signature locally
 ```
 
+`build`, `dev` and `preview` skip the install step in a plain JavaScript project when its manifest, lockfile, mise config and `node_modules` are unchanged since the last install (checked again at least daily); so do `test`, `lint` and `format` with `-c`. Without `-c` they already skip it while manifests and lockfiles are unchanged. `appz install` always installs.
+
 In a terminal, `appz ls`, `projects ls`, `domains ls`, `alias ls` and `usage` show the
 last saved answer at once, marked with its age, while the live one loads and replaces it.
 Without a connection the saved copy stays, with a warning. Pipes and `--json` only ever get

@@ -1179,7 +1179,9 @@ fn do_mise_install(root: &Path) -> bool {
     })
 }
 
-fn do_pm_install(root: &Path, toolchains: &[appz_core::DetectedToolchain]) {
+/// Returns whether it ran a JavaScript package manager. It runs none when a
+/// framework has replaced the `node` toolchain.
+fn do_pm_install(root: &Path, toolchains: &[appz_core::DetectedToolchain]) -> bool {
     let has_node = toolchains.iter().any(|t| t.slug == "node");
     let has_rust = toolchains.iter().any(|t| t.slug == "rust");
 
@@ -1193,25 +1195,62 @@ fn do_pm_install(root: &Path, toolchains: &[appz_core::DetectedToolchain]) {
     if has_rust {
         run_cmd("cargo", &["build"], root);
     }
+    has_node
+}
+
+/// Run `install` unless the last successful one is still current. It is told
+/// whether mise is ready. A failed step exits the process, so reaching the end
+/// means the install worked. It returns whether packages were installed.
+fn install_unless_current(
+    root: &Path,
+    toolchains: &[appz_core::DetectedToolchain],
+    install: impl FnOnce(bool) -> bool,
+) {
+    if appz_core::install_is_current(root, toolchains) {
+        success("Dependencies unchanged; skipped install (`appz install` reinstalls)");
+        return;
+    }
+    let request = appz_core::begin_install(root, toolchains);
+    let mise_ready = do_mise_install(root);
+    if install(mise_ready) && mise_ready {
+        appz_core::record_install(root, toolchains, request);
+    }
+}
+
+/// `appz install`: always runs, and remembers a complete success.
+fn install_now(
+    root: &Path,
+    toolchains: &[appz_core::DetectedToolchain],
+    skip_mise: bool,
+    skip_pm: bool,
+) {
+    let mise_ready = !skip_mise && do_mise_install(root);
+    if !skip_pm {
+        let request = appz_core::begin_install(root, toolchains);
+        if do_pm_install(root, toolchains) && mise_ready {
+            appz_core::record_install(root, toolchains, request);
+        }
+    }
 }
 
 /// Like `do_pm_install` but through mise's cached `install` task, so an
 /// unchanged lockfile/manifest is not reinstalled on every run.
 fn do_cached_pm_install(root: &Path, toolchains: &[appz_core::DetectedToolchain]) {
-    let mise_ready = do_mise_install(root);
-    install_dependencies(root, toolchains, mise_ready);
+    install_unless_current(root, toolchains, |mise_ready| {
+        install_dependencies(root, toolchains, mise_ready)
+    });
 }
 
 fn install_dependencies(
     root: &Path,
     toolchains: &[appz_core::DetectedToolchain],
     mise_ready: bool,
-) {
+) -> bool {
     let has_task = toolchains.iter().any(|t| t.install_command.is_some());
     if !has_task {
-        do_pm_install(root, toolchains);
+        do_pm_install(root, toolchains)
     } else if mise_ready {
-        run_cmd("mise", cached_install_args(root, toolchains), root);
+        run_cmd("mise", cached_install_args(root, toolchains), root)
     } else {
         let mut seen = std::collections::HashSet::new();
         for cmd in toolchains
@@ -1222,6 +1261,7 @@ fn install_dependencies(
                 run_cmd(cmd, &[], root);
             }
         }
+        true
     }
 }
 
@@ -1229,14 +1269,17 @@ fn cached_install_args(
     root: &Path,
     toolchains: &[appz_core::DetectedToolchain],
 ) -> &'static [&'static str] {
-    // The task cache can survive a deleted dependency directory.
-    if toolchains
-        .iter()
-        .any(|t| t.mise_plugin == "node" && t.install_command.is_some())
-        && !root.join("node_modules").is_dir()
-        && !root.join(".pnp.cjs").is_file()
-        && !root.join(".pnp.js").is_file()
-    {
+    let missing = || {
+        toolchains
+            .iter()
+            .any(|t| t.mise_plugin == "node" && t.install_command.is_some())
+            && !root.join("node_modules").is_dir()
+            && !root.join(".pnp.cjs").is_file()
+            && !root.join(".pnp.js").is_file()
+    };
+    // The task cache can survive a deleted dependency directory. A tracked
+    // install is recorded afterwards, so it must be one that really ran.
+    if missing() || appz_core::install_is_trackable(root, toolchains) {
         &["run", "--force", "install"]
     } else {
         &["run", "install"]
@@ -1245,8 +1288,7 @@ fn cached_install_args(
 
 fn do_full_install(root: &Path) -> Vec<appz_core::DetectedToolchain> {
     let toolchains = do_detect_and_write(root);
-    do_mise_install(root);
-    do_pm_install(root, &toolchains);
+    install_unless_current(root, &toolchains, |_| do_pm_install(root, &toolchains));
     toolchains
 }
 
@@ -1291,12 +1333,7 @@ fn run_install(args: InstallArgs, json: bool) {
     if json {
         let canonical = resolve_root(&args.dir);
         let toolchains = do_detect_and_write(&canonical);
-        if !args.skip_mise {
-            do_mise_install(&canonical);
-        }
-        if !args.skip_pm {
-            do_pm_install(&canonical, &toolchains);
-        }
+        install_now(&canonical, &toolchains, args.skip_mise, args.skip_pm);
         json_out(&toolchains, "ok");
         return;
     }
@@ -1310,12 +1347,7 @@ fn run_install(args: InstallArgs, json: bool) {
     }
 
     let toolchains = do_detect_and_write(&canonical);
-    if !args.skip_mise {
-        do_mise_install(&canonical);
-    }
-    if !args.skip_pm {
-        do_pm_install(&canonical, &toolchains);
-    }
+    install_now(&canonical, &toolchains, args.skip_mise, args.skip_pm);
     outro("Dependencies ready");
 }
 
@@ -4326,6 +4358,13 @@ mod tests {
         assert_eq!(args.dir, dir);
         assert_eq!(args.target.as_deref(), Some("appzdev"));
         assert!(matches!(args.command, ProjectsCmd::Restore { name } if name == "demo"));
+    }
+
+    #[test]
+    fn nothing_counts_as_installed_without_a_package_manager() {
+        let dir = tempfile::tempdir().unwrap();
+        // What an Express project detects: no `node` toolchain to install with.
+        assert!(!do_pm_install(dir.path(), &[]));
     }
 
     #[test]

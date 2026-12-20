@@ -8,19 +8,19 @@ use crate::detect::DetectedToolchain;
 use crate::generator;
 
 /// FNV-1a hasher that accumulates bytes and produces a hex string.
-struct FnvHasher(u64);
+pub(crate) struct FnvHasher(u64);
 
 impl FnvHasher {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(0xcbf29ce484222325)
     }
-    fn update(&mut self, bytes: &[u8]) {
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
         for &b in bytes {
             self.0 ^= b as u64;
             self.0 = self.0.wrapping_mul(0x100000001b3);
         }
     }
-    fn finish_hex(&self) -> String {
+    pub(crate) fn finish_hex(&self) -> String {
         format!("{:016x}", self.0)
     }
 }

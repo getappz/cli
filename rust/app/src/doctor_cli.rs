@@ -118,7 +118,7 @@ pub(crate) fn repair(path: &Path) -> Result<()> {
     exclusive(&c)?;
     let step = |s: &str| println!("  [{}] {s}", time(started));
     step("Removing superseded events");
-    let removed = store::prune(&mut c)?;
+    let removed = store::prune(&mut c, &mut || true)?;
     step("Rewriting the database file");
     c.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; VACUUM")?;
     step("Rebuilding the search index");

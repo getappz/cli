@@ -1,12 +1,16 @@
-//! Node's persistence/DatabaseStorage: what Settings shows about the database file, and the
-//! pass that returns its free pages to disk.
+//! Node's persistence/DatabaseStorage: what Settings shows about the database file, the pass
+//! that prunes superseded events, and the one that returns free pages to disk.
 
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::Duration,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant, SystemTime},
 };
 
 // The files Node's server uses, beside the database.
@@ -17,7 +21,99 @@ const FAILURE: &str = "reclaim-failed";
 const RECLAIM_PAGES_PER_PASS: u32 = 1024;
 const RECLAIM_INTERVAL: Duration = Duration::from_secs(60);
 
+// Node's COMPACTION_INTERVAL, and the stamp both servers leave so a restart does not repeat a pass.
+const COMPACTION_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+const STAMP: &str = "compacted-at-v2";
+// The pass works a tenth of the time, as Node's does, in longer slices: any commit makes the
+// sidebar and open threads read again, so its commits come in fewer bursts.
+const SLICE: Duration = Duration::from_millis(250);
+
 pub(super) async fn run(dir: PathBuf) {
+    tokio::join!(compact_periodically(dir.clone()), reclaim_periodically(dir));
+}
+
+fn now_millis() -> u64 {
+    SystemTime::UNIX_EPOCH
+        .elapsed()
+        .map_or(0, |since| since.as_millis() as u64)
+}
+
+/// A first pass waits at least a minute, and otherwise for what is left of the interval.
+fn first_pass_delay(dir: &Path) -> Duration {
+    let last: Option<u64> = fs::read_to_string(dir.join(STAMP))
+        .ok()
+        .and_then(|stamp| stamp.trim().parse().ok());
+    let due = last.map_or(Duration::ZERO, |last| {
+        Duration::from_millis(
+            (last + COMPACTION_INTERVAL.as_millis() as u64).saturating_sub(now_millis()),
+        )
+    });
+    due.clamp(Duration::from_secs(60), COMPACTION_INTERVAL)
+}
+
+/// Ends the pass's blocking thread when the server drops this task, so shutdown does not wait.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+async fn compact_periodically(dir: PathBuf) {
+    let mut wait = first_pass_delay(&dir);
+    loop {
+        tokio::time::sleep(wait).await;
+        wait = COMPACTION_INTERVAL;
+        let guard = StopOnDrop(Arc::default());
+        let (dir, stop) = (dir.clone(), guard.0.clone());
+        let pass = tokio::task::spawn_blocking(move || compact(&dir, &stop)).await;
+        let failure = match pass {
+            Ok(result) => result.err().map(|error| error.to_string()),
+            Err(panicked) => Some(panicked.to_string()),
+        };
+        if let Some(error) = failure {
+            eprintln!("Orchestration history compaction failed: {error}");
+        }
+    }
+}
+
+/// Sleeps in steps, so a stop is noticed within one.
+fn pause(mut time: Duration, stop: &AtomicBool) {
+    while !time.is_zero() && !stop.load(Ordering::Relaxed) {
+        let step = time.min(Duration::from_millis(50));
+        std::thread::sleep(step);
+        time -= step;
+    }
+}
+
+fn compact(dir: &Path, stop: &AtomicBool) -> rusqlite::Result<()> {
+    let mut db = open(
+        &dir.join("statev2.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )?;
+    db.busy_timeout(Duration::from_secs(10))?;
+    let mut slice = Instant::now();
+    let deleted = crate::doctor_cli::store::prune(&mut db, &mut || {
+        let elapsed = slice.elapsed();
+        if elapsed >= SLICE {
+            pause(elapsed * 9, stop);
+            slice = Instant::now();
+        }
+        !stop.load(Ordering::Relaxed)
+    })?;
+    if stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    // Only the schedule reads it, so a failed write just brings the next pass forward.
+    let _ = fs::write(dir.join(STAMP), now_millis().to_string());
+    if deleted > 0 {
+        println!("Compacted orchestration history: {deleted} events removed.");
+    }
+    Ok(())
+}
+
+async fn reclaim_periodically(dir: PathBuf) {
     let database = dir.join("statev2.sqlite");
     loop {
         tokio::time::sleep(RECLAIM_INTERVAL).await;
@@ -241,6 +337,56 @@ mod tests {
         let db = Connection::open(database).unwrap();
         db.query_row("PRAGMA freelist_count", [], |row| row.get(0))
             .unwrap()
+    }
+
+    /// A migrated database holding `events` updates of one thread, marked long enough ago.
+    fn history(directory: &Path, events: i64) -> Connection {
+        let path = directory.join("statev2.sqlite");
+        crate::migrations::startup::standalone(&path, |_| Ok(())).unwrap();
+        let db = Connection::open(&path).unwrap();
+        for sequence in 1..=events {
+            db.execute(
+                "INSERT INTO orchestration_events(sequence,event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json,application_event_version)
+                 VALUES(?1,?1,'thread','T',?1,'turn-item.updated','2000-01-01','server','{}','{}',2)",
+                [sequence],
+            )
+            .unwrap();
+        }
+        db.execute(
+            "INSERT OR REPLACE INTO orchestration_v2_projection_metadata(projection_name,schema_version,last_sequence,updated_at)
+             VALUES('event-log-prune-mark',2,?1,'2000-01-01')",
+            [events],
+        )
+        .unwrap();
+        db
+    }
+
+    fn event_count(db: &Connection) -> i64 {
+        db.query_row("SELECT count(*) FROM orchestration_events", [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_server_pass_prunes_superseded_events_and_delays_the_next_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = history(directory.path(), 120);
+        assert_eq!(first_pass_delay(directory.path()), Duration::from_secs(60));
+        compact(directory.path(), &AtomicBool::new(false)).unwrap();
+        assert_eq!(event_count(&db), 1);
+        assert!(first_pass_delay(directory.path()) > COMPACTION_INTERVAL - Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_stopped_pass_ends_after_its_page_and_the_next_one_finishes() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = history(directory.path(), 120);
+        compact(directory.path(), &AtomicBool::new(true)).unwrap();
+        assert_eq!(event_count(&db), 70);
+        assert!(!directory.path().join(STAMP).exists());
+        compact(directory.path(), &AtomicBool::new(false)).unwrap();
+        assert_eq!(event_count(&db), 1);
     }
 
     #[test]

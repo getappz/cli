@@ -1,11 +1,15 @@
 use super::{Arc, Connection, Duration, Path, Value, json};
 use rusqlite::OpenFlags;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 mod changes;
+mod commits;
 mod family;
 pub(crate) mod latest;
 mod trim;
 pub(super) use changes::changes;
+pub(crate) use commits::{Commits, commits};
 pub(crate) use family::pending_work;
 pub(crate) use trim::Trims;
 
@@ -235,6 +239,8 @@ pub(super) fn older_settled(dir: &Path, input: &Value) -> Result<Value> {
 pub(super) struct Feed {
     db: Option<Connection>,
     snapshot: Option<(i64, Arc<Value>)>,
+    /// When the read that last confirmed `snapshot` began.
+    read_at: Option<Instant>,
     /// Each trim of the current snapshot, so an unchanged one is not sent again.
     trimmed: Vec<(Trims, Arc<Value>, Arc<Value>)>,
 }
@@ -247,14 +253,18 @@ pub(super) struct View {
 }
 
 impl Feed {
-    pub(super) fn view(&mut self, dir: &Path, trims: Trims) -> Result<View> {
-        let sent = self.read_trimmed(dir, trims)?;
-        let (_, full) = self.snapshot.as_ref().ok_or("Missing shell snapshot")?;
-        Ok(View { full: full.clone(), sent })
+    /// `signal` is when the commit that prompted this was seen. Sockets woken by one signal
+    /// share a read: one begun after it holds everything the signal announced.
+    pub(super) fn view(&mut self, dir: &Path, trims: Trims, signal: Option<Instant>) -> Result<View> {
+        let full = match &self.snapshot {
+            Some((_, snapshot)) if signal.is_some() && self.read_at >= signal => snapshot.clone(),
+            _ => self.read(dir)?,
+        };
+        let sent = self.trim(full.clone(), trims)?;
+        Ok(View { full, sent })
     }
 
-    fn read_trimmed(&mut self, dir: &Path, trims: Trims) -> Result<Arc<Value>> {
-        let full = self.read(dir)?;
+    fn trim(&mut self, full: Arc<Value>, trims: Trims) -> Result<Arc<Value>> {
         if trims == Trims::default() {
             return Ok(full);
         }
@@ -263,12 +273,14 @@ impl Feed {
         {
             return Ok(trimmed.clone());
         }
+        let start = Instant::now();
         let trimmed = Arc::new(trim::apply(
             self.db.as_ref().ok_or("Shell database is closed")?,
             &full,
             trims,
             &now(),
         )?);
+        commits::REBUILD_MICROS.fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
         self.trimmed.retain(|entry| entry.0 != trims);
         self.trimmed.push((trims, full, trimmed.clone()));
         Ok(trimmed)
@@ -286,21 +298,25 @@ impl Feed {
         if self.db.is_none() {
             self.db = Some(open(dir)?);
         }
+        let start = Instant::now();
         let tx = self.db.as_ref().unwrap().unchecked_transaction()?;
         let version = tx.query_row("PRAGMA data_version", [], |row| row.get(0))?;
         if let Some((seen, snapshot)) = &self.snapshot
             && *seen == version
         {
             tx.commit()?;
+            self.read_at = Some(start);
             return Ok(snapshot.clone());
         }
         let next = read_snapshot(&tx, false, for_activity)?;
         tx.commit()?;
+        commits::REBUILD_MICROS.store(start.elapsed().as_micros() as u64, Ordering::Relaxed);
         let snapshot = match self.snapshot.take() {
             Some((_, previous)) if *previous == next => previous,
             _ => Arc::new(next),
         };
         self.snapshot = Some((version, snapshot.clone()));
+        self.read_at = Some(start);
         Ok(snapshot)
     }
 }
@@ -871,7 +887,7 @@ mod tests {
         time("shell refresh after a commit, trimmed", 15, &mut || {
             feed.snapshot.as_mut().unwrap().0 = -1;
             feed.trimmed.clear();
-            feed.read_trimmed(&dir, trims).unwrap();
+            feed.view(&dir, trims, None).unwrap();
         });
         time("shell refresh, no commit", 200, &mut || {
             feed.read(&dir).unwrap();

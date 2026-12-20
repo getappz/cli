@@ -64,6 +64,8 @@ struct Find {
 pub(super) struct Subscriptions {
     feed: WorkflowFeed,
     shell: Option<Arc<std::sync::Mutex<shell::Feed>>>,
+    /// When the commit behind the pending sidebar refresh was seen.
+    saved_at: Option<std::time::Instant>,
     threads: thread_detail::Feed,
     active: BTreeMap<RpcId, Subscription>,
     desktop: BTreeMap<RpcId, desktop::Subscription>,
@@ -81,6 +83,7 @@ impl Subscriptions {
         Self {
             feed: WorkflowFeed::default(),
             shell: None,
+            saved_at: None,
             threads: thread_detail::Feed::default(),
             active: BTreeMap::new(),
             desktop: BTreeMap::new(),
@@ -261,11 +264,15 @@ impl Subscriptions {
             dedupe_bodies: input["payload"]["acceptDedupedBodies"] == true,
             compact_ids: input["payload"]["acceptCompactIds"] == true,
         };
+        if matches!(kind, Kind::Shell { .. }) {
+            // A new sidebar reads for itself rather than share an earlier signal's read.
+            self.saved_at = None;
+        }
         self.active.insert(
             id.clone(),
             Subscription {
                 kind,
-                dirty: thread.is_some() || matches!(kind, Kind::Lifecycle),
+                dirty: thread.is_some() || matches!(kind, Kind::Lifecycle | Kind::Shell { .. }),
                 thread_bodies: (thread.is_some() && thread_encoding.dedupe_bodies)
                     .then(thread_detail::BodyDeduper::default),
                 thread_encoding,
@@ -310,6 +317,17 @@ impl Subscriptions {
             if stream.thread.as_ref().is_some_and(|selection| thread.is_none_or(|id| selection.id == id)) {
                 stream.dirty = true;
             }
+        }
+    }
+
+    pub(super) fn has_shell(&self) -> bool {
+        self.active.values().any(|stream| matches!(stream.kind, Kind::Shell { .. }))
+    }
+
+    pub(super) fn mark_shell_dirty(&mut self, seen: std::time::Instant) {
+        self.saved_at = Some(seen);
+        for stream in self.active.values_mut().filter(|stream| matches!(stream.kind, Kind::Shell { .. })) {
+            stream.dirty = true;
         }
     }
 
@@ -382,7 +400,11 @@ impl Subscriptions {
         for (request_id, stream) in self
             .active
             .iter_mut()
-            .filter(|(_, stream)| !stream.waiting_for_ack && (!dirty_only || stream.dirty))
+            // The sidebar waits for a save rather than the tick, which would rebuild it again.
+            .filter(|(_, stream)| {
+                let ticked = !dirty_only && !matches!(stream.kind, Kind::Shell { .. });
+                !stream.waiting_for_ack && (ticked || stream.dirty)
+            })
         {
             stream.dirty = false;
             match stream.kind {
@@ -416,6 +438,7 @@ impl Subscriptions {
         let shell = (!shell_trims.is_empty())
             .then(|| self.shell.get_or_insert_with(|| authority.shell_feed()).clone());
         let mut threads = std::mem::take(&mut self.threads);
+        let signal = shell.as_ref().and_then(|_| self.saved_at.take());
         let result = tokio::task::spawn_blocking(move || {
             if !a.has_scope(&sid, READ_SCOPE) {
                 return None;
@@ -441,7 +464,7 @@ impl Subscriptions {
                     let mut shell = shell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     let views = shell_trims
                         .into_iter()
-                        .map(|trims| Ok((trims, shell.view(a.dir(), trims).map_err(|_| ())?)))
+                        .map(|trims| Ok((trims, shell.view(a.dir(), trims, signal).map_err(|_| ())?)))
                         .collect::<Result<Vec<_>, ()>>();
                     if views.is_err() {
                         *shell = shell::Feed::default();
@@ -519,7 +542,10 @@ impl Subscriptions {
             .iter_mut()
             .filter(|(_, stream)| !stream.waiting_for_ack)
         {
-            if dirty_only && !matches!(stream.kind, Kind::Lifecycle) && !details.contains_key(id) {
+            if dirty_only
+                && !matches!(stream.kind, Kind::Lifecycle | Kind::Shell { .. })
+                && !details.contains_key(id)
+            {
                 continue;
             }
             let (thread_snapshot, replay) =
@@ -686,6 +712,20 @@ mod tests {
         assert!(!subscriptions.needs_refresh());
 
         subscriptions.ack(&id);
+        assert!(subscriptions.needs_refresh());
+    }
+
+    #[test]
+    fn the_sidebar_refreshes_on_subscribe_and_after_a_save() {
+        let mut subscriptions = Subscriptions::new(Lifecycle::default(), false);
+        assert!(!subscriptions.has_shell());
+        let id = RpcId::Text("request".into());
+        let input = json!({"tag": "orchestration.subscribeShell", "payload": {}});
+        assert!(subscriptions.start(&id, &input));
+        assert!(subscriptions.has_shell() && subscriptions.needs_refresh());
+
+        subscriptions.active.get_mut(&id).unwrap().dirty = false;
+        subscriptions.mark_shell_dirty(std::time::Instant::now());
         assert!(subscriptions.needs_refresh());
     }
 

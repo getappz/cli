@@ -135,10 +135,13 @@ fn is_self_contained(manifest: &serde_json::Value) -> bool {
         return false;
     }
     let scripts = manifest.get("scripts");
-    if INSTALL_SCRIPTS
-        .iter()
-        .any(|s| scripts.is_some_and(|v| v.get(s).is_some()))
-    {
+    // `husky` only points git at its hooks, which reads nothing that can change.
+    let reads_files = |name: &&str| {
+        scripts.and_then(|v| v.get(name)).is_some_and(|script| {
+            !(*name == "prepare" && matches!(script.as_str(), Some("husky" | "husky install")))
+        })
+    };
+    if INSTALL_SCRIPTS.iter().any(reads_files) {
         return false;
     }
     [
@@ -657,6 +660,16 @@ mod tests {
             assert!(!install_is_trackable(dir.path(), &node()), "{manifest}");
             assert!(!install_is_current(dir.path(), &node()), "{manifest}");
         }
+    }
+
+    #[test]
+    fn a_husky_prepare_script_is_trackable() {
+        for script in ["husky", "husky install"] {
+            let dir = project(&format!(r#"{{"scripts":{{"prepare":"{script}"}}}}"#));
+            assert!(install_is_trackable(dir.path(), &node()), "{script}");
+        }
+        let dir = project(r#"{"scripts":{"postinstall":"husky"}}"#);
+        assert!(!install_is_trackable(dir.path(), &node()));
     }
 
     #[test]

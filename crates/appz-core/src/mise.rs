@@ -119,6 +119,53 @@ pub fn install_global_tool(spec: &str) -> Result<(), String> {
     }
 }
 
+/// Whether `mise install` in `dir` would change nothing: mise reports no tool
+/// missing, and no config it loads hooks into installing (those hooks run even
+/// when there is nothing to install). Takes a fraction of the time of the
+/// install itself, which rescans every project mise knows about. Anything that
+/// cannot be read counts as "would change something".
+#[must_use]
+pub fn mise_install_is_noop(dir: &Path) -> bool {
+    let ask = |args: &[&str]| {
+        command::Command::new("mise")
+            .args(args)
+            .cwd(dir)
+            .without_shell()
+            .set_error_on_nonzero(false)
+            .exec()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| o.stdout)
+    };
+    std::thread::scope(|scope| {
+        let missing = scope.spawn(|| ask(&["ls", "--missing", "--json"]));
+        let configs = ask(&["config", "ls", "--json"]);
+        match (missing.join(), configs) {
+            (Ok(Some(missing)), Some(configs)) => nothing_to_install(&missing, &configs),
+            _ => false,
+        }
+    })
+}
+
+/// Judge the output of `mise ls --missing --json` and `mise config ls --json`.
+fn nothing_to_install(missing: &[u8], configs: &[u8]) -> bool {
+    let none_missing =
+        serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(missing)
+            .is_ok_and(|tools| tools.is_empty());
+    none_missing
+        && serde_json::from_slice::<Vec<serde_json::Value>>(configs).is_ok_and(|configs| {
+            configs.iter().all(|config| {
+                config
+                    .get("path")
+                    .and_then(|p| p.as_str())
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .is_some_and(|text| {
+                        !text.contains("postinstall") && !text.contains("preinstall")
+                    })
+            })
+        })
+}
+
 /// Bin directories of every tool mise has active for `dir` (global config plus
 /// the project's `mise.toml`), via `mise bin-paths`. Lets callers find mise
 /// installed CLIs even when mise's shims/activation are not on `PATH`. Empty
@@ -154,4 +201,35 @@ pub fn trust(root: &Path) -> Result<(), String> {
         .without_shell()
         .run()
         .map_err(|e| format!("failed to run 'mise trust': {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mise_install_is_skipped_only_when_it_would_do_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let listing = |content: &str| {
+            let path = dir.path().join("mise.toml");
+            std::fs::write(&path, content).unwrap();
+            serde_json::to_vec(&serde_json::json!([{ "path": path }])).unwrap()
+        };
+        let plain = listing("[tools]\nnode = \"lts\"\n");
+        assert!(nothing_to_install(b"{}", &plain));
+        assert!(!nothing_to_install(
+            br#"{"jq":[{"version":"1.6"}]}"#,
+            &plain
+        ));
+        assert!(!nothing_to_install(b"", &plain));
+        assert!(!nothing_to_install(b"{}", b"not json"));
+        assert!(!nothing_to_install(
+            b"{}",
+            br#"[{"path":"/no/such/mise.toml"}]"#
+        ));
+        for hook in ["postinstall", "preinstall"] {
+            let hooked = listing(&format!("[hooks]\n{hook} = \"echo\"\n"));
+            assert!(!nothing_to_install(b"{}", &hooked), "{hook}");
+        }
+    }
 }

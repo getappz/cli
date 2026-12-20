@@ -37,7 +37,9 @@ pub use generator::{generate, generate_merged};
 pub use install_stamp::{
     InstallRequest, begin_install, install_is_current, install_is_trackable, record_install,
 };
-pub use mise::{ensure_mise, install_global_tool, mise_bin_paths, mise_on_path, trust};
+pub use mise::{
+    ensure_mise, install_global_tool, mise_bin_paths, mise_install_is_noop, mise_on_path, trust,
+};
 pub use paths::{canonicalize, find_node_modules_bin_paths};
 pub use port::{
     connect_local, detect_dev_port, find_active_listener, framework_default_port,

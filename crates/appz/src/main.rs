@@ -1195,11 +1195,49 @@ fn do_pm_install(root: &Path, toolchains: &[appz_core::DetectedToolchain]) {
     }
 }
 
+/// Run `install` unless the last successful one is still current. It is told
+/// whether mise is ready. A failed step exits the process, so reaching the end
+/// means the install worked.
+fn install_unless_current(
+    root: &Path,
+    toolchains: &[appz_core::DetectedToolchain],
+    install: impl FnOnce(bool),
+) {
+    if appz_core::install_is_current(root, toolchains) {
+        success("Dependencies unchanged; skipped install (`appz install` reinstalls)");
+        return;
+    }
+    appz_core::forget_install(root);
+    let mise_ready = do_mise_install(root);
+    install(mise_ready);
+    if mise_ready {
+        appz_core::record_install(root, toolchains);
+    }
+}
+
+/// `appz install`: always runs, and remembers a complete success.
+fn install_now(
+    root: &Path,
+    toolchains: &[appz_core::DetectedToolchain],
+    skip_mise: bool,
+    skip_pm: bool,
+) {
+    let mise_ready = !skip_mise && do_mise_install(root);
+    if !skip_pm {
+        appz_core::forget_install(root);
+        do_pm_install(root, toolchains);
+        if mise_ready {
+            appz_core::record_install(root, toolchains);
+        }
+    }
+}
+
 /// Like `do_pm_install` but through mise's cached `install` task, so an
 /// unchanged lockfile/manifest is not reinstalled on every run.
 fn do_cached_pm_install(root: &Path, toolchains: &[appz_core::DetectedToolchain]) {
-    let mise_ready = do_mise_install(root);
-    install_dependencies(root, toolchains, mise_ready);
+    install_unless_current(root, toolchains, |mise_ready| {
+        install_dependencies(root, toolchains, mise_ready)
+    });
 }
 
 fn install_dependencies(
@@ -1229,14 +1267,17 @@ fn cached_install_args(
     root: &Path,
     toolchains: &[appz_core::DetectedToolchain],
 ) -> &'static [&'static str] {
-    // The task cache can survive a deleted dependency directory.
-    if toolchains
-        .iter()
-        .any(|t| t.mise_plugin == "node" && t.install_command.is_some())
-        && !root.join("node_modules").is_dir()
-        && !root.join(".pnp.cjs").is_file()
-        && !root.join(".pnp.js").is_file()
-    {
+    let missing = || {
+        toolchains
+            .iter()
+            .any(|t| t.mise_plugin == "node" && t.install_command.is_some())
+            && !root.join("node_modules").is_dir()
+            && !root.join(".pnp.cjs").is_file()
+            && !root.join(".pnp.js").is_file()
+    };
+    // The task cache can survive a deleted dependency directory. A tracked
+    // install is recorded afterwards, so it must be one that really ran.
+    if missing() || appz_core::install_is_trackable(root, toolchains) {
         &["run", "--force", "install"]
     } else {
         &["run", "install"]
@@ -1245,8 +1286,7 @@ fn cached_install_args(
 
 fn do_full_install(root: &Path) -> Vec<appz_core::DetectedToolchain> {
     let toolchains = do_detect_and_write(root);
-    do_mise_install(root);
-    do_pm_install(root, &toolchains);
+    install_unless_current(root, &toolchains, |_| do_pm_install(root, &toolchains));
     toolchains
 }
 
@@ -1291,12 +1331,7 @@ fn run_install(args: InstallArgs, json: bool) {
     if json {
         let canonical = resolve_root(&args.dir);
         let toolchains = do_detect_and_write(&canonical);
-        if !args.skip_mise {
-            do_mise_install(&canonical);
-        }
-        if !args.skip_pm {
-            do_pm_install(&canonical, &toolchains);
-        }
+        install_now(&canonical, &toolchains, args.skip_mise, args.skip_pm);
         json_out(&toolchains, "ok");
         return;
     }
@@ -1310,12 +1345,7 @@ fn run_install(args: InstallArgs, json: bool) {
     }
 
     let toolchains = do_detect_and_write(&canonical);
-    if !args.skip_mise {
-        do_mise_install(&canonical);
-    }
-    if !args.skip_pm {
-        do_pm_install(&canonical, &toolchains);
-    }
+    install_now(&canonical, &toolchains, args.skip_mise, args.skip_pm);
     outro("Dependencies ready");
 }
 

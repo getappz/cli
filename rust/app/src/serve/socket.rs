@@ -556,12 +556,18 @@ async fn process(
     let mut streams = subscriptions::Subscriptions::new(lifecycle, http_sources);
     let (find_frames, mut find_results) = tokio::sync::mpsc::unbounded_channel();
     let mut commits = crate::provider_jobs::projection_commits();
+    let mut saves: Option<tokio::sync::watch::Receiver<std::time::Instant>> = None;
     // Frames of running git actions; the flag marks an action's last one.
     let (action_frames, mut action_results) = tokio::sync::mpsc::unbounded_channel();
     let mut actions = std::collections::BTreeSet::<RpcId>::new();
     let mut timer = tokio::time::interval(Duration::from_millis(500));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        if !streams.has_shell() {
+            saves = None;
+        } else if saves.is_none() {
+            saves = Some(authority.database_commits());
+        }
         if streams.needs_refresh() {
             if !streams
                 .update(&authority, &config, &sid, &mut socket, true)
@@ -579,6 +585,11 @@ async fn process(
                     continue;
                 }
             },
+            Ok(())=async{saves.as_mut().unwrap().changed().await}, if saves.is_some()=> {
+                let seen = *saves.as_mut().unwrap().borrow_and_update();
+                streams.mark_shell_dirty(seen);
+                continue;
+            }
             commit=commits.recv(), if streams.has_threads()=> {
                 match commit {
                     Ok(thread) => streams.mark_dirty(Some(&thread)),

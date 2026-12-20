@@ -415,24 +415,34 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     };
     assert!(connect(url(&ticket("media"))).is_err());
     // The web app on the server's own origin sends its cookie and no ticket, as Node accepts.
-    let cookie_upgrade = |ticket: &str, cookie: &str, origin: &str| {
+    let cookie_upgrade = |query: &str, cookie: &str, origin: &str, proof: Option<&str>| -> u16 {
         use tungstenite::client::IntoClientRequest;
-        let query = if ticket.is_empty() { String::new() } else { format!("&wsTicket={ticket}") };
         let mut request = format!("ws://127.0.0.1:{port}/ws?orchestrationProtocol=2{query}")
             .into_client_request()
             .unwrap();
         request.headers_mut().insert("Cookie", cookie.parse().unwrap());
         request.headers_mut().insert("Origin", origin.parse().unwrap());
-        connect(request).map(drop)
+        if let Some(proof) = proof {
+            request.headers_mut().insert("dpop", proof.parse().unwrap());
+        }
+        match connect(request) {
+            Ok(_) => 101,
+            Err(tungstenite::Error::Http(response)) => response.status().as_u16(),
+            Err(error) => panic!("{error}"),
+        }
     };
-    let own_origin = format!("http://127.0.0.1:{port}");
-    cookie_upgrade("", cookie, &own_origin).unwrap();
+    let own = format!("http://127.0.0.1:{port}");
+    assert_eq!(cookie_upgrade("", cookie, &own, None), 101);
     // Browsers attach cookies to a socket any page opens, so only this origin may use one.
-    assert!(cookie_upgrade("", cookie, "http://elsewhere.invalid").is_err());
-    assert!(cookie_upgrade("", cookie, "http://127.0.0.1:1").is_err());
-    assert!(cookie_upgrade("", &format!("{cookie}x"), &own_origin).is_err());
-    // A refused ticket is not retried as a cookie.
-    assert!(cookie_upgrade("refused", cookie, &own_origin).is_err());
+    // A refused ticket or a DPoP proof does not fall back to the cookie either.
+    let refused = [
+        cookie_upgrade("", cookie, "http://elsewhere.invalid", None),
+        cookie_upgrade("", cookie, "http://127.0.0.1:1", None),
+        cookie_upgrade("", &format!("{cookie}x"), &own, None),
+        cookie_upgrade("&wsTicket=refused", cookie, &own, None),
+        cookie_upgrade("", cookie, &own, Some("proof")),
+    ];
+    assert_eq!(refused, [401; 5]);
     let token = ticket("rpc");
     assert!(connect(url(&format!("{token}x"))).is_err());
     let (mut ws, _) = connect(url(&token)).unwrap();

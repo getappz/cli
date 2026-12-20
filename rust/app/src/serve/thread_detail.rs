@@ -854,12 +854,13 @@ fn snapshot_with_options(
     bounded: bool,
     deferred: bool,
 ) -> Result<Option<Value>> {
-    let db = shell::open(dir)?;
-    crate::legacy_history::ensure_transcript(dir, &db, id)?;
-    let tx = db.unchecked_transaction()?;
-    let result = read(&tx, id, bounded, deferred)?;
-    tx.commit()?;
-    Ok(result)
+    shell::with_cached_reader(dir, |db| {
+        crate::legacy_history::ensure_transcript(dir, db, id)?;
+        let tx = db.unchecked_transaction()?;
+        let result = read(&tx, id, bounded, deferred)?;
+        tx.commit()?;
+        Ok(result)
+    })
 }
 
 type Cached = (i64, Option<Arc<Value>>);

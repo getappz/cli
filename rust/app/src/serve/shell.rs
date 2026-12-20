@@ -28,7 +28,12 @@ pub(super) fn open(dir: &Path) -> Result<Connection> {
     Ok(db)
 }
 
-fn with_cached_reader<T>(dir: &Path, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+/// Runs `f` on a reader this thread keeps open, so repeat reads find their pages and statements
+/// cached. `f` must not call back into a caller of this.
+pub(super) fn with_cached_reader<T>(
+    dir: &Path,
+    f: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
     use std::cell::RefCell;
     use std::path::PathBuf;
     thread_local! {

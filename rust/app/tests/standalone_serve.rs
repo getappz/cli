@@ -414,6 +414,25 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
         format!("ws://127.0.0.1:{port}/ws?orchestrationProtocol=2&wsTicket={ticket}")
     };
     assert!(connect(url(&ticket("media"))).is_err());
+    // The web app on the server's own origin sends its cookie and no ticket, as Node accepts.
+    let cookie_upgrade = |ticket: &str, cookie: &str, origin: &str| {
+        use tungstenite::client::IntoClientRequest;
+        let query = if ticket.is_empty() { String::new() } else { format!("&wsTicket={ticket}") };
+        let mut request = format!("ws://127.0.0.1:{port}/ws?orchestrationProtocol=2{query}")
+            .into_client_request()
+            .unwrap();
+        request.headers_mut().insert("Cookie", cookie.parse().unwrap());
+        request.headers_mut().insert("Origin", origin.parse().unwrap());
+        connect(request).map(drop)
+    };
+    let own_origin = format!("http://127.0.0.1:{port}");
+    cookie_upgrade("", cookie, &own_origin).unwrap();
+    // Browsers attach cookies to a socket any page opens, so only this origin may use one.
+    assert!(cookie_upgrade("", cookie, "http://elsewhere.invalid").is_err());
+    assert!(cookie_upgrade("", cookie, "http://127.0.0.1:1").is_err());
+    assert!(cookie_upgrade("", &format!("{cookie}x"), &own_origin).is_err());
+    // A refused ticket is not retried as a cookie.
+    assert!(cookie_upgrade("refused", cookie, &own_origin).is_err());
     let token = ticket("rpc");
     assert!(connect(url(&format!("{token}x"))).is_err());
     let (mut ws, _) = connect(url(&token)).unwrap();

@@ -68,7 +68,11 @@ async fn compact_periodically(dir: PathBuf) {
         let guard = StopOnDrop(Arc::default());
         let (dir, stop) = (dir.clone(), guard.0.clone());
         let pass = tokio::task::spawn_blocking(move || compact(&dir, &stop)).await;
-        if let Ok(Err(error)) = pass {
+        let failure = match pass {
+            Ok(result) => result.err().map(|error| error.to_string()),
+            Err(panicked) => Some(panicked.to_string()),
+        };
+        if let Some(error) = failure {
             eprintln!("Orchestration history compaction failed: {error}");
         }
     }

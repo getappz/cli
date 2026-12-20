@@ -158,8 +158,8 @@ pub(crate) fn prune(db: &mut Connection, rest: &mut dyn FnMut() -> bool) -> Resu
     let mut deleted = 0;
     if let Some((mark, true)) = mark {
         let old = watermark(db, "event-log-pruned-through")?.map_or(0, |row| row.0);
-        // Node also caps this at its `thread-projections` watermark. Rust does not move that one,
-        // and needs no cap: it projects each event in the transaction that appends it.
+        // Node also caps this at its `thread-projections` watermark. Rust only moves that one when
+        // a thread is deleted, and needs no cap: it projects each event as it appends it.
         let through = mark.min(head).max(old);
         // Published first, so a resuming client takes a snapshot and never a partial replay.
         if through > old {

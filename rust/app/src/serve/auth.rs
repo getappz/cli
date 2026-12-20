@@ -371,6 +371,7 @@ pub(crate) struct Authority {
     state_reads: Mutex<Option<Connection>>,
     /// The sidebar every socket shares; it closes with the last one that reads it.
     shell: Mutex<std::sync::Weak<Mutex<super::shell::Feed>>>,
+    commits: super::shell::Commits,
     key: [u8; 32],
     pub cookie: String,
     pub origin: String,
@@ -431,6 +432,7 @@ impl Authority {
             thread_find: Default::default(),
             state_reads: Mutex::default(),
             shell: Mutex::default(),
+            commits: Default::default(),
             key: fs::read(key_path)?
                 .try_into()
                 .map_err(|_| "Invalid server signing key")?,
@@ -459,6 +461,9 @@ impl Authority {
             *shared = Arc::downgrade(&feed);
             feed
         })
+    }
+    pub(super) fn database_commits(&self) -> tokio::sync::watch::Receiver<std::time::Instant> {
+        super::shell::commits(&self.commits, self.dir())
     }
     fn sockets(&self) -> MutexGuard<'_, Vec<String>> {
         self.sockets.lock().unwrap_or_else(PoisonError::into_inner)

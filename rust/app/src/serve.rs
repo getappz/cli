@@ -87,6 +87,7 @@ mod source_control;
 pub(crate) use source_control::handle as handle_source_control;
 pub(crate) mod rpc_config;
 pub(crate) use rpc_config::{idle_compaction_mode, save_project_settings};
+pub(crate) mod agent_vault;
 pub(crate) mod provider_configuration;
 pub(crate) mod provider_secret_reference;
 pub(crate) mod scheduled_tasks;
@@ -1295,6 +1296,11 @@ async fn run(config: Config) -> Result<()> {
     let (id, head, legacy_thread_count) =
         tokio::task::spawn_blocking(move || {
             crate::migrations::replace_stale(&data);
+            if let Err(error) =
+                crate::serve::agent_vault::migrate_all_legacy_vaults_on_startup(&data)
+            {
+                eprintln!("Could not migrate vault to global location: {error}");
+            }
             crate::codex_managed::signin::remove_stale_handoffs(&data);
             let mut count = 0;
             let (id, head) = bootstrap_before_reconcile(&data, |_| Ok(()), |db| {

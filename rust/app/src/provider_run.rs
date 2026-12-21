@@ -399,6 +399,7 @@ pub(crate) fn apply_environment(command: &mut Command, environment: &[(String, S
         command.env_remove(key);
     }
     command.env_remove(crate::serve::preview::TOKEN_ENV);
+    crate::serve::agent_vault::strip_orchestrator_env(command);
 }
 
 impl Turn {
@@ -1835,12 +1836,13 @@ pub(crate) fn title_command(binary: &Path, environment: &[(String, String)]) -> 
 }
 
 fn title_forbidden_env(key: &str) -> bool {
-    crate::serve::preview::RELAY_ENV.into_iter().chain([
-        crate::serve::preview::TOKEN_ENV,
-        "T3_MCP_URL",
-        "T3_MCP_BEARER_TOKEN",
-        "T3_PI_MCP_EXTENSION_PATH",
-    ]).any(|name| key.eq_ignore_ascii_case(name))
+    crate::serve::agent_vault::is_orchestrator_env(key)
+        || crate::serve::preview::RELAY_ENV.into_iter().chain([
+            crate::serve::preview::TOKEN_ENV,
+            "T3_MCP_URL",
+            "T3_MCP_BEARER_TOKEN",
+            "T3_PI_MCP_EXTENSION_PATH",
+        ]).any(|name| key.eq_ignore_ascii_case(name))
 }
 
 fn title_json(text: &str) -> Result<Value, String> {

@@ -1,7 +1,7 @@
 use appz_vault::{
     VaultBody, VaultError, VaultResult, create_vault, get_secret_value, list_secret_names,
-    open_vault, open_vault_with_dek, read_vault_body, remove_secret_value, set_secret_value,
-    update_vault_body,
+    merge_vault_secrets_into, open_vault, open_vault_with_dek, read_vault_body,
+    remove_secret_value, set_secret_value, update_vault_body,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -32,6 +32,9 @@ enum Request {
     },
     Read {
         names: Vec<String>,
+    },
+    MergeFrom {
+        source_path: String,
     },
 }
 
@@ -76,6 +79,15 @@ pub fn run(path: &Path) -> ExitCode {
 }
 
 fn execute(path: &Path, request: Request) -> VaultResult<Value> {
+    if let Request::MergeFrom { source_path } = &request {
+        if source_path.len() > 4096 || source_path.is_empty() {
+            return Err(VaultError::Other("invalid merge source path".into()));
+        }
+        let source = Path::new(source_path);
+        let merged = merge_vault_secrets_into(path, source)?;
+        return Ok(json!({"status": if merged { "merged" } else { "skipped" }}));
+    }
+
     if let Request::Create { passphrase } = &request {
         if passphrase.chars().count() < 12
             || passphrase.len() > 4096

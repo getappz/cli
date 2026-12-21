@@ -485,8 +485,17 @@ pub(crate) fn managed_codex_home(
 
 fn environment_value(dir: &Path, id: &str, row: &Value, name: &str) -> Result<String, String> {
     let value = if let Some(secret) = row.get("secret") {
-        super::provider_secret_reference::read(dir, secret)
-            .ok_or("Provider environment secret reference is unavailable")?
+        let provider = secret["provider"]
+            .as_str()
+            .ok_or("Invalid provider environment secret reference")?;
+        let reference = secret["reference"]
+            .as_str()
+            .ok_or("Invalid provider environment secret reference")?;
+        super::agent_vault::assert_bundle_allows(provider, reference)?;
+        let value = super::provider_secret_reference::read(dir, secret)
+            .ok_or("Provider environment secret reference is unavailable")?;
+        super::agent_vault::audit_secret_resolved(provider, reference, Some(name));
+        value
     } else if stored_env(row) {
         read(dir, &env_slot(id, name)).ok_or("Provider environment secret is unavailable")?
     } else {

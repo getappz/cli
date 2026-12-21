@@ -751,6 +751,11 @@ fn execute(
         if plan && !matches!(provider, Provider::Codex | Provider::Claude | Provider::Cursor) {
             return Err("The selected provider does not support plan mode in the native server".into());
         }
+        let bundle = crate::serve::agent_vault::bundle_from_instance(&item);
+        let (_agent_vault_session, _agent_vault_resolution) =
+            crate::serve::agent_vault::LaunchSessionGuard::begin(
+                dir, tid, rid, instance, &bundle,
+            )?;
         let environment = provider_configuration::environment(dir, instance, &item)?;
         let executable = if matches!(provider, Provider::Antigravity | Provider::Cursor)
             || (provider == Provider::Codex && crate::codex_managed::managed(&item))

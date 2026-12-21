@@ -12,6 +12,7 @@ import * as Schema from "effect/Schema";
 import type { OtlpEndpointSource } from "@t3tools/contracts";
 import { sweepStalePendingAttachments } from "./attachmentStore.ts";
 import { prepareDirectoriesWithRust } from "./assets/assetByteRangeNative.ts";
+import { migrateLegacyVaultOnStartup } from "./secrets/BuiltInVault.ts";
 import { markNoCopyOnWrite } from "./noCopyOnWrite.ts";
 import {
   DEFAULT_SIGNAL_EXPORT,
@@ -248,6 +249,8 @@ export const ensureServerDirectories = Effect.fn(function* (derivedPaths: Server
   if (swept.deleted > 0) {
     yield* Effect.logInfo("Removed expired attachment uploads.", { deleted: swept.deleted });
   }
+
+  yield* Effect.sync(() => migrateLegacyVaultOnStartup(derivedPaths.stateDir));
 });
 
 const makeTest = Effect.fn("ServerConfig.makeTest")(function* (

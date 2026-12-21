@@ -189,7 +189,11 @@ fn vault_name(name: &str) -> bool {
 /// `VaultStatus`. Anything the vault does not answer in that shape is `unavailable`. `Err` is an
 /// invalid operation.
 pub(super) fn manage_vault(dir: &Path, operation: &Value) -> Result<Value, String> {
-    manage_vault_with(vault_executable(), dir.join("vault.json"), operation)
+    manage_vault_with(
+        vault_executable(),
+        super::agent_vault::vault_file_path(dir),
+        operation,
+    )
 }
 
 fn manage_vault_with(
@@ -275,6 +279,11 @@ fn pair(secret: &Value) -> Option<(String, String)> {
 
 /// The secret references an instance's settings read: environment rows and the secret config
 /// fields, as `remove_provider_references` clears them.
+/// Secret `(provider, reference)` pairs this provider instance may use at launch.
+pub(crate) fn launch_bundle(instance: &Value) -> Vec<(String, String)> {
+    instance_references(instance)
+}
+
 fn instance_references(instance: &Value) -> Vec<(String, String)> {
     let rows = instance["environment"].as_array().into_iter().flatten();
     rows.filter_map(|row| pair(&row["secret"]))
@@ -386,7 +395,11 @@ fn plan(dir: &Path, secret: &Value) -> Option<(CacheKey, Plan)> {
         let name = reference
             .strip_prefix(VAULT_PREFIX)
             .filter(|name| vault_name(name))?;
-        Plan::Vault(vault_executable()?, dir.join("vault.json"), name.to_owned())
+        Plan::Vault(
+            vault_executable()?,
+            super::agent_vault::vault_file_path(dir),
+            name.to_owned(),
+        )
     } else {
         return None;
     };

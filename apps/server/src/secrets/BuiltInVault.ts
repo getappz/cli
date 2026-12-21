@@ -15,6 +15,93 @@ import * as Schema from "effect/Schema";
 
 const decodeVaultStatus = Schema.decodeUnknownOption(VaultStatus);
 
+function vaultFilePath(stateDir: string): string {
+  const override = process.env.T3CODE_VAULT_FILE;
+  if (override && NodePath.isAbsolute(override)) return override;
+  const home = NodePath.dirname(stateDir);
+  const global = NodePath.join(home, "vault.json");
+  const legacy = NodePath.join(stateDir, "vault.json");
+  if (NodeFS.existsSync(global) || !NodeFS.existsSync(legacy)) return global;
+  return legacy;
+}
+
+function migrateStateVaultToGlobal(home: string, stateDir: string): void {
+  const global = NodePath.join(home, "vault.json");
+  const legacy = NodePath.join(stateDir, "vault.json");
+  if (NodeFS.existsSync(global) || !NodeFS.existsSync(legacy)) return;
+  try {
+    NodeFS.mkdirSync(home, { recursive: true });
+    const tmp = NodePath.join(home, "vault.json.migrate.tmp");
+    NodeFS.copyFileSync(legacy, tmp);
+    NodeFS.renameSync(tmp, global);
+    const archived = NodePath.join(stateDir, "vault.json.migrated");
+    try {
+      NodeFS.renameSync(legacy, archived);
+    } catch (error) {
+      console.warn(`Vault migrated to ${global} but could not archive ${legacy}:`, error);
+    }
+  } catch (error) {
+    console.warn(`Could not migrate vault to ${global}:`, error);
+  }
+}
+
+function vaultExecutableCandidates(): string[] {
+  const override = process.env.T3CODE_VAULT_PATH;
+  const executable = process.execPath.toLowerCase().endsWith(".exe") ? "t3-vault.exe" : "t3-vault";
+  const executableDirectory = NodePath.dirname(process.execPath);
+  return [
+    ...(override && NodePath.isAbsolute(override) ? [override] : []),
+    NodePath.join(executableDirectory, executable),
+    NodePath.join(executableDirectory, "resources/vault", executable),
+    NodePath.join(executableDirectory, "../Resources/vault", executable),
+    NodePath.join(import.meta.dirname, executable),
+    NodePath.resolve(import.meta.dirname, "../../../../native/vault/target/release", executable),
+    NodePath.resolve(import.meta.dirname, "../../../native/vault/target/release", executable),
+  ];
+}
+
+function mergeDevVaultIntoGlobal(home: string): void {
+  const global = NodePath.join(home, "vault.json");
+  const devVault = NodePath.join(home, "dev", "vault.json");
+  if (!NodeFS.existsSync(global) || !NodeFS.existsSync(devVault)) return;
+  const command = vaultExecutableCandidates().find(NodeFS.existsSync);
+  if (!command) return;
+  try {
+    const stdout = NodeChildProcess.execFileSync(command, [global], {
+      input: JSON.stringify({ action: "mergeFrom", sourcePath: devVault }),
+      timeout: 30_000,
+      maxBuffer: 8 * 1024 * 1024,
+      windowsHide: true,
+    }).toString();
+    const response = JSON.parse(stdout) as { status?: string };
+    if (response.status === "merged") {
+      const archived = NodePath.join(home, "dev", "vault.json.migrated");
+      try {
+        NodeFS.renameSync(devVault, archived);
+      } catch (error) {
+        console.warn(`Vault merged but could not archive ${devVault}:`, error);
+      }
+    }
+  } catch (error) {
+    console.warn(`Could not merge dev vault into ${global}:`, error);
+  }
+}
+
+/** Moves legacy `userdata` / `dev` / active-state `vault.json` to `{home}/vault.json`. */
+export function migrateLegacyVaultOnStartup(stateDir: string): void {
+  if (process.env.T3CODE_VAULT_FILE?.trim()) return;
+  const home = NodePath.dirname(stateDir);
+  const global = NodePath.join(home, "vault.json");
+  migrateStateVaultToGlobal(home, NodePath.join(home, "userdata"));
+  if (!NodeFS.existsSync(global)) {
+    migrateStateVaultToGlobal(home, NodePath.join(home, "dev"));
+  }
+  mergeDevVaultIntoGlobal(home);
+  if (!NodeFS.existsSync(global)) {
+    migrateStateVaultToGlobal(home, stateDir);
+  }
+}
+
 export const findVaultExecutable = Effect.gen(function* () {
   const platform = yield* HostProcess.Platform;
   const executable = platform === "win32" ? "t3-vault.exe" : "t3-vault";
@@ -42,7 +129,7 @@ function callVault(
       new Promise((done) => {
         const child = NodeChildProcess.execFile(
           command,
-          [NodePath.join(stateDir, "vault.json")],
+          [vaultFilePath(stateDir)],
           { signal, timeout: 30_000, maxBuffer: 8 * 1024 * 1024, windowsHide: true },
           (error, stdout) => {
             if (error) return done(undefined);

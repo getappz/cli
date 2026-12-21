@@ -52,12 +52,18 @@ fn vault_files(
 pub fn vault_path(dir: &Path, global: bool, environment: Option<&str>) -> Result<PathBuf, String> {
     let (user, project) = vault_files(dir, environment)?;
     if global {
-        Ok(user)
-    } else {
-        project.ok_or_else(|| {
-            "not inside a project (no .git, .appz or appz.jsonc); use --global".into()
-        })
+        let path = if environment.is_none() {
+            paths(dir)
+                .prepare_global_vault_path()
+                .map_err(|e| e.to_string())?
+        } else {
+            user
+        };
+        return Ok(path);
     }
+    project.ok_or_else(|| {
+        "not inside a project (no .git, .appz or appz.jsonc); use --global".into()
+    })
 }
 
 fn passphrase(prompt: &str) -> Result<String, String> {

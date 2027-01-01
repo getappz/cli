@@ -3,9 +3,10 @@ use crate::static_cas::{
     LocalBlob, MAX_FILE_SIZE, ScannedFileEntry, ScannedTree, blob_id, has_content_hash, par_map,
     scan_output_dir,
 };
-use lol_html::{RewriteStrSettings, element, rewrite_str};
+use lol_html::{RewriteStrSettings, element, rewrite_str, text};
 use percent_encoding::percent_decode_str;
-use regex::{Captures, Regex};
+use regex::{Match, Regex};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -37,10 +38,11 @@ pub(crate) fn prepare_upload(root: &Path) -> Result<(ScannedTree, TempDir), Stri
     let mut occupied: HashSet<_> = tree.files.iter().map(|f| f.path.clone()).collect();
     let mut aliases = Aliases::new();
     let mut additions = Vec::new();
+    let pinned = used_by_preserved_styles(&tree)?;
     let candidates: Vec<_> = tree
         .files
         .iter()
-        .filter(|f| eligible(f) && !f.r#type.starts_with("text/css"))
+        .filter(|f| eligible(f) && !f.r#type.starts_with("text/css") && !pinned.contains(&f.path))
         .collect();
     let imports = par_map(&candidates, |f| may_import_modules(f, &tree.blobs_by_hash));
     for (file, may_import) in candidates.into_iter().zip(imports) {
@@ -83,6 +85,47 @@ pub(crate) fn prepare_upload(root: &Path) -> Result<(ScannedTree, TempDir), Stri
     let live: HashSet<_> = tree.files.iter().map(|f| &f.hash).collect();
     tree.blobs_by_hash.retain(|hash, _| live.contains(hash));
     Ok((tree, dir))
+}
+
+/// Styles with framework hashes and styles inside HTML must stay as written.
+/// Their resources keep their original URLs throughout the upload, including
+/// preloads and other stylesheets. Two names cause two browser downloads.
+fn used_by_preserved_styles(tree: &ScannedTree) -> Result<HashSet<String>, String> {
+    let sheets: Vec<_> = tree
+        .files
+        .iter()
+        .filter(|f| !eligible(f) && f.r#type.starts_with("text/css"))
+        .collect();
+    let used = par_map(&sheets, |file| {
+        let bytes = read_blob(file, &tree.blobs_by_hash)?;
+        Ok::<_, String>(css_paths(
+            &String::from_utf8_lossy(&bytes),
+            &file_url(&file.path),
+        ))
+    });
+    let mut pinned: HashSet<_> = used
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .flatten()
+        .collect();
+    let pages: Vec<_> = tree
+        .files
+        .iter()
+        .filter(|f| f.r#type.starts_with("text/html"))
+        .collect();
+    for used in par_map(&pages, |file| {
+        let bytes = read_blob(file, &tree.blobs_by_hash)?;
+        let source = String::from_utf8_lossy(&bytes);
+        if let Some(base) = html_base(&source, file_url(&file.path))? {
+            inline_css_paths(&source, &base)
+        } else {
+            Ok(HashSet::new())
+        }
+    }) {
+        pinned.extend(used?);
+    }
+    Ok(pinned)
 }
 
 fn eligible(file: &ScannedFileEntry) -> bool {
@@ -285,12 +328,8 @@ fn rewrite_url(raw: &str, base: &Url, aliases: PageAliases) -> Option<String> {
     Some(format!("{stem}-{suffix}.{ext}{}", &raw[end..]))
 }
 
-fn rewrite_css(source: &str, base: &Url, aliases: &Aliases) -> String {
-    let pinned = HashSet::new();
-    let aliases = PageAliases {
-        all: aliases,
-        pinned: &pinned,
-    };
+/// The addresses in the `url()` tokens of a stylesheet.
+fn css_urls(source: &str) -> impl Iterator<Item = Match<'_>> {
     // Consume comments and ordinary strings so their URL-like text stays literal.
     static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -298,20 +337,34 @@ fn rewrite_css(source: &str, base: &Url, aliases: &Aliases) -> String {
     ).unwrap()
     });
     TOKENS
-        .replace_all(source, |cap: &Captures| {
-            let token = cap.get(0).unwrap();
-            if let Some(value) = cap.name("dq").or(cap.name("sq")).or(cap.name("bare"))
-                && let Some(url) = rewrite_url(value.as_str(), base, aliases)
-            {
-                return format!(
-                    "{}{url}{}",
-                    &source[token.start()..value.start()],
-                    &source[value.end()..token.end()]
-                );
-            }
-            token.as_str().to_owned()
-        })
-        .into_owned()
+        .captures_iter(source)
+        .filter_map(|cap| cap.name("dq").or(cap.name("sq")).or(cap.name("bare")))
+}
+
+/// The site paths a stylesheet loads.
+fn css_paths(source: &str, base: &Url) -> Vec<String> {
+    css_urls(source)
+        .filter_map(|url| site_path(url.as_str(), base))
+        .collect()
+}
+
+fn rewrite_css(source: &str, base: &Url, aliases: &Aliases) -> String {
+    let pinned = HashSet::new();
+    let aliases = PageAliases {
+        all: aliases,
+        pinned: &pinned,
+    };
+    let mut result = String::with_capacity(source.len());
+    let mut copied = 0;
+    for value in css_urls(source) {
+        if let Some(url) = rewrite_url(value.as_str(), base, aliases) {
+            result.push_str(&source[copied..value.start()]);
+            result.push_str(&url);
+            copied = value.end();
+        }
+    }
+    result.push_str(&source[copied..]);
+    result
 }
 
 fn rewrite_srcset(raw: &str, base: &Url, aliases: PageAliases) -> String {
@@ -342,7 +395,7 @@ fn rewrite_srcset(raw: &str, base: &Url, aliases: PageAliases) -> String {
     result
 }
 
-fn rewrite_html(source: &str, mut base: Url, aliases: &Aliases) -> Result<String, String> {
+fn html_base(source: &str, mut base: Url) -> Result<Option<Url>, String> {
     static BASE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<base\s").unwrap());
     if BASE.is_match(source) {
         let mut href = None;
@@ -361,17 +414,59 @@ fn rewrite_html(source: &str, mut base: Url, aliases: &Aliases) -> Result<String
         .map_err(|e| e.to_string())?;
         if let Some(href) = href {
             let Ok(url) = base.join(&href) else {
-                return Ok(source.to_owned());
+                return Ok(None);
             };
             if url.origin() != base.origin() {
-                return Ok(source.to_owned());
+                return Ok(None);
             }
             base = url;
         }
     }
+    Ok(Some(base))
+}
+
+/// Only collect URLs: rewriting inline CSS can invalidate a CSP hash.
+fn inline_css_paths(source: &str, base: &Url) -> Result<HashSet<String>, String> {
+    let pinned = RefCell::new(HashSet::new());
+    let mut style = String::new();
+    rewrite_str(
+        source,
+        RewriteStrSettings {
+            element_content_handlers: vec![
+                element!("[style]", |el| {
+                    if let Some(raw) = el.get_attribute("style") {
+                        let css = raw
+                            .replace("&quot;", "\"")
+                            .replace("&#34;", "\"")
+                            .replace("&#39;", "'")
+                            .replace("&apos;", "'");
+                        pinned.borrow_mut().extend(css_paths(&css, base));
+                    }
+                    Ok(())
+                }),
+                text!("style", |chunk| {
+                    style.push_str(chunk.as_str());
+                    if chunk.last_in_text_node() {
+                        pinned.borrow_mut().extend(css_paths(&style, base));
+                        style.clear();
+                    }
+                    Ok(())
+                }),
+            ],
+            ..Default::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(pinned.into_inner())
+}
+
+fn rewrite_html(source: &str, base: Url, aliases: &Aliases) -> Result<String, String> {
+    let Some(base) = html_base(source, base)? else {
+        return Ok(source.to_owned());
+    };
     // ES modules are keyed by URL, including when imported by other scripts.
     // Keep their entry points, preloads and integrity-pinned resources in sync.
-    let mut pinned = HashSet::new();
+    let mut pinned = inline_css_paths(source, &base)?;
     rewrite_str(
         source,
         RewriteStrSettings {
@@ -585,6 +680,63 @@ mod tests {
                 "background:url(\"hero image-1234567890.png"
             )
         );
+    }
+
+    #[test]
+    fn an_asset_has_one_url_when_a_hashed_stylesheet_uses_it() {
+        // Astro and Vite name their stylesheets by content, so those are not rewritten.
+        let site = tempfile::tempdir().unwrap();
+        let root = site.path();
+        fs::create_dir(root.join("_astro")).unwrap();
+        fs::write(root.join("font.woff2"), "font").unwrap();
+        fs::write(root.join("logo.png"), "logo").unwrap();
+        let css = "@font-face{src:url(/font.woff2)}";
+        fs::write(root.join("_astro/Base.5SZZONoQ.css"), css).unwrap();
+        let html = r#"<link rel="preload" href="/font.woff2" as="font"><link rel="stylesheet" href="/_astro/Base.5SZZONoQ.css"><img src="/logo.png">"#;
+        fs::write(root.join("index.html"), html).unwrap();
+        let (tree, _stage) = prepare_upload(root).unwrap();
+        let read = |path: &str| {
+            let entry = tree.files.iter().find(|f| f.path == path).unwrap();
+            String::from_utf8(read_blob(entry, &tree.blobs_by_hash).unwrap()).unwrap()
+        };
+        assert_eq!(read("/_astro/Base.5SZZONoQ.css"), css);
+        let page = read("/index.html");
+        assert!(page.contains(r#"href="/font.woff2""#), "{page}");
+        assert!(page.contains(r#"src="/logo-"#), "{page}");
+        assert!(!tree.files.iter().any(|f| f.path.starts_with("/font-")));
+    }
+
+    #[test]
+    fn an_asset_has_one_url_when_styles_inside_the_page_use_it() {
+        let aliases = Aliases::from(
+            ["/font.woff2", "/a.png", "/b.png", "/c.png", "/logo.png"]
+                .map(|path| (path.to_owned(), "1234567890".to_owned())),
+        );
+        let html = r#"<link rel="preload" href="/font.woff2"><link rel="preload" href="/a.png"><link rel="preload" href="/b.png"><link rel="preload" href="/c.png"><style>/* never closed</style><style>a>b{color:red}@font-face{src:url("/font.woff2")}</style><p style="background:url('/a.png')"></p><p style="background:url(&quot;/b.png&quot;)"></p><p style="background:url(&#39;/c.png&#39;)"></p><img src="/logo.png">"#;
+        assert_eq!(
+            rewrite_html(html, file_url("/index.html"), &aliases).unwrap(),
+            html.replace("/logo.png", "/logo-1234567890.png")
+        );
+    }
+
+    #[test]
+    fn inline_and_external_styles_on_the_same_page_share_asset_urls() {
+        let site = tempfile::tempdir().unwrap();
+        let root = site.path();
+        fs::write(root.join("font.woff2"), "font").unwrap();
+        fs::write(root.join("app.css"), "@font-face{src:url(/font.woff2)}").unwrap();
+        fs::write(root.join("index.html"), r#"<link rel="preload" href="/font.woff2"><link rel="stylesheet" href="/app.css"><style>@font-face{src:url(/font.woff2)}</style>"#).unwrap();
+        let (tree, _stage) = prepare_upload(root).unwrap();
+        let page = tree.files.iter().find(|f| f.path == "/index.html").unwrap();
+        let page = String::from_utf8(read_blob(page, &tree.blobs_by_hash).unwrap()).unwrap();
+        assert!(page.contains(r#"href="/font.woff2""#), "{page}");
+        let sheet = tree
+            .files
+            .iter()
+            .find(|f| f.path.starts_with("/app-"))
+            .unwrap();
+        let sheet = String::from_utf8(read_blob(sheet, &tree.blobs_by_hash).unwrap()).unwrap();
+        assert!(sheet.contains("url(/font.woff2)"), "{sheet}");
     }
 
     #[test]

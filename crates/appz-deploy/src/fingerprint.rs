@@ -38,16 +38,25 @@ pub(crate) fn prepare_upload(root: &Path) -> Result<(ScannedTree, TempDir), Stri
     let mut occupied: HashSet<_> = tree.files.iter().map(|f| f.path.clone()).collect();
     let mut aliases = Aliases::new();
     let mut additions = Vec::new();
-    let pinned = used_by_preserved_styles(&tree)?;
     let candidates: Vec<_> = tree
         .files
         .iter()
-        .filter(|f| eligible(f) && !f.r#type.starts_with("text/css") && !pinned.contains(&f.path))
+        .filter(|f| eligible(f) && !f.r#type.starts_with("text/css"))
         .collect();
     let imports = par_map(&candidates, |f| may_import_modules(f, &tree.blobs_by_hash));
+    let mut renamable = Vec::new();
     for (file, may_import) in candidates.into_iter().zip(imports) {
         if !may_import? {
-            add_alias(file, &mut occupied, &mut aliases, &mut additions);
+            renamable.push(file);
+        }
+    }
+    // Parsing is strict, so leave the pages alone when there is nothing to rename.
+    if !renamable.is_empty() {
+        let pinned = used_by_preserved_styles(&tree)?;
+        for file in renamable {
+            if !pinned.contains(&file.path) {
+                add_alias(file, &mut occupied, &mut aliases, &mut additions);
+            }
         }
     }
     // All stylesheets see the same map. CSS imports can still use their original URL.
@@ -737,6 +746,22 @@ mod tests {
             .unwrap();
         let sheet = String::from_utf8(read_blob(sheet, &tree.blobs_by_hash).unwrap()).unwrap();
         assert!(sheet.contains("url(/font.woff2)"), "{sheet}");
+    }
+
+    #[test]
+    fn pages_are_not_parsed_when_nothing_can_be_renamed() {
+        // Strict parsing rejects this markup, which browsers accept.
+        let html = "<select><xmp><script></script></select>";
+        for script in [None, Some("import './x.js'")] {
+            let site = tempfile::tempdir().unwrap();
+            fs::write(site.path().join("index.html"), html).unwrap();
+            if let Some(js) = script {
+                fs::write(site.path().join("main.js"), js).unwrap();
+            }
+            let (tree, _stage) = prepare_upload(site.path()).unwrap();
+            let page = tree.files.iter().find(|f| f.path == "/index.html").unwrap();
+            assert_eq!(page.hash, blob_id(html.as_bytes()));
+        }
     }
 
     #[test]

@@ -494,6 +494,29 @@ impl ProjectDomain {
 
 pub type DomainVerifyResult = ProjectDomain;
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectInfo {
+    pub id: String,
+    pub name: String,
+    pub slug: String,
+    #[serde(
+        default,
+        alias = "organization_id",
+        alias = "org_id",
+        alias = "team_id"
+    )]
+    pub organization_id: Option<String>,
+    #[serde(default)]
+    pub framework: Option<String>,
+    #[serde(default, alias = "created_at")]
+    pub created_at: Option<i64>,
+    #[serde(default, alias = "updated_at")]
+    pub updated_at: Option<i64>,
+    #[serde(default, alias = "production_url")]
+    pub production_url: Option<String>,
+}
+
 #[cfg(test)]
 mod dns_hint_tests {
     use super::ProjectDomain;
@@ -538,27 +561,4 @@ mod dns_hint_tests {
             assert!(hint.ends_with("redirect to https://www.example.co.uk"));
         }
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectInfo {
-    pub id: String,
-    pub name: String,
-    pub slug: String,
-    #[serde(
-        default,
-        alias = "organization_id",
-        alias = "org_id",
-        alias = "team_id"
-    )]
-    pub organization_id: Option<String>,
-    #[serde(default)]
-    pub framework: Option<String>,
-    #[serde(default, alias = "created_at")]
-    pub created_at: Option<i64>,
-    #[serde(default, alias = "updated_at")]
-    pub updated_at: Option<i64>,
-    #[serde(default, alias = "production_url")]
-    pub production_url: Option<String>,
 }

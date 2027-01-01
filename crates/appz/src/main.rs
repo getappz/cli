@@ -2876,7 +2876,7 @@ fn run_activity(args: ActivityArgs, json: bool) {
 }
 
 fn usage_percent(used: f64, limit: f64) -> Option<f64> {
-    (limit > 0.0).then(|| used / limit * 100.0)
+    (limit > 0.0).then_some(used / limit * 100.0)
 }
 
 /// One usage row: `[label, "20 of 100", "20%"]`; near or over the limit the

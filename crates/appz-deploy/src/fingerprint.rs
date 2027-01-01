@@ -417,6 +417,8 @@ fn html_base(source: &str, mut base: Url) -> Result<Option<Url>, String> {
                     }
                     Ok(())
                 })],
+                // Read-only collection must also accept pages rewriting skips.
+                strict: false,
                 ..Default::default()
             },
         )
@@ -462,6 +464,8 @@ fn inline_css_paths(source: &str, base: &Url) -> Result<HashSet<String>, String>
                     Ok(())
                 }),
             ],
+            // Read-only collection must also accept pages rewriting skips.
+            strict: false,
             ..Default::default()
         },
     )
@@ -761,6 +765,31 @@ mod tests {
             let (tree, _stage) = prepare_upload(site.path()).unwrap();
             let page = tree.files.iter().find(|f| f.path == "/index.html").unwrap();
             assert_eq!(page.hash, blob_id(html.as_bytes()));
+        }
+    }
+
+    #[test]
+    fn preserved_html_is_collected_without_rejecting_its_markup() {
+        for html in [
+            "<select><xmp><script></script></select>",
+            "<base href='/media/'><select><xmp><script></script></select>",
+            "<style>@font-face{src:url(/font.woff2)}</style>",
+        ] {
+            let site = tempfile::tempdir().unwrap();
+            fs::write(site.path().join("snapshot.hash.html"), html).unwrap();
+            fs::write(site.path().join("logo.png"), "logo").unwrap();
+            fs::write(site.path().join("font.woff2"), "font").unwrap();
+            let (tree, _stage) = prepare_upload(site.path()).unwrap();
+            let page = tree
+                .files
+                .iter()
+                .find(|f| f.path == "/snapshot.hash.html")
+                .unwrap();
+            assert_eq!(page.hash, blob_id(html.as_bytes()));
+            assert!(tree.files.iter().any(|f| f.path.starts_with("/logo-")));
+            if html.contains("@font-face") {
+                assert!(!tree.files.iter().any(|f| f.path.starts_with("/font-")));
+            }
         }
     }
 
